@@ -10,6 +10,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -201,10 +203,11 @@ fun ChatListScreen(
             ) {
               // Top Rounded Header Card matching reference design ("Let's Stay Connected")
               item(key = "top_header_card") {
+                val hasWallpaper = wallpaperBitmap != null
                 Box(
                   modifier = Modifier
                     .fillMaxWidth()
-                    .wrapContentHeight()
+                    .heightIn(min = if (hasWallpaper) 388.dp else 230.dp)
                     .clip(RoundedCornerShape(bottomStart = 32.dp, bottomEnd = 32.dp))
                     .background(MioColors.CardSurface),
                 ) {
@@ -215,27 +218,32 @@ fun ChatListScreen(
                       contentScale = ContentScale.Crop,
                       modifier = Modifier.matchParentSize(),
                     )
-                    // Upper blur/soft fade
+                    // Subtle upper fade for status bar legibility without covering the middle
                     Box(
                       modifier = Modifier
                         .fillMaxWidth()
-                        .height(110.dp)
+                        .height(84.dp)
                         .align(Alignment.TopCenter)
                         .background(
                           Brush.verticalGradient(
-                            colors = listOf(MioColors.PureBlack.copy(alpha = 0.65f), Color.Transparent)
+                            colors = listOf(MioColors.PureBlack.copy(alpha = 0.45f), Color.Transparent)
                           )
                         )
                     )
-                    // Lower blur/soft fade into card edge
+                    // Smooth lower scrim behind heading and contact circles
                     Box(
                       modifier = Modifier
                         .fillMaxWidth()
-                        .height(130.dp)
+                        .height(225.dp)
                         .align(Alignment.BottomCenter)
                         .background(
                           Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, MioColors.CardSurface.copy(alpha = 0.65f), MioColors.CardSurface)
+                            colors = listOf(
+                              Color.Transparent,
+                              MioColors.CardSurface.copy(alpha = 0.48f),
+                              MioColors.CardSurface.copy(alpha = 0.88f),
+                              MioColors.CardSurface,
+                            )
                           )
                         )
                     )
@@ -245,75 +253,14 @@ fun ChatListScreen(
                     modifier = Modifier
                       .fillMaxWidth()
                       .statusBarsPadding()
-                      .padding(horizontal = MioSpacing.md, vertical = MioSpacing.md)
-                      .padding(bottom = MioSpacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
+                      .padding(
+                        top = if (hasWallpaper) MioSpacing.wallpaperHeaderTopOffset else MioSpacing.md,
+                        start = MioSpacing.md,
+                        end = MioSpacing.md,
+                        bottom = MioSpacing.lg,
+                      ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                   ) {
-                    // Top Bar: Full-width rounded search pill (BasicTextField so text is centered and never clipped)
-                    Surface(
-                      shape = RoundedCornerShape(MioRadii.pill),
-                      color = MioColors.PureBlack.copy(alpha = 0.45f),
-                      border = BorderStroke(1.dp, MioColors.SubtleBorder.copy(alpha = 0.5f)),
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = MioSpacing.minTouchTarget),
-                    ) {
-                      Row(
-                        modifier = Modifier
-                          .fillMaxWidth()
-                          .padding(horizontal = MioSpacing.md, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                      ) {
-                        Icon(
-                          imageVector = Icons.Outlined.Search,
-                          contentDescription = "Search",
-                          tint = MioColors.MutedText,
-                          modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.width(MioSpacing.sm))
-                        Box(
-                          modifier = Modifier.weight(1f),
-                          contentAlignment = Alignment.CenterStart,
-                        ) {
-                          if (searchQuery.isEmpty()) {
-                            Text(
-                              text = "Search...",
-                              style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
-                              color = MioColors.MutedText,
-                              maxLines = 1,
-                              overflow = TextOverflow.Ellipsis,
-                            )
-                          }
-                          BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                              fontSize = 16.sp,
-                              color = MioColors.PrimaryText,
-                            ),
-                            cursorBrush = SolidColor(MioColors.RoseAccent),
-                            modifier = Modifier
-                              .fillMaxWidth()
-                              .testTag("conversations_search_input"),
-                          )
-                        }
-                        if (searchQuery.isNotEmpty()) {
-                          IconButton(
-                            onClick = { searchQuery = "" },
-                            modifier = Modifier.size(24.dp),
-                          ) {
-                            Icon(
-                              imageVector = Icons.Outlined.Close,
-                              contentDescription = "Clear search",
-                              tint = MioColors.MutedText,
-                              modifier = Modifier.size(18.dp),
-                            )
-                          }
-                        }
-                      }
-                    }
-
                     // Large Bold Heading: "Let's Stay Connected"
                     Text(
                       text = "Let's Stay\nConnected",
@@ -329,8 +276,7 @@ fun ChatListScreen(
                     LazyRow(
                       horizontalArrangement = Arrangement.spacedBy(MioSpacing.md),
                       modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = MioSpacing.sm),
+                        .fillMaxWidth(),
                     ) {
                       // First item: Add circle
                       item(key = "add_circle") {

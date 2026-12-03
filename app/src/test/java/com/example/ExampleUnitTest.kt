@@ -4,8 +4,6 @@ import androidx.compose.ui.graphics.toArgb
 import com.example.core.config.CatMood
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
-import com.example.core.feedback.ActiveChatTracker
-import com.example.core.feedback.MioNotificationHelper
 import com.example.data.local.MioUserSettings
 import com.example.data.local.UserSettingsStore
 import com.example.data.model.BlockRecord
@@ -138,27 +136,37 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun notification_title_body_and_active_chat_suppression_rules() {
-    assertEquals("Sent you a message !", MioCopy.NOTIFICATION_NEW_MESSAGE_BODY)
-    assertEquals(4, MioConstants.MAX_NOTIFICATION_POPUPS_PER_CHAT)
+  fun push_relay_endpoint_resolution_and_active_chat_tracker_behave_safely() {
+    assertEquals(
+      "https://mio-push.vercel.app/api/notify",
+      com.example.core.notifications.OkHttpPushNotificationRelay.resolveEndpointUrl(
+        explicitPushUrl = "https://mio-push.vercel.app/api/notify/",
+        turnFunctionUrl = "",
+      ),
+    )
+    assertEquals(
+      "https://mio-backend.vercel.app/api/notify",
+      com.example.core.notifications.OkHttpPushNotificationRelay.resolveEndpointUrl(
+        explicitPushUrl = "",
+        turnFunctionUrl = "https://mio-backend.vercel.app/api/turn",
+      ),
+    )
+    assertNull(
+      com.example.core.notifications.OkHttpPushNotificationRelay.resolveEndpointUrl(
+        explicitPushUrl = "http://insecure.example.com/api/notify",
+        turnFunctionUrl = "https://asia-southeast1-proj.cloudfunctions.net/getTurnCredentials",
+      ),
+    )
 
-    assertEquals("Aanya", MioNotificationHelper.resolveSenderTitle("Aanya", "aanya_01"))
-    assertEquals("aanya_01", MioNotificationHelper.resolveSenderTitle("", "aanya_01"))
-    assertEquals("aanya_01", MioNotificationHelper.resolveSenderTitle("   ", "@aanya_01"))
-    assertEquals("aanya_01", MioNotificationHelper.resolveSenderTitle(null, "aanya_01"))
+    com.example.core.notifications.ActiveChatTracker.setAppForegrounded(false)
+    com.example.core.notifications.ActiveChatTracker.setActiveChatId("chat_42")
+    assertFalse(com.example.core.notifications.ActiveChatTracker.shouldSuppressMessageNotification("chat_42"))
 
-    try {
-      ActiveChatTracker.currentChatId = "chat_ab"
-      ActiveChatTracker.isAppInForeground = true
-      assertTrue(ActiveChatTracker.isActivelyViewingChat("chat_ab"))
-      assertFalse(ActiveChatTracker.isActivelyViewingChat("chat_ac"))
-
-      ActiveChatTracker.isAppInForeground = false
-      assertFalse(ActiveChatTracker.isActivelyViewingChat("chat_ab"))
-    } finally {
-      ActiveChatTracker.currentChatId = null
-      ActiveChatTracker.isAppInForeground = false
-    }
+    com.example.core.notifications.ActiveChatTracker.setAppForegrounded(true)
+    assertTrue(com.example.core.notifications.ActiveChatTracker.shouldSuppressMessageNotification("chat_42"))
+    assertFalse(com.example.core.notifications.ActiveChatTracker.shouldSuppressMessageNotification("chat_99"))
+    com.example.core.notifications.ActiveChatTracker.setAppForegrounded(false)
+    com.example.core.notifications.ActiveChatTracker.setActiveChatId(null)
   }
 
   @Test

@@ -24,6 +24,8 @@ object MioConstants {
   const val MAX_MESSAGE_LENGTH = 2000
   const val MESSAGE_COUNTER_THRESHOLD = 1600
   const val MAX_MIP_NOTE_LENGTH = 280
+  const val MAX_MOMENT_CAPTION_LENGTH = 140
+  const val MOMENT_IMAGE_MAX_DIM = 1440
   const val MAX_REPORT_EXCERPT_LENGTH = 500
   const val MESSAGE_TTL_DAYS = 30L
   const val MIP_COOLDOWN_HOURS = 24L
@@ -61,16 +63,12 @@ object MioConstants {
   const val DEFAULT_BACKEND_TURN_URL =
     "https://asia-southeast1-gen-lang-client-0609526912.cloudfunctions.net/getTurnCredentials"
   const val TURN_FETCH_TIMEOUT_MS = 1_500L
-  const val PUSH_RELAY_TIMEOUT_MS = 5_000L
   const val CALL_RING_TIMEOUT_MS = 45_000L
   const val CALL_CONNECT_TIMEOUT_MS = 25_000L
   const val CALL_STALE_INVITE_MS = 90_000L
-  const val CALL_DISCONNECT_GRACE_MS = 10_000L
+  const val CALL_DISCONNECT_GRACE_MS = 45_000L
   const val CALL_STATS_POLL_MS = 3_000L
-  const val MAX_NOTIFICATION_POPUPS_PER_CHAT = 4
-  const val MAX_FCM_TOKEN_LENGTH = 512
+  const val CALL_MEDIA_STALL_POLLS = 20
 
-  const val FCM_TYPE_NEW_MESSAGE = "new_message"
-  const val FCM_TYPE_INCOMING_CALL = "incoming_call"
-  const val FCM_TYPE_CALL_ENDED = "call_ended"
+  const val PUSH_HTTP_TIMEOUT_MS = 6_000L
 }

@@ -113,8 +113,6 @@ import com.example.core.config.CatMood
 import com.example.core.config.FeatureFlags
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
-import com.example.core.feedback.ActiveChatTracker
-import com.example.core.feedback.MioNotificationHelper
 import com.example.data.model.ChatMessage
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
@@ -198,40 +196,13 @@ fun ChatDetailScreen(
     } else null
   }
 
-  val context = LocalContext.current
   val chat = (chatState as? UiState.Success)?.data
-  val chatId = chat?.chatId ?: ""
   val lifecycleOwner = LocalLifecycleOwner.current
 
-  LaunchedEffect(chatId) {
-    if (chatId.isNotBlank()) {
-      MioNotificationHelper(context.applicationContext).onChatOpened(chatId)
-    }
-  }
-
-  DisposableEffect(chatId) {
-    if (chatId.isNotBlank()) {
-      ActiveChatTracker.currentChatId = chatId
-    }
-    onDispose {
-      if (ActiveChatTracker.currentChatId == chatId) {
-        ActiveChatTracker.currentChatId = null
-      }
-    }
-  }
-
-  DisposableEffect(lifecycleOwner, chatId) {
+  DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
-      when (event) {
-        Lifecycle.Event.ON_RESUME -> {
-          if (chatId.isNotBlank()) {
-            MioNotificationHelper(context.applicationContext).onChatOpened(chatId)
-          }
-        }
-        Lifecycle.Event.ON_STOP -> {
-          onClearTyping()
-        }
-        else -> Unit
+      if (event == Lifecycle.Event.ON_STOP) {
+        onClearTyping()
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)

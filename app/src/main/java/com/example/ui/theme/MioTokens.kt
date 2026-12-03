@@ -11,6 +11,7 @@ object MioSpacing {
   val lg = 24.dp
   val xl = 32.dp
   val xxl = 48.dp
+  val wallpaperHeaderTopOffset = 145.dp
   val minTouchTarget = 48.dp
 }
 

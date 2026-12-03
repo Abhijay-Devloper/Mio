@@ -4,7 +4,7 @@
   "private": true,
   "description": "Free Vercel serverless backend for Mio high-priority FCM push notifications and TURN credentials (no Firebase Blaze plan needed).",
   "engines": {
-    "node": ">=20.x"
+    "node": "22.x"
   },
   "dependencies": {
     "firebase-admin": "^13.0.0"

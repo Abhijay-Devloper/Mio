@@ -1,21 +1,13 @@
 package com.example
 
-import android.Manifest
 import android.app.Application
-import android.app.Notification
-import android.app.NotificationManager
 import android.content.Context
-import android.os.Build
-import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.config.CatMood
 import com.example.core.crypto.DeviceKeyProtector
 import com.example.core.crypto.EcdhAesCryptoService
-import com.example.core.feedback.ActiveChatTracker
-import com.example.core.feedback.MioNotificationHelper
 import com.example.core.feedback.MoodFeedbackManager
 import com.example.data.remote.MeteredIceServerProvider
-import org.robolectric.Shadows
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -166,131 +158,6 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `notifications pop up 4 times then go silent and suppress active chat`() {
-    val app = ApplicationProvider.getApplicationContext<Application>()
-    Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
-    val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    val shadowNm = Shadows.shadowOf(nm)
-
-    val helper = MioNotificationHelper(app)
-    helper.cancelAll()
-
-    try {
-      // Suppress when actively viewing the chat in foreground
-      ActiveChatTracker.currentChatId = "chat_ab"
-      ActiveChatTracker.isAppInForeground = true
-      helper.showIncomingChatMessage(
-        chatId = "chat_ab",
-        senderDisplayName = "Partner B",
-        senderUsername = "partner_b",
-        messageId = "msg_active_1",
-        messageTimestampMs = 100L,
-        isFromFcm = true,
-      )
-      assertEquals(0, helper.getPopupCount("chat_ab"))
-      assertEquals(0, shadowNm.allNotifications.size)
-
-      // Different user (User C) pops up 4 times, then 5th sits silently on silent channel
-      for (i in 1..4) {
-        helper.showIncomingChatMessage(
-          chatId = "chat_ac",
-          senderDisplayName = "",
-          senderUsername = "user_c",
-          messageId = "msg_c_$i",
-          messageTimestampMs = i * 1_000L,
-          isFromFcm = true,
-        )
-        assertEquals(i, helper.getPopupCount("chat_ac"))
-        val latest = shadowNm.getNotification("chat_ac".hashCode())
-        assertEquals(MioNotificationHelper.CHANNEL_ID, latest.channelId)
-        assertEquals("user_c", latest.extras.getString(Notification.EXTRA_TITLE))
-        assertEquals("Sent you a message !", latest.extras.getString(Notification.EXTRA_TEXT))
-      }
-
-      helper.showIncomingChatMessage(
-        chatId = "chat_ac",
-        senderDisplayName = "",
-        senderUsername = "user_c",
-        messageId = "msg_c_5",
-        messageTimestampMs = 5_000L,
-        isFromFcm = true,
-      )
-      assertEquals(5, helper.getPopupCount("chat_ac"))
-      val silentNotif = shadowNm.getNotification("chat_ac".hashCode())
-      assertEquals(MioNotificationHelper.CHANNEL_ID_SILENT, silentNotif.channelId)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        assertTrue((silentNotif.flags and NotificationCompat.FLAG_ONLY_ALERT_ONCE) != 0)
-      }
-
-      // Opening chat resets popup counter back to 0
-      helper.onChatOpened("chat_ac")
-      assertEquals(0, helper.getPopupCount("chat_ac"))
-    } finally {
-      ActiveChatTracker.currentChatId = null
-      ActiveChatTracker.isAppInForeground = false
-      helper.cancelAll()
-    }
-  }
-
-  @Test
-  fun `incoming call notification posts insistent CallStyle alert and cancels cleanly`() {
-    val app = ApplicationProvider.getApplicationContext<Application>()
-    Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
-    val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    val shadowNm = Shadows.shadowOf(nm)
-
-    val helper = MioNotificationHelper(app)
-    helper.cancelAll()
-
-    try {
-      val invite = com.example.data.model.IncomingCallInvite(
-        callId = "call_123",
-        chatId = "chat_ab",
-        callerId = "caller_1",
-        callerName = "Elena",
-        callerUsername = "elena",
-        type = com.example.data.model.CallType.VIDEO,
-        status = com.example.data.model.CallStatus.RINGING,
-        createdAtMs = 1_700_000_000_000L,
-        transport = com.example.data.model.CallTransport.RTDB,
-      )
-      helper.showIncomingCallNotification(invite)
-
-      val notif = shadowNm.getNotification(MioNotificationHelper.INCOMING_CALL_NOTIFICATION_ID)
-      assertEquals(MioNotificationHelper.CHANNEL_INCOMING_CALLS, notif.channelId)
-      assertEquals(Notification.CATEGORY_CALL, notif.category)
-      assertTrue((notif.flags and Notification.FLAG_INSISTENT) != 0)
-      assertTrue((notif.flags and Notification.FLAG_ONGOING_EVENT) != 0)
-      assertTrue(notif.fullScreenIntent != null)
-
-      helper.cancelIncomingCallNotification("call_123")
-      assertEquals(null, shadowNm.getNotification(MioNotificationHelper.INCOMING_CALL_NOTIFICATION_ID))
-    } finally {
-      helper.cancelAll()
-    }
-  }
-
-  @Test
-  fun `ongoing call notification configures silent CallStyle chronometer notification`() {
-    val app = ApplicationProvider.getApplicationContext<Application>()
-    val helper = MioNotificationHelper(app)
-    val connectedAt = System.currentTimeMillis() - 5_000L
-
-    val notification = helper.buildOngoingCallNotification(
-      peerName = "Elena",
-      statusLabel = "Connected",
-      isConnected = true,
-      connectedAtMs = connectedAt,
-      isVideo = false,
-    )
-
-    assertEquals(MioNotificationHelper.CHANNEL_ONGOING_CALLS, notification.channelId)
-    assertEquals(Notification.CATEGORY_CALL, notification.category)
-    assertTrue((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0)
-    assertTrue(notification.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER))
-  }
-
-  @Test
   fun `call session holder tracks minimized state across screens`() {
     com.example.core.calls.CallSessionHolder.setMinimized(false)
     assertEquals(false, com.example.core.calls.CallSessionHolder.isCallMinimized.value)
@@ -303,19 +170,189 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `chat message channel sets public lockscreen visibility and push relay safely no-ops without url`() = runBlocking {
+  fun `call foreground service binds cleanly and handles task removal`() {
     val app = ApplicationProvider.getApplicationContext<Application>()
-    val helper = MioNotificationHelper(app)
-    helper.ensureChannel()
-    val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val chatChannel = nm.getNotificationChannel(MioNotificationHelper.CHANNEL_ID)
-      assertEquals(Notification.VISIBILITY_PUBLIC, chatChannel.lockscreenVisibility)
-    }
+    val controller = org.robolectric.Robolectric.buildService(
+      com.example.core.calls.MioCallForegroundService::class.java,
+    ).create()
+    val service = controller.get()
+    val binder = service.onBind(android.content.Intent(app, com.example.core.calls.MioCallForegroundService::class.java))
+    assertTrue(binder is com.example.core.calls.MioCallForegroundService.LocalBinder)
 
-    val relay = com.example.data.remote.OkHttpPushNotificationRelay(authProvider = { null })
-    relay.notifyNewMessage("chat_1", "msg_1", "user_2", "Elena", "elena")
-    relay.notifyIncomingCall("call_1", "chat_1", "user_2", "Elena", "elena", com.example.data.model.CallType.AUDIO)
-    relay.notifyCallEnded("call_1", "user_2")
+    service.onTaskRemoved(android.content.Intent(android.content.Intent.ACTION_MAIN))
+    controller.destroy()
+  }
+
+  @Test
+  fun `call audio controller switches loudspeaker and overnight thresholds tolerate brief pauses`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+    val controller = com.example.core.calls.CallAudioController(app)
+
+    controller.startCallAudio(speakerOn = true)
+    assertEquals(android.media.AudioManager.MODE_IN_COMMUNICATION, audioManager.mode)
+
+    controller.setSpeakerphone(false)
+    controller.setSpeakerphone(true)
+    controller.reapplyDesiredSpeakerphone()
+    controller.restore()
+
+    assertTrue(com.example.core.config.MioConstants.CALL_DISCONNECT_GRACE_MS >= 30_000L)
+    assertTrue(com.example.core.config.MioConstants.CALL_MEDIA_STALL_POLLS >= 15)
+  }
+
+  @Test
+  fun `local moments room dao inserts observes and deletes per user`() = runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(
+      app,
+      com.example.data.local.MioDatabase::class.java,
+    ).allowMainThreadQueries().build()
+
+    try {
+      val dao = db.localMomentDao()
+      val older = com.example.data.local.LocalMomentEntity(
+        id = "m1",
+        ownerUid = "user_a",
+        imagePath = "/tmp/m1.jpg",
+        caption = "Coffee walk",
+        createdAtMs = 1_000L,
+      )
+      val newer = com.example.data.local.LocalMomentEntity(
+        id = "m2",
+        ownerUid = "user_a",
+        imagePath = "/tmp/m2.jpg",
+        caption = "Sunset",
+        createdAtMs = 2_000L,
+      )
+      val otherUser = com.example.data.local.LocalMomentEntity(
+        id = "m3",
+        ownerUid = "user_b",
+        imagePath = "/tmp/m3.jpg",
+        caption = "Other",
+        createdAtMs = 3_000L,
+      )
+
+      dao.insert(older)
+      dao.insert(newer)
+      dao.insert(otherUser)
+
+      val userAMoments = dao.getAllForUser("user_a")
+      assertEquals(2, userAMoments.size)
+
+      dao.deleteById("m1", "user_a")
+      assertEquals(1, dao.getAllForUser("user_a").size)
+      assertEquals(1, dao.getAllForUser("user_b").size)
+
+      dao.deleteAllForUser("user_a")
+      assertEquals(0, dao.getAllForUser("user_a").size)
+      assertEquals(1, dao.getAllForUser("user_b").size)
+    } finally {
+      db.close()
+    }
+  }
+
+  @Test
+  fun `call session holder tracks remote call ended signal`() {
+    com.example.core.calls.CallSessionHolder.notifyRemoteCallEnded("call_end_99")
+    assertEquals("call_end_99", com.example.core.calls.CallSessionHolder.remoteEndedCallId.value)
+    com.example.core.calls.CallSessionHolder.consumeRemoteEndedCallId()
+    assertEquals(null, com.example.core.calls.CallSessionHolder.remoteEndedCallId.value)
+  }
+
+  @Test
+  fun `notification helper creates channels and call style ongoing notification`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    com.example.core.notifications.MioNotificationHelper.ensureChannels(app)
+    val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    assertTrue(nm.getNotificationChannel(com.example.core.notifications.MioNotificationHelper.CHANNEL_MESSAGES) != null)
+    assertTrue(nm.getNotificationChannel(com.example.core.notifications.MioNotificationHelper.CHANNEL_INCOMING_CALLS) != null)
+    assertTrue(nm.getNotificationChannel(com.example.core.notifications.MioNotificationHelper.CHANNEL_ONGOING_CALLS) != null)
+    assertTrue(nm.getNotificationChannel(com.example.core.notifications.MioNotificationHelper.CHANNEL_DIAGNOSTICS) != null)
+
+    val notification = com.example.core.notifications.MioNotificationHelper.buildOngoingCallNotification(
+      context = app,
+      peerName = "Partner",
+      statusLabel = "In call",
+      isConnected = true,
+      connectedAtMs = System.currentTimeMillis() - 5_000L,
+    )
+    assertEquals(android.app.Notification.CATEGORY_CALL, notification.category)
+    assertTrue((notification.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0)
+  }
+
+  @Test
+  fun `fcm data push posts incoming call and message notifications cleanly without plaintext`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val shadowApp = org.robolectric.Shadows.shadowOf(app)
+    shadowApp.grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNm = org.robolectric.Shadows.shadowOf(nm)
+
+    val service = org.robolectric.Robolectric.setupService(
+      com.example.core.notifications.MioFirebaseMessagingService::class.java,
+    )
+
+    com.example.core.notifications.ActiveChatTracker.setAppForegrounded(false)
+    service.handleDataPayload(
+      mapOf(
+        "type" to "new_message",
+        "chatId" to "uid1_uid2",
+        "senderUid" to "uid2",
+        "senderName" to "Partner",
+        "messageKind" to "mood",
+        "moodId" to "happy",
+      ),
+    )
+    assertTrue(shadowNm.allNotifications.isNotEmpty())
+
+    service.handleDataPayload(
+      mapOf(
+        "type" to "incoming_call",
+        "callId" to "call_push_1",
+        "chatId" to "uid1_uid2",
+        "callerId" to "uid2",
+        "callerName" to "Partner",
+        "callType" to "audio",
+        "createdAtMs" to System.currentTimeMillis().toString(),
+      ),
+    )
+    assertTrue(
+      shadowNm.getNotification(com.example.core.notifications.MioNotificationHelper.INCOMING_CALL_NOTIFICATION_ID) != null,
+    )
+
+    // call_ended cancels the incoming call notification cleanly
+    service.handleDataPayload(
+      mapOf(
+        "type" to "call_ended",
+        "callId" to "call_push_1",
+      ),
+    )
+    assertEquals(
+      null,
+      shadowNm.getNotification(com.example.core.notifications.MioNotificationHelper.INCOMING_CALL_NOTIFICATION_ID),
+    )
+  }
+
+  @Test
+  fun `call action receiver parses incoming call extras for decline`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val invite = com.example.data.model.IncomingCallInvite(
+      callId = "call_rx_1",
+      chatId = "uid1_uid2",
+      callerId = "uid2",
+      callerName = "Partner",
+      callerUsername = "partner",
+      type = com.example.data.model.CallType.VIDEO,
+      status = com.example.data.model.CallStatus.RINGING,
+      createdAtMs = 123_456L,
+      transport = com.example.data.model.CallTransport.FIRESTORE,
+    )
+    val declineIntent = com.example.core.calls.CallActionReceiver.declineIntent(app, invite)
+    val parsed = com.example.core.notifications.MioNotificationHelper.parseIncomingCallInvite(declineIntent)
+    assertEquals("call_rx_1", parsed?.callId)
+    assertEquals("uid1_uid2", parsed?.chatId)
+    assertEquals(com.example.data.model.CallType.VIDEO, parsed?.type)
+    assertEquals(com.example.data.model.CallTransport.FIRESTORE, parsed?.transport)
   }
 }

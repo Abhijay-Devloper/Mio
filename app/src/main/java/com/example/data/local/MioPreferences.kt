@@ -18,7 +18,6 @@ private val Context.settingsDataStore by preferencesDataStore(name = "mio_user_s
 data class MioUserSettings(
   val hapticsEnabled: Boolean = true,
   val soundsEnabled: Boolean = true,
-  val notificationsEnabled: Boolean = true,
   val showOnlineStatus: Boolean = true,
   val chatWallpaperPath: String? = null,
   val keepSignedIn: Boolean = true,
@@ -44,15 +43,14 @@ data class MioUserSettings(
   val mipNotificationSounds: Boolean = true,
   val mipRingtoneSounds: Boolean = true,
   val mipHelloTune: Boolean = true,
-  // Notifications
-  val messagePreviewEnabled: Boolean = true,
-  val callNotificationsEnabled: Boolean = true,
-  val birthdayAlertsEnabled: Boolean = true,
-  val muteAllUntilMs: Long = 0L,
   // Security
   val appLockEnabled: Boolean = false,
   val appLockType: String = "biometric", // "biometric" or "pin"
   val appLockPin: String = "",
+  // Notifications
+  val notificationsEnabled: Boolean = true,
+  val callNotificationsEnabled: Boolean = true,
+  val pendingFcmToken: String = "",
 )
 
 interface UserSettingsStore {
@@ -64,7 +62,6 @@ interface UserSettingsStore {
 class MioPreferences(private val context: Context) : UserSettingsStore {
   private val hapticsKey = booleanPreferencesKey("haptics_enabled")
   private val soundsKey = booleanPreferencesKey("sounds_enabled")
-  private val notificationsKey = booleanPreferencesKey("notifications_enabled")
   private val showOnlineStatusKey = booleanPreferencesKey("show_online_status")
   private val chatWallpaperPathKey = stringPreferencesKey("chat_wallpaper_path")
   private val keepSignedInKey = booleanPreferencesKey("keep_signed_in")
@@ -90,15 +87,13 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
   private val mipRingtoneKey = booleanPreferencesKey("mip_ringtone_sounds")
   private val mipHelloTuneKey = booleanPreferencesKey("mip_hello_tune")
 
-  private val messagePreviewKey = booleanPreferencesKey("notif_message_preview")
-  private val callNotifsKey = booleanPreferencesKey("notif_call_alerts")
-  private val birthdayAlertsKey = booleanPreferencesKey("notif_birthday_alerts")
-  private val muteAllUntilKey = longPreferencesKey("notif_mute_all_until")
-
   private val appLockEnabledKey = booleanPreferencesKey("sec_app_lock_enabled")
   private val appLockTypeKey = stringPreferencesKey("sec_app_lock_type")
   private val appLockPinKey = stringPreferencesKey("sec_app_lock_pin")
-  private val pendingFcmTokenKey = stringPreferencesKey("pending_fcm_token")
+
+  private val notificationsEnabledKey = booleanPreferencesKey("notif_enabled")
+  private val callNotificationsEnabledKey = booleanPreferencesKey("notif_calls_enabled")
+  private val pendingFcmTokenKey = stringPreferencesKey("notif_pending_fcm_token")
 
   private fun clearedChatsKey(uid: String) = stringPreferencesKey("chat_cleared_map_$uid")
 
@@ -106,7 +101,6 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
     MioUserSettings(
       hapticsEnabled = prefs[hapticsKey] ?: true,
       soundsEnabled = prefs[soundsKey] ?: true,
-      notificationsEnabled = prefs[notificationsKey] ?: true,
       showOnlineStatus = prefs[showOnlineStatusKey] ?: true,
       chatWallpaperPath = prefs[chatWallpaperPathKey],
       keepSignedIn = prefs[keepSignedInKey] ?: true,
@@ -127,13 +121,12 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
       mipNotificationSounds = prefs[mipNotifSoundsKey] ?: true,
       mipRingtoneSounds = prefs[mipRingtoneKey] ?: true,
       mipHelloTune = prefs[mipHelloTuneKey] ?: true,
-      messagePreviewEnabled = prefs[messagePreviewKey] ?: true,
-      callNotificationsEnabled = prefs[callNotifsKey] ?: true,
-      birthdayAlertsEnabled = prefs[birthdayAlertsKey] ?: true,
-      muteAllUntilMs = prefs[muteAllUntilKey] ?: 0L,
       appLockEnabled = prefs[appLockEnabledKey] ?: false,
       appLockType = prefs[appLockTypeKey] ?: "biometric",
       appLockPin = prefs[appLockPinKey] ?: "",
+      notificationsEnabled = prefs[notificationsEnabledKey] ?: true,
+      callNotificationsEnabled = prefs[callNotificationsEnabledKey] ?: true,
+      pendingFcmToken = prefs[pendingFcmTokenKey] ?: "",
     )
   }
 
@@ -186,10 +179,6 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
 
   suspend fun setSoundsEnabled(enabled: Boolean) {
     context.settingsDataStore.edit { it[soundsKey] = enabled }
-  }
-
-  suspend fun setNotificationsEnabled(enabled: Boolean) {
-    context.settingsDataStore.edit { it[notificationsKey] = enabled }
   }
 
   suspend fun setShowOnlineStatus(enabled: Boolean) {
@@ -288,22 +277,6 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
     context.settingsDataStore.edit { it[mipHelloTuneKey] = enabled }
   }
 
-  suspend fun setMessagePreviewEnabled(enabled: Boolean) {
-    context.settingsDataStore.edit { it[messagePreviewKey] = enabled }
-  }
-
-  suspend fun setCallNotificationsEnabled(enabled: Boolean) {
-    context.settingsDataStore.edit { it[callNotifsKey] = enabled }
-  }
-
-  suspend fun setBirthdayAlertsEnabled(enabled: Boolean) {
-    context.settingsDataStore.edit { it[birthdayAlertsKey] = enabled }
-  }
-
-  suspend fun setMuteAllUntilMs(timeMs: Long) {
-    context.settingsDataStore.edit { it[muteAllUntilKey] = timeMs }
-  }
-
   suspend fun setAppLockEnabled(enabled: Boolean) {
     context.settingsDataStore.edit { it[appLockEnabledKey] = enabled }
   }
@@ -316,13 +289,18 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
     context.settingsDataStore.edit { it[appLockPinKey] = pin }
   }
 
-  val pendingFcmToken: Flow<String?> = context.settingsDataStore.data.map { prefs ->
-    prefs[pendingFcmTokenKey]?.takeIf { it.isNotBlank() }
+  suspend fun setNotificationsEnabled(enabled: Boolean) {
+    context.settingsDataStore.edit { it[notificationsEnabledKey] = enabled }
   }
 
-  suspend fun setPendingFcmToken(token: String?) {
+  suspend fun setCallNotificationsEnabled(enabled: Boolean) {
+    context.settingsDataStore.edit { it[callNotificationsEnabledKey] = enabled }
+  }
+
+  suspend fun setPendingFcmToken(token: String) {
     context.settingsDataStore.edit { prefs ->
-      if (token.isNullOrBlank()) prefs.remove(pendingFcmTokenKey) else prefs[pendingFcmTokenKey] = token
+      val clean = token.trim()
+      if (clean.isEmpty()) prefs.remove(pendingFcmTokenKey) else prefs[pendingFcmTokenKey] = clean
     }
   }
 }

@@ -14,3 +14,8 @@
 # Preserve native WebRTC JNI bindings and callbacks in release builds
 -keep class org.webrtc.** { *; }
 -dontwarn org.webrtc.**
+
+# Preserve BuildConfig runtime fields in minified release builds
+-keepclassmembers class com.example.BuildConfig {
+    *;
+}

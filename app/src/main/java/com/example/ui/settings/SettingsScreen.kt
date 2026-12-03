@@ -1,11 +1,8 @@
 package com.example.ui.settings
 
-import android.Manifest
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -14,6 +11,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,9 +25,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
@@ -62,24 +63,39 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import android.graphics.BitmapFactory
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
+import com.example.data.local.LocalMomentEntity
 import com.example.data.local.MioUserSettings
 import com.example.data.model.BlockRecord
 import com.example.data.model.UserProfile
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import com.example.ui.components.ImageCardData
+import com.example.ui.components.LocalMomentOverlayController
+import com.example.ui.components.WigglingCards
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
@@ -92,9 +108,13 @@ fun SettingsScreen(
   settings: MioUserSettings,
   blockedUsers: List<BlockRecord> = emptyList(),
   activeMipPartnerName: String? = null,
+  connectionsCount: Int = 0,
+  moments: List<LocalMomentEntity> = emptyList(),
   isSubmitting: Boolean,
   actionError: String?,
   contentPadding: PaddingValues,
+  onAddMoment: (imagePath: String, caption: String) -> Unit = { _, _ -> },
+  onDeleteMoment: (LocalMomentEntity) -> Unit = {},
   onUpdateDisplayName: (String) -> Unit,
   onUpdateProfile: (displayName: String, bio: String, photoUrl: String) -> Unit = { _, _, _ -> },
   onChangeUsername: (oldName: String, newName: String, onSuccess: () -> Unit) -> Unit = { _, _, _ -> },
@@ -103,7 +123,6 @@ fun SettingsScreen(
   onUnlinkMip: () -> Unit = {},
   onToggleHaptics: (Boolean) -> Unit,
   onToggleSounds: (Boolean) -> Unit,
-  onToggleNotifications: (Boolean) -> Unit,
   onToggleShowOnlineStatus: (Boolean) -> Unit,
   onSetWallpaperPath: (String?) -> Unit,
   onSetBio: (String) -> Unit = {},
@@ -120,13 +139,11 @@ fun SettingsScreen(
   onSetWhoCanCallMe: (String) -> Unit = {},
   onSetCallDataSaverEnabled: (Boolean) -> Unit = {},
   onSetCallRingtone: (String) -> Unit = {},
+  onSetNotificationsEnabled: (Boolean) -> Unit = {},
+  onSetCallNotificationsEnabled: (Boolean) -> Unit = {},
   onSetMipNotificationSounds: (Boolean) -> Unit = {},
   onSetMipRingtoneSounds: (Boolean) -> Unit = {},
   onSetMipHelloTune: (Boolean) -> Unit = {},
-  onSetMessagePreviewEnabled: (Boolean) -> Unit = {},
-  onSetCallNotificationsEnabled: (Boolean) -> Unit = {},
-  onSetBirthdayAlertsEnabled: (Boolean) -> Unit = {},
-  onSetMuteAllUntilMs: (Long) -> Unit = {},
   onSetAppLockEnabled: (Boolean) -> Unit = {},
   onSetAppLockType: (String) -> Unit = {},
   onSetAppLockPin: (String) -> Unit = {},
@@ -146,18 +163,56 @@ fun SettingsScreen(
   var showEditProfileDialog by rememberSaveable { mutableStateOf(false) }
   var showChangeUsernameDialog by rememberSaveable { mutableStateOf(false) }
   var pendingUnblockTarget by remember { mutableStateOf<BlockRecord?>(null) }
-  var showMuteDurationDialog by rememberSaveable { mutableStateOf(false) }
   var showAppLockDialog by rememberSaveable { mutableStateOf(false) }
   var showDeleteStepOne by rememberSaveable { mutableStateOf(false) }
   var showDeleteStepTwo by rememberSaveable { mutableStateOf(false) }
   var deleteConfirmText by rememberSaveable { mutableStateOf("") }
   var pendingWallpaperUri by remember { mutableStateOf<Uri?>(null) }
+  var pendingMomentUri by remember { mutableStateOf<Uri?>(null) }
+  var selectedMoment by remember { mutableStateOf<LocalMomentEntity?>(null) }
 
   val wallpaperPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
   ) { uri ->
     if (uri != null) {
       pendingWallpaperUri = uri
+    }
+  }
+
+  val momentPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) {
+      pendingMomentUri = uri
+    }
+  }
+
+  val profilePhotoPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) {
+      scope.launch(Dispatchers.IO) {
+        runCatching {
+          val inputStream = context.contentResolver.openInputStream(uri)
+          val bmp = BitmapFactory.decodeStream(inputStream)
+          inputStream?.close()
+          if (bmp != null) {
+            context.filesDir.listFiles()?.forEach { existing ->
+              if (existing.name.startsWith("profile_photo") && existing.name.endsWith(".jpg")) {
+                existing.delete()
+              }
+            }
+            val file = File(context.filesDir, "profile_photo_${System.currentTimeMillis()}.jpg")
+            FileOutputStream(file).use { outputStream ->
+              bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, outputStream)
+              outputStream.flush()
+            }
+            withContext(Dispatchers.Main) {
+              onSetProfilePhotoPath(file.absolutePath)
+            }
+          }
+        }
+      }
     }
   }
 
@@ -284,11 +339,27 @@ fun SettingsScreen(
             .padding(horizontal = MioSpacing.md, vertical = MioSpacing.md),
           verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
         ) {
-          // Profile Header Card with avatar, details, edit button
+          // Profile Header Card with avatar, details, edit button, real stats & local moments
           ProfileHeaderCard(
             profile = profile,
-            bio = if (profile.bio.isNotBlank()) profile.bio else settings.bio,
+            bio = profile.bio.ifBlank { settings.bio },
+            profilePhotoPath = settings.profilePhotoPath,
+            activeMipPartnerName = activeMipPartnerName,
+            connectionsCount = connectionsCount,
+            isActiveStatusOn = settings.showOnlineStatus && settings.activeNowEnabled,
+            moments = moments,
+            onChangePhotoClick = {
+              profilePhotoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+              )
+            },
             onEditClick = { showEditProfileDialog = true },
+            onAddMomentClick = {
+              momentPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+              )
+            },
+            onMomentClick = { moment -> selectedMoment = moment },
           )
         }
       } else if (currentCategory == null) {
@@ -391,6 +462,14 @@ fun SettingsScreen(
                 onSetCallRingtone = { onSetCallRingtone(it) },
               )
             }
+            SettingsSectionKey.NOTIFICATIONS -> {
+              NotificationsSectionContent(
+                profile = profile,
+                settings = settings,
+                onToggleNotificationsEnabled = onSetNotificationsEnabled,
+                onToggleCallNotificationsEnabled = onSetCallNotificationsEnabled,
+              )
+            }
             SettingsSectionKey.MIP -> {
               MipSectionContent(
                 settings = settings,
@@ -402,16 +481,6 @@ fun SettingsScreen(
                   onSetMipHelloTune(it)
                   onToggleHaptics(it)
                 },
-              )
-            }
-            SettingsSectionKey.NOTIFICATIONS -> {
-              NotificationsSectionContent(
-                settings = settings,
-                onToggleMessageNotifications = { onToggleNotifications(it) },
-                onToggleMessagePreview = { onSetMessagePreviewEnabled(it) },
-                onToggleCallNotifications = { onSetCallNotificationsEnabled(it) },
-                onToggleBirthdayAlerts = { onSetBirthdayAlertsEnabled(it) },
-                onOpenMuteDurationDialog = { showMuteDurationDialog = true },
               )
             }
             SettingsSectionKey.SECURITY -> {
@@ -440,6 +509,12 @@ fun SettingsScreen(
     EditProfileDialog(
       profile = profile,
       initialBio = settings.bio,
+      profilePhotoPath = settings.profilePhotoPath,
+      onPickProfilePhoto = {
+        profilePhotoPickerLauncher.launch(
+          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
+      },
       onDismiss = { showEditProfileDialog = false },
       onSave = { newName, newBio ->
         onUpdateProfile(newName, newBio, "")
@@ -472,13 +547,6 @@ fun SettingsScreen(
     )
   }
 
-  if (showMuteDurationDialog) {
-    MuteAllDurationDialog(
-      onDismiss = { showMuteDurationDialog = false },
-      onSelectDuration = onSetMuteAllUntilMs,
-    )
-  }
-
   if (showAppLockDialog) {
     AppLockSetupDialog(
       initialType = settings.appLockType,
@@ -498,6 +566,29 @@ fun SettingsScreen(
       onApply = { path ->
         onSetWallpaperPath(path)
         pendingWallpaperUri = null
+      },
+    )
+  }
+
+  pendingMomentUri?.let { uri ->
+    AddMomentDialog(
+      ownerUid = profile.uid,
+      imageUri = uri,
+      onDismiss = { pendingMomentUri = null },
+      onSaveMoment = { imagePath, caption ->
+        onAddMoment(imagePath, caption)
+        pendingMomentUri = null
+      },
+    )
+  }
+
+  selectedMoment?.let { moment ->
+    MomentViewerDialog(
+      moment = moment,
+      onDismiss = { selectedMoment = null },
+      onDelete = {
+        onDeleteMoment(moment)
+        selectedMoment = null
       },
     )
   }
@@ -599,115 +690,148 @@ fun SettingsScreen(
 private fun ProfileHeaderCard(
   profile: UserProfile,
   bio: String,
+  profilePhotoPath: String?,
+  activeMipPartnerName: String?,
+  connectionsCount: Int,
+  isActiveStatusOn: Boolean,
+  moments: List<LocalMomentEntity>,
+  onChangePhotoClick: () -> Unit,
   onEditClick: () -> Unit,
+  onAddMomentClick: () -> Unit,
+  onMomentClick: (LocalMomentEntity) -> Unit,
 ) {
-  Surface(
-    shape = RoundedCornerShape(32.dp),
-    color = MioColors.CardSurface,
-    border = BorderStroke(1.dp, MioColors.SubtleBorder),
+  val profileBitmap = remember(profilePhotoPath) {
+    if (!profilePhotoPath.isNullOrBlank()) {
+      runCatching {
+        val file = File(profilePhotoPath)
+        if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
+      }.getOrNull()
+    } else null
+  }
+
+  Column(
     modifier = Modifier
       .fillMaxWidth()
-      .height(420.dp),
+      .padding(horizontal = MioSpacing.md),
+    verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
   ) {
-    Box(modifier = Modifier.fillMaxSize()) {
-      // Background with SVG default profile illustration
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .background(Brush.verticalGradient(listOf(MioColors.PlumBase, MioColors.PureBlack))),
-        contentAlignment = Alignment.Center,
-      ) {
-        Icon(
-          painter = painterResource(id = R.drawable.ic_default_profile),
-          contentDescription = null,
-          tint = MioColors.RoseAccent,
-          modifier = Modifier.size(96.dp),
-        )
-      }
-
-      // Bottom Blur / Gradient Overlay
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(240.dp)
-          .align(Alignment.BottomCenter)
-          .background(
-            Brush.verticalGradient(
-              colors = listOf(
-                Color.Transparent,
-                MioColors.PureBlack.copy(alpha = 0.8f),
-                MioColors.PureBlack.copy(alpha = 0.98f),
-              )
-            )
-          ),
-      )
-
-      // Content at bottom
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .align(Alignment.BottomCenter)
-          .padding(MioSpacing.lg),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.weight(1f),
-          ) {
-            Text(
-              text = profile.displayName.ifBlank { "Mio User" },
-              style = MaterialTheme.typography.headlineSmall.copy(
-                fontWeight = FontWeight.Bold,
-                color = MioColors.PrimaryText,
-              ),
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-            Icon(
-              imageVector = Icons.Outlined.CheckCircle,
-              contentDescription = "Verified",
-              tint = MioColors.RoseAccent,
-              modifier = Modifier.size(20.dp),
-            )
-          }
-        }
-
-        Text(
-          text = "@${profile.username} • End-to-End Encrypted",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MioColors.MutedText,
-        )
-
-        if (bio.isNotBlank()) {
-          Text(
-            text = bio,
-            style = MaterialTheme.typography.bodySmall,
-            color = MioColors.PrimaryText.copy(alpha = 0.9f),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
+    // 1. Main Profile Card with Full-Bleed Portrait + Bottom Scrim
+    Surface(
+      shape = RoundedCornerShape(32.dp),
+      color = MioColors.CardSurface,
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(440.dp),
+    ) {
+      Box(modifier = Modifier.fillMaxSize()) {
+        // Full-bleed portrait background photo
+        if (profileBitmap != null) {
+          Image(
+            bitmap = profileBitmap.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+          )
+        } else {
+          Image(
+            painter = painterResource(id = R.drawable.auth_bg),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
           )
         }
 
-        Spacer(Modifier.height(2.dp))
 
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
+
+        // Smooth bottom gradient scrim
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(280.dp)
+            .align(Alignment.BottomCenter)
+            .background(
+              Brush.verticalGradient(
+                colors = listOf(
+                  Color.Transparent,
+                  MioColors.PureBlack.copy(alpha = 0.7f),
+                  MioColors.PureBlack.copy(alpha = 0.95f),
+                  MioColors.PureBlack,
+                )
+              )
+            ),
+        )
+
+        // Content at bottom
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .align(Alignment.BottomCenter)
+            .padding(MioSpacing.lg),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           Row(
-            horizontalArrangement = Arrangement.spacedBy(MioSpacing.md),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              modifier = Modifier.weight(1f),
+            ) {
+              Text(
+                text = profile.displayName.ifBlank { profile.username.ifBlank { MioCopy.APP_NAME } },
+                style = MaterialTheme.typography.headlineSmall.copy(
+                  fontWeight = FontWeight.Bold,
+                  color = MioColors.PrimaryText,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (profile.username.isNotBlank()) {
+                Icon(
+                  imageVector = Icons.Outlined.CheckCircle,
+                  contentDescription = "Verified",
+                  tint = MioColors.RoseAccent,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+            }
+          }
+
+          val handleLine = if (profile.username.isNotBlank()) {
+            "@${profile.username} • End-to-End Encrypted"
+          } else {
+            "End-to-End Encrypted"
+          }
+          Text(
+            text = handleLine,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MioColors.MutedText,
+          )
+
+          if (bio.isNotBlank()) {
+            Text(
+              text = bio,
+              style = MaterialTheme.typography.bodySmall,
+              color = MioColors.PrimaryText.copy(alpha = 0.9f),
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+
+          Spacer(Modifier.height(4.dp))
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
           ) {
             Row(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(4.dp),
+              modifier = Modifier.weight(1f),
             ) {
               Icon(
                 imageVector = Icons.Outlined.Favorite,
@@ -716,39 +840,264 @@ private fun ProfileHeaderCard(
                 modifier = Modifier.size(16.dp),
               )
               Text(
-                text = "Mio Couple",
+                text = if (!activeMipPartnerName.isNullOrBlank()) {
+                  "Sealed with $activeMipPartnerName"
+                } else {
+                  "Private Space"
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = MioColors.PrimaryText,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             }
-          }
 
-          Button(
-            onClick = onEditClick,
-            colors = ButtonDefaults.buttonColors(containerColor = MioColors.PrimaryText),
-            shape = RoundedCornerShape(MioRadii.pill),
-            modifier = Modifier.testTag("profile_edit_button"),
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Button(
+              onClick = onEditClick,
+              colors = ButtonDefaults.buttonColors(containerColor = MioColors.PrimaryText),
+              shape = RoundedCornerShape(MioRadii.pill),
+              modifier = Modifier
+                .heightIn(min = 40.dp)
+                .testTag("profile_edit_button"),
             ) {
-              Icon(
-                imageVector = Icons.Outlined.Edit,
-                contentDescription = null,
-                tint = MioColors.PureBlack,
-                modifier = Modifier.size(16.dp),
-              )
-              Text(
-                text = "Edit Profile",
-                color = MioColors.PureBlack,
-                fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.labelLarge,
-              )
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Outlined.Edit,
+                  contentDescription = null,
+                  tint = MioColors.PureBlack,
+                  modifier = Modifier.size(16.dp),
+                )
+                Text(
+                  text = "Edit Profile",
+                  color = MioColors.PureBlack,
+                  fontWeight = FontWeight.Bold,
+                  style = MaterialTheme.typography.labelLarge,
+                )
+              }
             }
           }
         }
+      }
+    }
+
+    // 2. Real Stats Row Under the Bio (Connections, Local Moments, Live Active Status)
+    Surface(
+      shape = RoundedCornerShape(24.dp),
+      color = MioColors.CardSurface,
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(76.dp),
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(horizontal = MioSpacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceAround,
+      ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+          Text(
+            text = connectionsCount.toString(),
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = MioColors.PrimaryText,
+            modifier = Modifier.testTag("profile_connections_count"),
+          )
+          Text(
+            text = "Connections",
+            style = MaterialTheme.typography.labelSmall,
+            color = MioColors.MutedText,
+          )
+        }
+
+        Box(
+          modifier = Modifier
+            .width(1.dp)
+            .height(28.dp)
+            .background(MioColors.SubtleBorder)
+        )
+
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+          Text(
+            text = moments.size.toString(),
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = MioColors.PrimaryText,
+            modifier = Modifier.testTag("profile_moments_count"),
+          )
+          Text(
+            text = "Moments",
+            style = MaterialTheme.typography.labelSmall,
+            color = MioColors.MutedText,
+          )
+        }
+
+        Box(
+          modifier = Modifier
+            .width(1.dp)
+            .height(28.dp)
+            .background(MioColors.SubtleBorder)
+        )
+
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            Text(
+              text = if (isActiveStatusOn) MioCopy.PROFILE_STATUS_ACTIVE else MioCopy.PROFILE_STATUS_PAUSED,
+              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+              color = if (isActiveStatusOn) MioColors.OnlineGreen else MioColors.MutedText,
+              modifier = Modifier.testTag("profile_active_status_text"),
+            )
+            Box(
+              modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(if (isActiveStatusOn) MioColors.OnlineGreen else MioColors.MutedText)
+            )
+          }
+          Text(
+            text = "Status",
+            style = MaterialTheme.typography.labelSmall,
+            color = MioColors.MutedText,
+          )
+        }
+      }
+    }
+
+    // 3. Moments Carousel (Stored Locally on This Phone)
+    Column(
+      modifier = Modifier.fillMaxWidth(),
+      verticalArrangement = Arrangement.spacedBy(MioSpacing.sm),
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Text(
+            text = "Moments",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = MioColors.PrimaryText,
+          )
+          Text(
+            text = MioCopy.PROFILE_EMPTY_MOMENTS_BODY,
+            style = MaterialTheme.typography.labelSmall,
+            color = MioColors.MutedText,
+          )
+        }
+
+        Surface(
+          shape = RoundedCornerShape(MioRadii.pill),
+          color = MioColors.CardSurface,
+          border = BorderStroke(1.dp, MioColors.SubtleBorder),
+          modifier = Modifier
+            .heightIn(min = 36.dp)
+            .clickable(onClick = onAddMomentClick)
+            .testTag("add_moment_tile"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Add,
+              contentDescription = "Add Moment",
+              tint = MioColors.RoseAccent,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = "Add Moment",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+              color = MioColors.PrimaryText,
+            )
+          }
+        }
+      }
+
+      if (moments.isEmpty()) {
+        Surface(
+          shape = RoundedCornerShape(24.dp),
+          color = MioColors.CardSurface,
+          border = BorderStroke(1.dp, MioColors.SubtleBorder),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(140.dp)
+            .clickable(onClick = onAddMomentClick)
+            .testTag("empty_moments_card"),
+        ) {
+          Column(
+            modifier = Modifier
+              .fillMaxSize()
+              .padding(MioSpacing.md),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+          ) {
+            Text(
+              text = MioCopy.PROFILE_EMPTY_MOMENTS_TITLE,
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+              color = MioColors.PrimaryText,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+              text = "Tap Add Moment to post a photo stored on your phone.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MioColors.MutedText,
+              textAlign = TextAlign.Center,
+            )
+          }
+        }
+      } else {
+        val displayUsername = remember(profile.username, profile.displayName) {
+          profile.username.ifBlank { profile.displayName.ifBlank { MioCopy.APP_NAME } }
+        }
+        val cards = remember(moments, profilePhotoPath, displayUsername) {
+          moments.mapIndexed { index, moment ->
+            val dateLabel = SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(moment.createdAtMs))
+            ImageCardData(
+              id = index,
+              avatarRes = 0,
+              imagePath = moment.imagePath,
+              avatarPath = profilePhotoPath,
+              username = displayUsername,
+              caption = moment.caption.ifBlank { dateLabel },
+              contentDescription = moment.caption.ifBlank { "Moment from $dateLabel" },
+            )
+          }
+        }
+        val momentOverlay = LocalMomentOverlayController.current
+        WigglingCards(
+          cards = cards,
+          initialIndex = 0,
+          hiddenCardId = momentOverlay?.hiddenCardId,
+          onCardClick = { card, bounds ->
+            if (momentOverlay != null) {
+              momentOverlay.openExpanded(card, bounds)
+            } else {
+              moments.getOrNull(card.id)?.let(onMomentClick)
+            }
+          },
+          onPinchStart = { card, bounds ->
+            momentOverlay?.startPeek(card, bounds)
+          },
+          onPinchTransform = { zoomChange, panChange ->
+            momentOverlay?.updatePeekTransform(zoomChange, panChange)
+          },
+          onPinchEnd = {
+            momentOverlay?.endPeek()
+          },
+          onMoreClick = { card ->
+            moments.getOrNull(card.id)?.let(onMomentClick)
+          },
+        )
       }
     }
   }

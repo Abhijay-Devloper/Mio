@@ -281,70 +281,80 @@ fun ActiveCallScreen(
     }
 
     // Bottom Call Controls Bar
-    Surface(
+    Column(
       modifier = Modifier
         .align(Alignment.BottomCenter)
         .padding(horizontal = MioSpacing.md, vertical = MioSpacing.lg)
         .navigationBarsPadding(),
-      shape = RoundedCornerShape(MioRadii.pill),
-      color = MioColors.CardSurface.copy(alpha = 0.92f),
-      border = BorderStroke(1.dp, MioColors.SubtleBorder),
-      tonalElevation = 10.dp,
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(MioSpacing.sm),
     ) {
-      Row(
-        modifier = Modifier.padding(horizontal = MioSpacing.md, vertical = MioSpacing.sm),
-        horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm),
-        verticalAlignment = Alignment.CenterVertically,
+      Surface(
+        shape = RoundedCornerShape(MioRadii.pill),
+        color = MioColors.CardSurface.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, MioColors.SubtleBorder),
+        tonalElevation = 10.dp,
       ) {
-        CallControlCircleButton(
-          icon = if (callState.isMicMuted) Icons.Outlined.MicOff else Icons.Outlined.Mic,
-          contentDescription = if (callState.isMicMuted) "Unmute microphone" else "Mute microphone",
-          active = callState.isMicMuted,
-          onClick = onToggleMic,
-          tag = "call_mute_button",
-        )
-
-        if (isVideoCall) {
-          CallControlCircleButton(
-            icon = if (callState.isCameraEnabled) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
-            contentDescription = if (callState.isCameraEnabled) "Turn camera off" else "Turn camera on",
-            active = !callState.isCameraEnabled,
-            onClick = onToggleCamera,
-            tag = "call_camera_toggle_button",
-          )
-          CallControlCircleButton(
-            icon = Icons.Outlined.FlipCameraAndroid,
-            contentDescription = "Switch camera",
-            active = false,
-            enabled = callState.isCameraEnabled,
-            onClick = onFlipCamera,
-            tag = "call_flip_camera_button",
-          )
-        }
-
-        CallControlCircleButton(
-          icon = if (callState.isSpeakerOn) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeDown,
-          contentDescription = if (callState.isSpeakerOn) "Switch to earpiece" else "Switch to speaker",
-          active = callState.isSpeakerOn,
-          onClick = onToggleSpeaker,
-          tag = "call_speaker_button",
-        )
-
-        Surface(
-          onClick = onEndCall,
-          shape = CircleShape,
-          color = MioColors.DangerEmber,
-          modifier = Modifier
-            .size(54.dp)
-            .testTag("call_end_button"),
+        Row(
+          modifier = Modifier.padding(horizontal = MioSpacing.md, vertical = MioSpacing.sm),
+          horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm),
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          Box(contentAlignment = Alignment.Center) {
-            Icon(
-              imageVector = Icons.Outlined.CallEnd,
-              contentDescription = "End call",
-              tint = MioColors.PrimaryText,
-              modifier = Modifier.size(24.dp),
+          CallControlCircleButton(
+            icon = if (callState.isMicMuted) Icons.Outlined.MicOff else Icons.Outlined.Mic,
+            contentDescription = if (callState.isMicMuted) "Unmute microphone" else "Mute microphone",
+            active = callState.isMicMuted,
+            onClick = onToggleMic,
+            tag = "call_mute_button",
+          )
+
+          if (isVideoCall) {
+            CallControlCircleButton(
+              icon = if (callState.isCameraEnabled) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
+              contentDescription = if (callState.isCameraEnabled) "Turn camera off" else "Turn camera on",
+              active = !callState.isCameraEnabled,
+              onClick = onToggleCamera,
+              tag = "call_camera_toggle_button",
             )
+            CallControlCircleButton(
+              icon = Icons.Outlined.FlipCameraAndroid,
+              contentDescription = "Switch camera",
+              active = false,
+              enabled = callState.isCameraEnabled,
+              onClick = onFlipCamera,
+              tag = "call_flip_camera_button",
+            )
+          }
+
+          CallControlCircleButton(
+            icon = if (callState.isSpeakerOn || isVideoCall) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeDown,
+            contentDescription = when {
+              isVideoCall -> MioCopy.CALL_SPEAKER_LOCKED_VIDEO
+              callState.isSpeakerOn -> "Switch to earpiece"
+              else -> "Switch to speaker"
+            },
+            active = if (isVideoCall) true else callState.isSpeakerOn,
+            enabled = !isVideoCall,
+            onClick = onToggleSpeaker,
+            tag = "call_speaker_button",
+          )
+
+          Surface(
+            onClick = onEndCall,
+            shape = CircleShape,
+            color = MioColors.DangerEmber,
+            modifier = Modifier
+              .size(54.dp)
+              .testTag("call_end_button"),
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = Icons.Outlined.CallEnd,
+                contentDescription = "End call",
+                tint = MioColors.PrimaryText,
+                modifier = Modifier.size(24.dp),
+              )
+            }
           }
         }
       }
@@ -474,7 +484,11 @@ private fun CallControlCircleButton(
     onClick = onClick,
     enabled = enabled,
     shape = CircleShape,
-    color = if (active) MioColors.RoseAccent else MioColors.ReceivedBubble,
+    color = when {
+      active && !enabled -> MioColors.RoseAccent.copy(alpha = 0.72f)
+      active -> MioColors.RoseAccent
+      else -> MioColors.ReceivedBubble
+    },
     modifier = Modifier
       .size(50.dp)
       .testTag(tag),
@@ -484,8 +498,8 @@ private fun CallControlCircleButton(
         imageVector = icon,
         contentDescription = contentDescription,
         tint = when {
-          !enabled -> MioColors.MutedText.copy(alpha = 0.4f)
           active -> MioColors.PureBlack
+          !enabled -> MioColors.MutedText.copy(alpha = 0.4f)
           else -> MioColors.PrimaryText
         },
         modifier = Modifier.size(22.dp),

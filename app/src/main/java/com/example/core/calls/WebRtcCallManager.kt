@@ -5,9 +5,9 @@ import android.util.Log
 import com.example.R
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
-import com.example.core.feedback.ActiveChatTracker
-import com.example.core.feedback.MioNotificationHelper
-import com.example.data.local.MioPreferences
+import com.example.core.notifications.MioNotificationHelper
+import com.example.core.notifications.OkHttpPushNotificationRelay
+import com.example.core.notifications.PushNotificationRelay
 import com.example.data.model.ActiveCallUiState
 import com.example.data.model.CallConnectionMode
 import com.example.data.model.CallStatus
@@ -19,8 +19,6 @@ import com.example.data.model.UserProfile
 import com.example.data.remote.CallSignalingService
 import com.example.data.remote.IceServerProvider
 import com.example.data.remote.MeteredIceServerProvider
-import com.example.data.remote.OkHttpPushNotificationRelay
-import com.example.data.remote.PushNotificationRelay
 import com.example.data.remote.RtdbCallSignalingRepository
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CoroutineScope
@@ -78,8 +76,6 @@ class WebRtcCallManager(
 ) {
 
   private val appContext = context.applicationContext
-  private val notificationHelper = MioNotificationHelper(appContext)
-  private val preferences = MioPreferences(appContext)
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
   private val _incomingInvite = MutableStateFlow<IncomingCallInvite?>(null)
@@ -120,16 +116,27 @@ class WebRtcCallManager(
   private val pendingLocalCandidates = mutableListOf<IceCandidateSignal>()
   private val processedCandidateIds = mutableSetOf<String>()
   private var currentCallId: String? = null
+  private var currentChatIdForCleanup: String? = null
   private var currentReceiverIdForCleanup: String? = null
+  private var currentPeerUidForPush: String? = null
+  private var watchedIncomingUid: String? = null
   private var isCurrentCaller: Boolean = false
   private var isEndingCall: Boolean = false
+  private var wasCameraPausedByScreenLock: Boolean = false
 
   fun startIncomingCallListener(myUid: String) {
-    incomingWatchJob?.cancel()
     if (!MioConstants.SAFE_ID_REGEX.matches(myUid)) {
+      watchedIncomingUid = null
+      incomingWatchJob?.cancel()
       _incomingInvite.value = null
+      MioNotificationHelper.cancelIncomingCallNotification(appContext)
       return
     }
+    if (watchedIncomingUid == myUid && incomingWatchJob?.isActive == true) {
+      return
+    }
+    watchedIncomingUid = myUid
+    incomingWatchJob?.cancel()
     incomingWatchJob = scope.launch {
       signaling.observeIncomingCalls(myUid).collect { invite ->
         val inActiveCall = _activeCall.value != null
@@ -137,43 +144,101 @@ class WebRtcCallManager(
         val previousId = _incomingInvite.value?.callId
         _incomingInvite.value = filtered
         if (filtered != null) {
-          if (ActiveChatTracker.isAppInForeground) {
-            notificationHelper.cancelIncomingCallNotification(filtered.callId)
-            if (filtered.callId != previousId) {
-              audioController.startIncomingRingtone()
-            }
-          } else {
-            audioController.stopIncomingRingtone()
-            val settings = runCatching { preferences.settings.first() }.getOrNull()
-            val canRing = (settings?.notificationsEnabled ?: true) &&
-              (settings?.callNotificationsEnabled ?: true) &&
-              (settings?.muteAllUntilMs ?: 0L) <= System.currentTimeMillis() &&
-              (settings?.whoCanCallMe ?: "accepted") != "nobody"
-            if (canRing) {
-              notificationHelper.showIncomingCallNotification(filtered)
-            }
+          if (filtered.callId != previousId) {
+            audioController.startIncomingRingtone()
           }
         } else {
           audioController.stopIncomingRingtone()
-          notificationHelper.cancelIncomingCallNotification(previousId)
+          MioNotificationHelper.cancelIncomingCallNotification(appContext)
         }
       }
+    }
+  }
+
+  fun presentIncomingInviteFromPush(invite: IncomingCallInvite) {
+    if (_activeCall.value != null) return
+    signaling.registerIncomingCallContext(invite.callId, invite.chatId, invite.transport)
+    val previousId = _incomingInvite.value?.callId
+    _incomingInvite.value = invite
+    if (previousId != invite.callId) {
+      audioController.startIncomingRingtone()
+    }
+  }
+
+  fun clearIncomingInviteIfMatches(callId: String) {
+    MioNotificationHelper.cancelIncomingCallNotification(appContext)
+    if (_incomingInvite.value?.callId == callId) {
+      _incomingInvite.value = null
+      audioController.stopIncomingRingtone()
+    }
+  }
+
+  fun onPendingIncomingInvitePresented(invite: IncomingCallInvite) {
+    if (_activeCall.value != null) return
+    audioController.startIncomingRingtone()
+  }
+
+  fun stopPendingRingtone() {
+    if (_activeCall.value == null && _incomingInvite.value == null) {
+      audioController.stopIncomingRingtone()
     }
   }
 
   fun onAppForegrounded() {
     val invite = _incomingInvite.value
     if (invite != null && _activeCall.value == null) {
-      notificationHelper.cancelIncomingCallNotification(invite.callId)
       audioController.startIncomingRingtone()
+    }
+    val current = _activeCall.value
+    if (current != null) {
+      if (wasCameraPausedByScreenLock && current.type == CallType.VIDEO && !current.isCameraEnabled) {
+        wasCameraPausedByScreenLock = false
+        val track = localVideoTrack
+        val capturer = videoCapturer
+        if (track != null && capturer != null) {
+          track.setEnabled(true)
+          scope.launch(Dispatchers.IO) {
+            runCatching { capturer.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS) }
+          }
+          _activeCall.value = current.copy(isCameraEnabled = true)
+        }
+      }
+      val updated = _activeCall.value ?: current
+      MioCallForegroundService.startOrUpdate(
+        context = appContext,
+        peerName = updated.peerName,
+        isVideo = updated.type == CallType.VIDEO && updated.isCameraEnabled,
+      )
+      audioController.setSpeakerphone(updated.isSpeakerOn)
+      TelecomCallBridge.setSpeakerphone(updated.callId, updated.isSpeakerOn)
     }
   }
 
-  fun onAppBackgrounded() {
+  fun onAppBackgrounded(isScreenInteractive: Boolean = true) {
     val invite = _incomingInvite.value
     if (invite != null && _activeCall.value == null) {
       audioController.stopIncomingRingtone()
     }
+    val current = _activeCall.value ?: return
+    if (!isScreenInteractive && current.type == CallType.VIDEO && current.isCameraEnabled) {
+      wasCameraPausedByScreenLock = true
+      localVideoTrack?.setEnabled(false)
+      val capturer = videoCapturer
+      scope.launch(Dispatchers.IO) {
+        runCatching { capturer?.stopCapture() }
+      }
+      _activeCall.value = current.copy(isCameraEnabled = false)
+      MioCallForegroundService.startOrUpdate(
+        context = appContext,
+        peerName = current.peerName,
+        isVideo = false,
+      )
+    }
+  }
+
+  fun onNetworkRestored() {
+    if (_activeCall.value == null || isEndingCall) return
+    signaling.ensureOnline()
   }
 
   fun startCall(
@@ -194,7 +259,7 @@ class WebRtcCallManager(
     }
 
     audioController.stopIncomingRingtone()
-    notificationHelper.cancelIncomingCallNotification()
+    MioNotificationHelper.cancelIncomingCallNotification(appContext)
     _incomingInvite.value = null
     CallSessionHolder.setMinimized(false)
 
@@ -202,8 +267,11 @@ class WebRtcCallManager(
     val callType = if (isVideo) CallType.VIDEO else CallType.AUDIO
     isCurrentCaller = true
     currentCallId = callId
+    currentChatIdForCleanup = chatId
     currentReceiverIdForCleanup = receiverId
+    currentPeerUidForPush = receiverId
     isEndingCall = false
+    wasCameraPausedByScreenLock = false
     remoteDescriptionSet = false
     callSessionReadyForCandidates = false
     pendingRemoteCandidates.clear()
@@ -227,6 +295,7 @@ class WebRtcCallManager(
       eglContext = egl.eglBaseContext,
     )
     MioCallForegroundService.startOrUpdate(appContext, resolvedPeerName, isVideo)
+    TelecomCallBridge.startOutgoingCall(appContext, callId, resolvedPeerName, isVideo)
 
     scope.launch {
       try {
@@ -241,6 +310,8 @@ class WebRtcCallManager(
           iceServers = iceServers,
         )
         peerConnection = pc
+        audioController.setSpeakerphone(isVideo)
+        TelecomCallBridge.setSpeakerphone(callId, isVideo)
 
         val offerConstraints = MediaConstraints().apply {
           mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
@@ -269,10 +340,9 @@ class WebRtcCallManager(
           pushRelay.notifyIncomingCall(
             callId = callId,
             chatId = chatId,
-            receiverUid = receiverId,
-            callerName = callerProfile.displayName.ifBlank { callerProfile.username },
-            callerUsername = callerProfile.username,
+            recipientUid = receiverId,
             callType = callType,
+            transport = signaling.getCallTransport(callId),
           )
         }
 
@@ -294,7 +364,7 @@ class WebRtcCallManager(
   fun answerCall(invite: IncomingCallInvite, myUid: String) {
     if (_activeCall.value != null) return
     audioController.stopIncomingRingtone()
-    notificationHelper.cancelIncomingCallNotification(invite.callId)
+    MioNotificationHelper.cancelIncomingCallNotification(appContext)
     _incomingInvite.value = null
     CallSessionHolder.setMinimized(false)
 
@@ -302,8 +372,11 @@ class WebRtcCallManager(
     val isVideo = invite.type == CallType.VIDEO
     isCurrentCaller = false
     currentCallId = callId
+    currentChatIdForCleanup = invite.chatId
     currentReceiverIdForCleanup = myUid
+    currentPeerUidForPush = invite.callerId
     isEndingCall = false
+    wasCameraPausedByScreenLock = false
     remoteDescriptionSet = false
     callSessionReadyForCandidates = true
     pendingRemoteCandidates.clear()
@@ -327,6 +400,7 @@ class WebRtcCallManager(
       eglContext = egl.eglBaseContext,
     )
     MioCallForegroundService.startOrUpdate(appContext, invite.callerName, isVideo)
+    TelecomCallBridge.reportIncomingCall(appContext, callId, invite.callerName, isVideo)
 
     scope.launch {
       try {
@@ -343,6 +417,8 @@ class WebRtcCallManager(
           iceServers = iceServers,
         )
         peerConnection = pc
+        audioController.setSpeakerphone(isVideo)
+        TelecomCallBridge.setSpeakerphone(callId, isVideo)
 
         observeSignalingForReceiver(callId, myUid)
         startConnectTimeout(callId)
@@ -356,11 +432,18 @@ class WebRtcCallManager(
 
   fun declineCall(invite: IncomingCallInvite, myUid: String) {
     audioController.stopIncomingRingtone()
-    notificationHelper.cancelIncomingCallNotification(invite.callId)
+    MioNotificationHelper.cancelIncomingCallNotification(appContext)
     _incomingInvite.value = null
     scope.launch {
+      signaling.registerIncomingCallContext(invite.callId, invite.chatId, invite.transport)
       signaling.updateCallStatus(invite.callId, myUid, CallStatus.DECLINED)
       signaling.removeIncomingInvite(myUid, invite.callId)
+      pushRelay.notifyCallEnded(
+        callId = invite.callId,
+        chatId = invite.chatId,
+        recipientUid = invite.callerId,
+        reason = CallStatus.DECLINED,
+      )
     }
   }
 
@@ -376,6 +459,7 @@ class WebRtcCallManager(
     val current = _activeCall.value ?: return
     val nextEnabled = !current.isCameraEnabled
     val track = localVideoTrack ?: return
+    wasCameraPausedByScreenLock = false
     track.setEnabled(nextEnabled)
     val capturer = videoCapturer
     scope.launch(Dispatchers.IO) {
@@ -413,16 +497,29 @@ class WebRtcCallManager(
 
   fun toggleSpeaker() {
     val current = _activeCall.value ?: return
+    if (current.type == CallType.VIDEO) {
+      // Video calls default to loudspeaker and cannot switch to earpiece (WhatsApp behavior)
+      audioController.setSpeakerphone(true)
+      TelecomCallBridge.setSpeakerphone(current.callId, true)
+      if (!current.isSpeakerOn) {
+        _activeCall.value = current.copy(isSpeakerOn = true)
+      }
+      return
+    }
     val nextSpeaker = !current.isSpeakerOn
     audioController.setSpeakerphone(nextSpeaker)
+    TelecomCallBridge.setSpeakerphone(current.callId, nextSpeaker)
     _activeCall.value = current.copy(isSpeakerOn = nextSpeaker)
   }
 
   fun endCall(reasonStatus: CallStatus = CallStatus.ENDED) {
     if (isEndingCall) return
     val callId = currentCallId ?: _activeCall.value?.callId
+    val chatId = currentChatIdForCleanup ?: _activeCall.value?.chatId
     val receiverId = currentReceiverIdForCleanup
+    val peerUid = currentPeerUidForPush ?: _activeCall.value?.peerUid
     isEndingCall = true
+    wasCameraPausedByScreenLock = false
 
     ringTimeoutJob?.cancel()
     connectTimeoutJob?.cancel()
@@ -433,13 +530,17 @@ class WebRtcCallManager(
 
     val wasCaller = isCurrentCaller
     val wasConnected = _activeCall.value?.status == CallStatus.CONNECTED
+    TelecomCallBridge.endCall(callId)
     releaseWebRtcResources()
     audioController.restore()
+    MioNotificationHelper.cancelIncomingCallNotification(appContext)
     MioCallForegroundService.stop(appContext)
     CallSessionHolder.setMinimized(false)
     _activeCall.value = null
     currentCallId = null
+    currentChatIdForCleanup = null
     currentReceiverIdForCleanup = null
+    currentPeerUidForPush = null
     remoteDescriptionSet = false
     callSessionReadyForCandidates = false
     pendingRemoteCandidates.clear()
@@ -448,13 +549,34 @@ class WebRtcCallManager(
 
     if (!callId.isNullOrBlank()) {
       scope.launch {
-        if (wasCaller && !wasConnected && !receiverId.isNullOrBlank()) {
-          pushRelay.notifyCallEnded(callId, receiverId)
+        if (wasCaller && !wasConnected && !chatId.isNullOrBlank() && !peerUid.isNullOrBlank()) {
+          pushRelay.notifyCallEnded(
+            callId = callId,
+            chatId = chatId,
+            recipientUid = peerUid,
+            reason = reasonStatus,
+          )
         }
         signaling.updateCallStatus(callId, receiverId, reasonStatus)
         delay(CLEANUP_DELAY_MS)
         signaling.cleanupCallNodes(callId, receiverId)
       }
+    }
+  }
+
+  /**
+   * Pauses camera capture cleanly when the Activity task is removed from Recents so Android 14+
+   * background camera restrictions never interrupt the active voice call and FGS.
+   */
+  fun onAppTaskRemovedWhileInCall() {
+    val current = _activeCall.value ?: return
+    if (current.type == CallType.VIDEO && current.isCameraEnabled) {
+      localVideoTrack?.setEnabled(false)
+      val capturer = videoCapturer
+      scope.launch(Dispatchers.IO) {
+        runCatching { capturer?.stopCapture() }
+      }
+      _activeCall.value = current.copy(isCameraEnabled = false)
     }
   }
 
@@ -671,9 +793,22 @@ class WebRtcCallManager(
             PeerConnection.PeerConnectionState.CONNECTED -> {
               markPeerConnected(callId, peerConnection)
             }
-            PeerConnection.PeerConnectionState.FAILED -> {
+            PeerConnection.PeerConnectionState.DISCONNECTED -> {
+              if (disconnectGraceJob?.isActive != true) {
+                disconnectGraceJob = scope.launch {
+                  delay(MioConstants.CALL_DISCONNECT_GRACE_MS)
+                  if (!isEndingCall && currentCallId == callId) {
+                    endCall(CallStatus.ENDED)
+                  }
+                }
+              }
+            }
+            PeerConnection.PeerConnectionState.FAILED,
+            PeerConnection.PeerConnectionState.CLOSED -> {
               if (!isEndingCall && currentCallId == callId) {
-                if (_activeCall.value?.status != CallStatus.CONNECTED) {
+                if (newState == PeerConnection.PeerConnectionState.FAILED &&
+                  _activeCall.value?.status != CallStatus.CONNECTED
+                ) {
                   _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
                 }
                 endCall(CallStatus.ENDED)
@@ -786,21 +921,29 @@ class WebRtcCallManager(
     disconnectGraceJob?.cancel()
     val current = _activeCall.value ?: return
     val wasAlreadyConnected = current.status == CallStatus.CONNECTED
+    val desiredSpeaker = if (current.type == CallType.VIDEO) true else current.isSpeakerOn
     val updated = current.copy(
       status = CallStatus.CONNECTED,
+      isSpeakerOn = desiredSpeaker,
       connectedAtMs = if (current.connectedAtMs == 0L) System.currentTimeMillis() else current.connectedAtMs,
     )
     _activeCall.value = updated
+    audioController.setSpeakerphone(desiredSpeaker)
     MioCallForegroundService.startOrUpdate(
       context = appContext,
       peerName = updated.peerName,
       isVideo = updated.type == CallType.VIDEO && updated.isCameraEnabled,
     )
+    TelecomCallBridge.markCallActive(callId, updated.type == CallType.VIDEO)
+    TelecomCallBridge.setSpeakerphone(callId, desiredSpeaker)
     if (pc != null) {
-      startConnectionStatsPolling(pc)
+      startConnectionStatsPolling(callId, pc)
     }
     if (!wasAlreadyConnected) {
       scope.launch {
+        // Disarm server-side onDisconnect once connected so screen-lock RTDB socket pauses
+        // during overnight calls never falsely terminate the active WebRTC call.
+        signaling.disarmDisconnectCleanup(callId, currentReceiverIdForCleanup)
         signaling.updateCallStatus(callId, currentReceiverIdForCleanup, CallStatus.CONNECTED)
       }
     }
@@ -831,16 +974,59 @@ class WebRtcCallManager(
     }
   }
 
-  private fun startConnectionStatsPolling(pc: PeerConnection) {
+  private fun startConnectionStatsPolling(callId: String, pc: PeerConnection) {
     statsPollJob?.cancel()
     statsPollJob = scope.launch {
-      while (isActive && !isEndingCall && peerConnection === pc) {
+      var lastTrafficSignature = -1L
+      var stalledPolls = 0
+      var sawTraffic = false
+
+      while (isActive && !isEndingCall && peerConnection === pc && currentCallId == callId) {
         pc.getStats { report ->
           val mode = resolveConnectionMode(report.statsMap)
-          if (mode != CallConnectionMode.UNKNOWN) {
-            scope.launch {
+          val inboundBytes = report.statsMap.values
+            .filter { it.type == "inbound-rtp" }
+            .sumOf { (it.members["bytesReceived"] as? Number)?.toLong() ?: 0L }
+          val outboundBytes = report.statsMap.values
+            .filter { it.type == "outbound-rtp" }
+            .sumOf { (it.members["bytesSent"] as? Number)?.toLong() ?: 0L }
+          val activePair = report.statsMap.values.firstOrNull { stat ->
+            stat.type == "candidate-pair" &&
+              (stat.members["nominated"] == true || stat.members["state"] == "succeeded")
+          }
+          val pairBytes = (activePair?.members?.get("bytesReceived") as? Number)?.toLong() ?: 0L
+          val pairSentBytes = (activePair?.members?.get("bytesSent") as? Number)?.toLong() ?: 0L
+          val pairResponses = (activePair?.members?.get("responsesReceived") as? Number)?.toLong() ?: 0L
+          val pairRequests = (activePair?.members?.get("requestsSent") as? Number)?.toLong() ?: 0L
+          val trafficSignature = inboundBytes + outboundBytes + pairBytes + pairSentBytes + pairResponses + pairRequests
+
+          scope.launch {
+            if (isEndingCall || currentCallId != callId || peerConnection !== pc) return@launch
+            if (mode != CallConnectionMode.UNKNOWN) {
               _activeCall.value = _activeCall.value?.let { state ->
                 if (state.connectionMode != mode) state.copy(connectionMode = mode) else state
+              }
+            }
+
+            if (_activeCall.value?.status == CallStatus.CONNECTED) {
+              if (trafficSignature > 0L) {
+                if (!sawTraffic || trafficSignature > lastTrafficSignature) {
+                  sawTraffic = true
+                  lastTrafficSignature = trafficSignature
+                  stalledPolls = 0
+                } else {
+                  stalledPolls++
+                  if (stalledPolls >= MioConstants.CALL_MEDIA_STALL_POLLS) {
+                    Log.w(TAG, "Call RTP & ICE checks stalled; ending ghost call")
+                    endCall(CallStatus.ENDED)
+                  }
+                }
+              } else if (activePair == null && sawTraffic) {
+                stalledPolls++
+                if (stalledPolls >= MioConstants.CALL_MEDIA_STALL_POLLS) {
+                  Log.w(TAG, "Active candidate pair lost; ending ghost call")
+                  endCall(CallStatus.ENDED)
+                }
               }
             }
           }
@@ -925,6 +1111,7 @@ class WebRtcCallManager(
   }
 
   fun dispose() {
+    watchedIncomingUid = null
     incomingWatchJob?.cancel()
     endCall(CallStatus.ENDED)
     runCatching { peerConnectionFactory?.dispose() }

@@ -1,12 +1,7 @@
 package com.example.ui.settings
 
-import android.app.NotificationManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.os.PowerManager
-import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,7 +36,7 @@ import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.NotificationsNone
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Search
@@ -81,16 +76,23 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import android.Manifest
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.rememberCoroutineScope
 import com.example.core.config.MioCopy
+import com.example.core.notifications.DiagnosticPingResult
+import com.example.core.notifications.MioNotificationHelper
+import com.example.core.notifications.OkHttpPushNotificationRelay
 import com.example.data.local.MioUserSettings
 import com.example.data.model.BlockRecord
 import com.example.data.model.UserProfile
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
+import kotlinx.coroutines.launch
 
 enum class SettingsSectionKey(val title: String, val subtitle: String, val icon: ImageVector) {
   ACCOUNT("1. Account", "Profile, username, linked devices, deletion", Icons.Outlined.Person),
@@ -98,8 +100,8 @@ enum class SettingsSectionKey(val title: String, val subtitle: String, val icon:
   BLOCKED("3. Blocked users", "Manage blocked contacts & unblock", Icons.Outlined.Block),
   CHATS("4. Chats", "Disappearing messages, scheduled, wallpaper, backup", Icons.Outlined.ChatBubbleOutline),
   CALLS("5. Calls", "Call permissions, data saver, ringtone", Icons.Outlined.Call),
-  MIP("6. MIP & Mood Cats", "Most Important Person, cat sounds & haptics", Icons.Outlined.Favorite),
-  NOTIFICATIONS("7. Notifications", "Previews, call alerts, birthday alerts, mute", Icons.Outlined.NotificationsNone),
+  NOTIFICATIONS("6. Notifications", "Push alerts, full-screen ring, connection test", Icons.Outlined.NotificationsActive),
+  MIP("7. MIP & Mood Cats", "Most Important Person, cat sounds & haptics", Icons.Outlined.Favorite),
   SECURITY("8. Security", "E2EE verification, key fingerprint, app lock", Icons.Outlined.Security),
   HELP("9. Help and About", "Report problem via email, terms, policy, version", Icons.Outlined.HelpOutline),
 }
@@ -703,7 +705,183 @@ fun CallsSectionContent(
 }
 
 // -------------------------------------------------------------
-// 6. MIP Section
+// 6. Notifications Section
+// -------------------------------------------------------------
+@Composable
+fun NotificationsSectionContent(
+  profile: UserProfile,
+  settings: MioUserSettings,
+  onToggleNotificationsEnabled: (Boolean) -> Unit,
+  onToggleCallNotificationsEnabled: (Boolean) -> Unit,
+) {
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+  var canPost by remember { mutableStateOf(MioNotificationHelper.canPostNotifications(context)) }
+  var canFullScreen by remember { mutableStateOf(MioNotificationHelper.canUseFullScreenIntent(context)) }
+  var isTestingPing by remember { mutableStateOf(false) }
+  var testStatusMessage by remember { mutableStateOf<String?>(null) }
+
+  val permissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { _ ->
+    canPost = MioNotificationHelper.canPostNotifications(context)
+  }
+
+  val settingsLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.StartActivityForResult(),
+  ) {
+    canPost = MioNotificationHelper.canPostNotifications(context)
+    canFullScreen = MioNotificationHelper.canUseFullScreenIntent(context)
+  }
+
+  val endpointConfigured = remember { OkHttpPushNotificationRelay.resolveEndpointUrl() != null }
+  val hasFcmToken = profile.fcmToken.isNotBlank() || settings.pendingFcmToken.isNotBlank()
+
+  Column(verticalArrangement = Arrangement.spacedBy(MioSpacing.md)) {
+    Surface(
+      shape = RoundedCornerShape(MioRadii.lg),
+      color = MioColors.CardSurface,
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.padding(MioSpacing.md), verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
+        Text("Push Preferences", style = MaterialTheme.typography.titleMedium, color = MioColors.PrimaryText)
+        Text(
+          "Mio uses privacy-safe push wakes via Vercel + Firebase Cloud Messaging. Message text never leaves your encrypted room.",
+          color = MioColors.MutedText,
+          style = MaterialTheme.typography.bodySmall,
+        )
+        SettingsToggleItem(
+          title = "Message push alerts",
+          subtitle = "Wake your phone for new encrypted messages even when Mio is closed",
+          checked = settings.notificationsEnabled,
+          onCheckedChange = onToggleNotificationsEnabled,
+        )
+        SettingsToggleItem(
+          title = "Incoming call rings",
+          subtitle = "High-priority full-screen call alerts when Mio is in background or killed",
+          checked = settings.callNotificationsEnabled,
+          onCheckedChange = onToggleCallNotificationsEnabled,
+        )
+      }
+    }
+
+    Surface(
+      shape = RoundedCornerShape(MioRadii.lg),
+      color = MioColors.CardSurface,
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.padding(MioSpacing.md), verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
+        Text("System Permissions", style = MaterialTheme.typography.titleMedium, color = MioColors.PrimaryText)
+        Text(
+          text = if (canPost) "Notifications permission: Allowed" else "Notifications permission: Off",
+          color = if (canPost) MioColors.OnlineGreen else MioColors.DangerEmber,
+          style = MaterialTheme.typography.bodyMedium,
+        )
+        if (!canPost) {
+          Button(
+            onClick = {
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+              } else {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                  putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                }
+                runCatching { settingsLauncher.launch(intent) }
+              }
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = MioColors.RoseAccent),
+            shape = RoundedCornerShape(MioRadii.pill),
+            modifier = Modifier.testTag("notif_enable_permission_btn"),
+          ) {
+            Text("Enable Notifications", color = MioColors.PureBlack, fontWeight = FontWeight.Bold)
+          }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          Text(
+            text = if (canFullScreen) "Full-screen lockscreen ring: Allowed" else "Full-screen lockscreen ring: Needs permission",
+            color = if (canFullScreen) MioColors.OnlineGreen else MioColors.MutedText,
+            style = MaterialTheme.typography.bodyMedium,
+          )
+          if (!canFullScreen) {
+            OutlinedButton(
+              onClick = {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                  data = Uri.parse("package:${context.packageName}")
+                }
+                runCatching { settingsLauncher.launch(intent) }
+              },
+              border = BorderStroke(1.dp, MioColors.SubtleBorder),
+              shape = RoundedCornerShape(MioRadii.pill),
+              modifier = Modifier.testTag("notif_enable_fullscreen_btn"),
+            ) {
+              Text("Allow Full-Screen Call Ring", color = MioColors.PrimaryText)
+            }
+          }
+        }
+      }
+    }
+
+    Surface(
+      shape = RoundedCornerShape(MioRadii.lg),
+      color = MioColors.CardSurface,
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.padding(MioSpacing.md), verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
+        Text("Vercel + FCM Diagnostics", style = MaterialTheme.typography.titleMedium, color = MioColors.PrimaryText)
+        Text(
+          text = "Device Push Token: " + if (hasFcmToken) "Registered" else "Waiting for FCM token...",
+          color = if (hasFcmToken) MioColors.OnlineGreen else MioColors.MutedText,
+          style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+          text = "Push Relay Endpoint: " + if (endpointConfigured) "Configured" else "Not set (add BACKEND_PUSH_URL in Secrets)",
+          color = if (endpointConfigured) MioColors.OnlineGreen else MioColors.DangerEmber,
+          style = MaterialTheme.typography.bodySmall,
+        )
+        if (!testStatusMessage.isNullOrBlank()) {
+          Text(
+            text = testStatusMessage.orEmpty(),
+            color = MioColors.PrimaryText,
+            style = MaterialTheme.typography.bodySmall,
+          )
+        }
+        Button(
+          onClick = {
+            if (isTestingPing) return@Button
+            isTestingPing = true
+            testStatusMessage = "Sending test push through Vercel..."
+            scope.launch {
+              val result = OkHttpPushNotificationRelay().sendDiagnosticPing()
+              testStatusMessage = when (result) {
+                is DiagnosticPingResult.Sent -> "Test push sent cleanly via Vercel + FCM!"
+                is DiagnosticPingResult.NotDelivered -> "Relay responded: ${result.reason}"
+                is DiagnosticPingResult.Error -> result.message
+              }
+              isTestingPing = false
+            }
+          },
+          enabled = !isTestingPing,
+          colors = ButtonDefaults.buttonColors(containerColor = MioColors.BurgundySurface),
+          shape = RoundedCornerShape(MioRadii.pill),
+          modifier = Modifier.testTag("notif_send_test_push_btn"),
+        ) {
+          Text(
+            text = if (isTestingPing) "Sending..." else "Send Test Push",
+            color = MioColors.PrimaryText,
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+      }
+    }
+  }
+}
+
+// -------------------------------------------------------------
+// 7. MIP Section
 // -------------------------------------------------------------
 @Composable
 fun MipSectionContent(
@@ -811,189 +989,7 @@ fun MipSectionContent(
 }
 
 // -------------------------------------------------------------
-// 7. Notifications Section
-// -------------------------------------------------------------
-@Composable
-fun NotificationsSectionContent(
-  settings: MioUserSettings,
-  onToggleMessageNotifications: (Boolean) -> Unit,
-  onToggleMessagePreview: (Boolean) -> Unit,
-  onToggleCallNotifications: (Boolean) -> Unit,
-  onToggleBirthdayAlerts: (Boolean) -> Unit,
-  onOpenMuteDurationDialog: () -> Unit,
-) {
-  val isMuted = settings.muteAllUntilMs > System.currentTimeMillis()
-
-  Column(verticalArrangement = Arrangement.spacedBy(MioSpacing.md)) {
-    Surface(
-      shape = RoundedCornerShape(MioRadii.lg),
-      color = MioColors.CardSurface,
-      border = BorderStroke(1.dp, MioColors.SubtleBorder),
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Column(modifier = Modifier.padding(MioSpacing.md), verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
-        Text("Message & Call Alerts", style = MaterialTheme.typography.titleMedium, color = MioColors.PrimaryText)
-        SettingsToggleItem(
-          title = "Message notifications",
-          subtitle = "Receive notifications when new messages arrive",
-          checked = settings.notificationsEnabled,
-          onCheckedChange = onToggleMessageNotifications,
-        )
-        SettingsToggleItem(
-          title = "Message preview",
-          subtitle = "Show sender name and message body in notification",
-          checked = settings.messagePreviewEnabled,
-          onCheckedChange = onToggleMessagePreview,
-        )
-        SettingsToggleItem(
-          title = "Call notifications",
-          subtitle = "Alert on incoming voice and video calls",
-          checked = settings.callNotificationsEnabled,
-          onCheckedChange = onToggleCallNotifications,
-        )
-        SettingsToggleItem(
-          title = "Birthday & Anniversary alerts",
-          subtitle = "Celebrate special couple milestones",
-          checked = settings.birthdayAlertsEnabled,
-          onCheckedChange = onToggleBirthdayAlerts,
-        )
-      }
-    }
-
-    Surface(
-      shape = RoundedCornerShape(MioRadii.lg),
-      color = MioColors.CardSurface,
-      border = BorderStroke(1.dp, MioColors.SubtleBorder),
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(MioSpacing.md),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-      ) {
-        Column {
-          Text("Mute All Notifications", style = MaterialTheme.typography.titleMedium, color = MioColors.PrimaryText)
-          Text(
-            if (isMuted) "Currently muted" else "Active (Alerts enabled)",
-            color = if (isMuted) MioColors.DangerEmber else MioColors.RoseAccent,
-            style = MaterialTheme.typography.labelMedium,
-          )
-        }
-        Button(
-          onClick = onOpenMuteDurationDialog,
-          colors = ButtonDefaults.buttonColors(containerColor = MioColors.BurgundySurface),
-          shape = RoundedCornerShape(MioRadii.pill),
-        ) {
-          Text("Set Duration", color = MioColors.PrimaryText)
-        }
-      }
-    }
-
-    BackgroundDeliveryStatusCard()
-  }
-}
-
-@Composable
-private fun BackgroundDeliveryStatusCard() {
-  val context = LocalContext.current
-  val lifecycleOwner = LocalLifecycleOwner.current
-
-  fun checkBatteryUnrestricted(): Boolean {
-    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
-    return pm.isIgnoringBatteryOptimizations(context.packageName)
-  }
-
-  fun checkFullScreenAllowed(): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
-    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return true
-    return nm.canUseFullScreenIntent()
-  }
-
-  var batteryUnrestricted by remember { mutableStateOf(checkBatteryUnrestricted()) }
-  var fullScreenAllowed by remember { mutableStateOf(checkFullScreenAllowed()) }
-
-  androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
-    val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_RESUME) {
-        batteryUnrestricted = checkBatteryUnrestricted()
-        fullScreenAllowed = checkFullScreenAllowed()
-      }
-    }
-    lifecycleOwner.lifecycle.addObserver(observer)
-    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-  }
-
-  Surface(
-    shape = RoundedCornerShape(MioRadii.lg),
-    color = MioColors.CardSurface,
-    border = BorderStroke(1.dp, MioColors.SubtleBorder),
-    modifier = Modifier.fillMaxWidth(),
-  ) {
-    Column(
-      modifier = Modifier.padding(MioSpacing.md),
-      verticalArrangement = Arrangement.spacedBy(MioSpacing.sm),
-    ) {
-      Text(
-        text = MioCopy.NOTIF_RELIABILITY_TITLE,
-        style = MaterialTheme.typography.titleMedium,
-        color = MioColors.PrimaryText,
-      )
-      Text(
-        text = MioCopy.NOTIF_RELIABILITY_SUBTITLE,
-        style = MaterialTheme.typography.bodySmall,
-        color = MioColors.MutedText,
-      )
-
-      Text(
-        text = if (batteryUnrestricted) MioCopy.NOTIF_BATTERY_UNRESTRICTED else MioCopy.NOTIF_BATTERY_OPTIMIZED,
-        style = MaterialTheme.typography.labelMedium,
-        color = if (batteryUnrestricted) MioColors.OnlineGreen else MioColors.DangerEmber,
-      )
-      if (!batteryUnrestricted) {
-        OutlinedButton(
-          onClick = {
-            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-            runCatching { context.startActivity(intent) }
-          },
-          border = BorderStroke(1.dp, MioColors.RoseAccent.copy(alpha = 0.6f)),
-          shape = RoundedCornerShape(MioRadii.pill),
-          modifier = Modifier.testTag("notif_battery_settings_btn"),
-        ) {
-          Text(MioCopy.NOTIF_BATTERY_FIX_CTA, color = MioColors.RoseAccent)
-        }
-      }
-
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        Text(
-          text = if (fullScreenAllowed) MioCopy.NOTIF_FULLSCREEN_GRANTED else MioCopy.NOTIF_FULLSCREEN_DENIED,
-          style = MaterialTheme.typography.labelMedium,
-          color = if (fullScreenAllowed) MioColors.OnlineGreen else MioColors.DangerEmber,
-        )
-        if (!fullScreenAllowed) {
-          OutlinedButton(
-            onClick = {
-              val intent = Intent(
-                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
-                Uri.parse("package:${context.packageName}"),
-              )
-              runCatching { context.startActivity(intent) }
-            },
-            border = BorderStroke(1.dp, MioColors.RoseAccent.copy(alpha = 0.6f)),
-            shape = RoundedCornerShape(MioRadii.pill),
-            modifier = Modifier.testTag("notif_fullscreen_settings_btn"),
-          ) {
-            Text(MioCopy.NOTIF_FULLSCREEN_FIX_CTA, color = MioColors.RoseAccent)
-          }
-        }
-      }
-    }
-  }
-}
-
-// -------------------------------------------------------------
-// 8. Security Section
+// 7. Security Section
 // -------------------------------------------------------------
 @Composable
 fun SecuritySectionContent(

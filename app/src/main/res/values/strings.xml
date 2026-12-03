@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Mio</string>
+    <string name="cd_select_card_page">Select moment %1$d of %2$d</string>
 </resources>

@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -20,6 +21,27 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    fun resolveEnvConfig(key: String): String {
+      val envFiles = listOf(rootProject.file(".env"), project.file(".env"))
+      for (envFile in envFiles) {
+        if (envFile.exists()) {
+          val props = Properties()
+          envFile.inputStream().use { stream -> props.load(stream) }
+          val value = props.getProperty(key)?.trim()?.trim('"', '\'')
+          if (!value.isNullOrBlank()) return value
+        }
+      }
+      return System.getenv(key)?.trim()?.trim('"', '\'').orEmpty()
+    }
+
+    fun toBuildConfigStringLiteral(value: String): String {
+      val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+      return "\"$escaped\""
+    }
+
+    buildConfigField("String", "BACKEND_TURN_FUNCTION_URL", toBuildConfigStringLiteral(resolveEnvConfig("BACKEND_TURN_FUNCTION_URL")))
+    buildConfigField("String", "BACKEND_PUSH_URL", toBuildConfigStringLiteral(resolveEnvConfig("BACKEND_PUSH_URL")))
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -77,6 +99,8 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("BACKEND_TURN_FUNCTION_URL")
+  ignoreList.add("BACKEND_PUSH_URL")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

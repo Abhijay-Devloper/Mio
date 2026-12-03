@@ -1,50 +1,42 @@
-const admin = require("firebase-admin");
-const { getFirestore } = require("firebase-admin/firestore");
+const {
+  admin,
+  ensureFirebaseAdmin,
+  getDb,
+  getFcm,
+  parseRequestBody,
+} = require("../lib/firebaseAdmin");
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
-const DATABASE_ID =
-  process.env.FIRESTORE_DATABASE_ID ||
-  "ai-studio-android-mio-5e3fa961-277f-49f2-a353-460e76153863";
+const ALLOWED_TYPES = new Set(["ping", "new_message", "incoming_call", "call_ended"]);
+const ALLOWED_MOODS = new Set(["angry", "bored", "tired", "sad", "happy"]);
 
-const CHAT_FCM_TTL_MS = 28 * 24 * 60 * 60 * 1000;
-const CALL_FCM_TTL_MS = 45 * 1000;
-
-function ensureFirebaseAdmin() {
-  if (admin.apps.length > 0) return;
-
-  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
-  if (!rawJson) {
-    throw new Error("Missing FIREBASE_SERVICE_ACCOUNT_JSON environment variable");
-  }
-
-  const serviceAccount = JSON.parse(rawJson);
-  admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount),
-  });
+function cleanString(value, maxLen = 80) {
+  if (typeof value !== "string") return "";
+  return value.trim().slice(0, maxLen);
 }
 
-function isUserNotificationsAllowed(userSnap, { isCall = false } = {}) {
-  if (!userSnap || !userSnap.exists) return false;
-  if (userSnap.get("notificationsEnabled") === false) return false;
-  if (isCall && userSnap.get("callNotificationsEnabled") === false) return false;
-  const muteAllUntilMs = Number(userSnap.get("muteAllUntilMs") || 0);
-  if (muteAllUntilMs > Date.now()) return false;
-  return true;
-}
-
-async function clearStaleTokenIfUnregistered(db, uid, error) {
-  const code = error && error.code ? String(error.code) : "";
-  if (
+function isStaleTokenError(err) {
+  const code = err && typeof err.code === "string" ? err.code : "";
+  return (
     code === "messaging/registration-token-not-registered" ||
-    code === "messaging/invalid-registration-token"
-  ) {
-    await db.collection("users").doc(uid).update({ fcmToken: "" }).catch(() => {});
-    return true;
+    code === "messaging/invalid-argument"
+  );
+}
+
+async function clearStaleToken(db, uid) {
+  try {
+    await db.collection("users").doc(uid).update({ fcmToken: "" });
+  } catch (_err) {
+    // Non-fatal cleanup
   }
-  return false;
 }
 
 module.exports = async function handler(req, res) {
+  if (req.method === "OPTIONS") {
+    res.status(204).end();
+    return;
+  }
+
   if (req.method !== "POST") {
     res.status(405).json({ error: "Method Not Allowed" });
     return;
@@ -53,8 +45,10 @@ module.exports = async function handler(req, res) {
   try {
     ensureFirebaseAdmin();
   } catch (err) {
-    console.error("Admin init error:", err.message);
-    res.status(500).json({ error: "Server configuration error" });
+    res.status(500).json({
+      error: "Server configuration error",
+      detail: err && err.message ? err.message : "Invalid Firebase Admin config",
+    });
     return;
   }
 
@@ -64,39 +58,96 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  const idToken = authHeader.slice(7).trim();
   let senderUid;
   try {
-    const decoded = await admin.auth().verifyIdToken(idToken);
-    senderUid = decoded.uid;
+    const decoded = await admin.auth().verifyIdToken(authHeader.slice(7).trim());
+    senderUid = decoded && decoded.uid ? String(decoded.uid) : "";
+    if (!SAFE_ID_REGEX.test(senderUid)) {
+      res.status(401).json({ error: "Invalid Firebase ID token" });
+      return;
+    }
   } catch (_err) {
     res.status(401).json({ error: "Invalid Firebase ID token" });
     return;
   }
 
-  const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
-  const eventType = String(body.type || "");
-  const db = getFirestore(DATABASE_ID);
+  let body;
+  try {
+    body = parseRequestBody(req);
+  } catch (_err) {
+    res.status(400).json({ error: "Invalid JSON request body" });
+    return;
+  }
 
-  if (eventType === "new_message") {
-    const chatId = String(body.chatId || "");
-    const messageId = String(body.messageId || "");
-    const recipientUid = String(body.recipientUid || "");
+  const type = cleanString(body.type, 32);
+  if (!ALLOWED_TYPES.has(type)) {
+    res.status(400).json({ error: "Unsupported notification type" });
+    return;
+  }
 
-    if (
-      !SAFE_ID_REGEX.test(chatId) ||
-      !SAFE_ID_REGEX.test(messageId) ||
-      !SAFE_ID_REGEX.test(recipientUid) ||
-      recipientUid === senderUid
-    ) {
-      res.status(400).json({ error: "Invalid message payload" });
+  const db = getDb();
+  const fcm = getFcm();
+
+  if (type === "ping") {
+    try {
+      const selfSnap = await db.collection("users").doc(senderUid).get();
+      if (!selfSnap.exists) {
+        res.status(404).json({ ok: false, sent: false, reason: "profile_not_found" });
+        return;
+      }
+      const userData = selfSnap.data() || {};
+      const token = cleanString(userData.fcmToken, 512);
+      if (!token) {
+        res.status(200).json({ ok: true, sent: false, reason: "missing_fcm_token" });
+        return;
+      }
+
+      try {
+        const messageId = await fcm.send({
+          token,
+          android: {
+            priority: "high",
+            ttl: 60 * 1000,
+          },
+          data: {
+            type: "ping",
+            pingId: cleanString(body.pingId, 64) || String(Date.now()),
+            sentAtMs: String(Date.now()),
+          },
+        });
+        res.status(200).json({ ok: true, sent: true, messageId });
+      } catch (sendErr) {
+        if (isStaleTokenError(sendErr)) {
+          await clearStaleToken(db, senderUid);
+          res.status(200).json({ ok: true, sent: false, reason: "stale_token_cleared" });
+          return;
+        }
+        throw sendErr;
+      }
+      return;
+    } catch (err) {
+      res.status(502).json({
+        error: "FCM delivery failed",
+        code: err && err.code ? err.code : "unknown",
+      });
       return;
     }
+  }
 
-    const [chatSnap, receiverSnap, senderSnap] = await Promise.all([
+  const chatId = cleanString(body.chatId, 128);
+  const recipientUid = cleanString(body.recipientUid, 128);
+
+  if (!SAFE_ID_REGEX.test(chatId) || !SAFE_ID_REGEX.test(recipientUid) || recipientUid === senderUid) {
+    res.status(400).json({ error: "Invalid chatId or recipientUid" });
+    return;
+  }
+
+  try {
+    const [chatSnap, recipientBlockSnap, senderBlockSnap, recipientSnap] = await Promise.all([
       db.collection("chats").doc(chatId).get(),
+      db.collection("users").doc(recipientUid).collection("blocks").doc(senderUid).get(),
+      db.collection("users").doc(senderUid).collection("blocks").doc(recipientUid).get(),
       db.collection("users").doc(recipientUid).get(),
-      db.collection("users").doc(senderUid).get(),
     ]);
 
     if (!chatSnap.exists) {
@@ -104,212 +155,148 @@ module.exports = async function handler(req, res) {
       return;
     }
 
-    const participants = chatSnap.get("participantUids") || [];
-    const blockedBy = chatSnap.get("blockedBy") || [];
-    if (
-      !Array.isArray(participants) ||
-      !participants.includes(senderUid) ||
-      !participants.includes(recipientUid) ||
-      chatSnap.get("status") !== "accepted" ||
-      (Array.isArray(blockedBy) && blockedBy.length > 0)
-    ) {
-      res.status(403).json({ error: "Not permitted" });
+    const chatData = chatSnap.data() || {};
+    const participants = Array.isArray(chatData.participantUids) ? chatData.participantUids : [];
+    if (!participants.includes(senderUid) || !participants.includes(recipientUid)) {
+      res.status(403).json({ error: "Not a participant in this chat" });
       return;
     }
 
-    if (!isUserNotificationsAllowed(receiverSnap, { isCall: false })) {
-      res.status(200).json({ skipped: true, reason: "muted_or_disabled" });
+    const blockedBy = Array.isArray(chatData.blockedBy) ? chatData.blockedBy : [];
+    if (blockedBy.length > 0 || recipientBlockSnap.exists || senderBlockSnap.exists) {
+      res.status(403).json({ error: "Chat is blocked" });
       return;
     }
 
-    const fcmToken = receiverSnap.get("fcmToken");
-    if (typeof fcmToken !== "string" || !fcmToken.trim()) {
-      res.status(200).json({ skipped: true, reason: "no_token" });
+    if ((type === "new_message" || type === "incoming_call") && chatData.status !== "accepted") {
+      res.status(403).json({ error: "Chat invitation is not accepted yet" });
       return;
     }
 
-    const senderDisplayName = (
-      (senderSnap.exists && senderSnap.get("displayName")) ||
-      body.senderDisplayName ||
-      ""
-    )
-      .toString()
-      .trim()
-      .slice(0, 60);
-    const senderUsername = (
-      (senderSnap.exists && senderSnap.get("username")) ||
-      body.senderUsername ||
-      ""
-    )
-      .toString()
-      .trim()
-      .slice(0, 32);
-    const title = senderDisplayName || senderUsername || "Mio";
+    if (!recipientSnap.exists) {
+      res.status(200).json({ ok: true, sent: false, reason: "recipient_not_found" });
+      return;
+    }
 
-    // High-priority data-only FCM wakes MioFirebaseMessagingService even when the screen is off,
-    // allowing immediate heads-up notification AND automatic "Delivered" receipt + relay cleanup.
-    const fcmMessage = {
-      token: fcmToken.trim(),
-      android: {
-        priority: "high",
-        ttl: CHAT_FCM_TTL_MS,
-      },
-      data: {
+    const recipientData = recipientSnap.data() || {};
+    const token = cleanString(recipientData.fcmToken, 512);
+    if (!token) {
+      res.status(200).json({ ok: true, sent: false, reason: "no_recipient_token" });
+      return;
+    }
+
+    if (recipientData.notificationsEnabled === false) {
+      res.status(200).json({ ok: true, sent: false, reason: "notifications_disabled" });
+      return;
+    }
+
+    if (type === "incoming_call" && recipientData.callNotificationsEnabled === false) {
+      res.status(200).json({ ok: true, sent: false, reason: "call_notifications_disabled" });
+      return;
+    }
+
+    const muteUntil = typeof recipientData.muteAllUntilMs === "number" ? recipientData.muteAllUntilMs : 0;
+    if (type === "new_message" && muteUntil > Date.now()) {
+      res.status(200).json({ ok: true, sent: false, reason: "muted" });
+      return;
+    }
+
+    const displayNamesMap =
+      chatData.participantDisplayNames && typeof chatData.participantDisplayNames === "object"
+        ? chatData.participantDisplayNames
+        : {};
+    const usernamesMap =
+      chatData.participantUsernames && typeof chatData.participantUsernames === "object"
+        ? chatData.participantUsernames
+        : {};
+
+    const trustedSenderUsername = cleanString(usernamesMap[senderUid], 32);
+    const trustedSenderName =
+      cleanString(displayNamesMap[senderUid], 60) ||
+      trustedSenderUsername ||
+      "Mio";
+
+    let dataPayload;
+    let ttlMs = 60 * 1000;
+
+    if (type === "new_message") {
+      const messageId = cleanString(body.messageId, 128);
+      const messageKind = cleanString(body.messageKind, 16) === "mood" ? "mood" : "text";
+      const rawMoodId = cleanString(body.moodId, 16).toLowerCase();
+      const moodId = ALLOWED_MOODS.has(rawMoodId) ? rawMoodId : "";
+      ttlMs = 24 * 60 * 60 * 1000;
+      // Zero plaintext or secret keys ever placed in FCM payloads
+      dataPayload = {
         type: "new_message",
         chatId,
-        open_chat_id: chatId,
         messageId,
-        senderId: senderUid,
-        senderDisplayName,
-        senderUsername,
-        senderName: title,
+        senderUid,
+        senderName: trustedSenderName,
+        senderUsername: trustedSenderUsername,
+        messageKind,
+        moodId,
         sentAtMs: String(Date.now()),
-      },
-    };
+      };
+    } else if (type === "incoming_call") {
+      const callId = cleanString(body.callId, 128);
+      if (!SAFE_ID_REGEX.test(callId)) {
+        res.status(400).json({ error: "Invalid callId" });
+        return;
+      }
+      const callType = cleanString(body.callType, 16) === "video" ? "video" : "audio";
+      const transport = cleanString(body.transport, 16) === "firestore" ? "firestore" : "rtdb";
+      ttlMs = 45 * 1000;
+      dataPayload = {
+        type: "incoming_call",
+        callId,
+        chatId,
+        callerId: senderUid,
+        callerName: trustedSenderName,
+        callerUsername: trustedSenderUsername,
+        callType,
+        transport,
+        createdAtMs: String(Date.now()),
+      };
+    } else {
+      const callId = cleanString(body.callId, 128);
+      if (!SAFE_ID_REGEX.test(callId)) {
+        res.status(400).json({ error: "Invalid callId" });
+        return;
+      }
+      const reason = cleanString(body.reason, 24) || "ended";
+      ttlMs = 30 * 1000;
+      dataPayload = {
+        type: "call_ended",
+        callId,
+        chatId,
+        senderUid,
+        reason,
+        sentAtMs: String(Date.now()),
+      };
+    }
 
     try {
-      await admin.messaging().send(fcmMessage);
-      res.status(200).json({ sent: true });
-    } catch (err) {
-      await clearStaleTokenIfUnregistered(db, recipientUid, err);
-      res.status(502).json({ error: "FCM send failed", code: err && err.code ? err.code : "unknown" });
-    }
-    return;
-  }
-
-  if (eventType === "incoming_call") {
-    const callId = String(body.callId || "");
-    const chatId = String(body.chatId || "");
-    const receiverUid = String(body.receiverUid || "");
-    const callType = body.callType === "video" ? "video" : "audio";
-
-    if (
-      !SAFE_ID_REGEX.test(callId) ||
-      !SAFE_ID_REGEX.test(chatId) ||
-      !SAFE_ID_REGEX.test(receiverUid) ||
-      receiverUid === senderUid
-    ) {
-      res.status(400).json({ error: "Invalid call payload" });
-      return;
-    }
-
-    const [chatSnap, receiverSnap, senderSnap] = await Promise.all([
-      db.collection("chats").doc(chatId).get(),
-      db.collection("users").doc(receiverUid).get(),
-      db.collection("users").doc(senderUid).get(),
-    ]);
-
-    if (!chatSnap.exists) {
-      res.status(404).json({ error: "Chat not found" });
-      return;
-    }
-
-    const participants = chatSnap.get("participantUids") || [];
-    const blockedBy = chatSnap.get("blockedBy") || [];
-    if (
-      !Array.isArray(participants) ||
-      !participants.includes(senderUid) ||
-      !participants.includes(receiverUid) ||
-      chatSnap.get("status") !== "accepted" ||
-      (Array.isArray(blockedBy) && blockedBy.length > 0)
-    ) {
-      res.status(403).json({ error: "Not permitted" });
-      return;
-    }
-
-    if (!isUserNotificationsAllowed(receiverSnap, { isCall: true })) {
-      res.status(200).json({ skipped: true, reason: "calls_muted_or_disabled" });
-      return;
-    }
-
-    const fcmToken = receiverSnap.get("fcmToken");
-    if (typeof fcmToken !== "string" || !fcmToken.trim()) {
-      res.status(200).json({ skipped: true, reason: "no_token" });
-      return;
-    }
-
-    const callerName = (
-      (senderSnap.exists && senderSnap.get("displayName")) ||
-      body.callerName ||
-      body.callerUsername ||
-      "Mio"
-    )
-      .toString()
-      .trim()
-      .slice(0, 60);
-    const callerUsername = (
-      (senderSnap.exists && senderSnap.get("username")) ||
-      body.callerUsername ||
-      ""
-    )
-      .toString()
-      .trim()
-      .slice(0, 32);
-
-    try {
-      await admin.messaging().send({
-        token: fcmToken.trim(),
+      const messageId = await fcm.send({
+        token,
         android: {
           priority: "high",
-          ttl: CALL_FCM_TTL_MS,
+          ttl: ttlMs,
         },
-        data: {
-          type: "incoming_call",
-          callId,
-          chatId,
-          callerId: senderUid,
-          callerName,
-          callerUsername,
-          callType,
-          transport: "RTDB",
-          createdAtMs: String(Date.now()),
-          sentAtMs: String(Date.now()),
-        },
+        data: dataPayload,
       });
-      res.status(200).json({ sent: true });
-    } catch (err) {
-      await clearStaleTokenIfUnregistered(db, receiverUid, err);
-      res.status(502).json({ error: "FCM call send failed", code: err && err.code ? err.code : "unknown" });
+      res.status(200).json({ ok: true, sent: true, messageId });
+    } catch (sendErr) {
+      if (isStaleTokenError(sendErr)) {
+        await clearStaleToken(db, recipientUid);
+        res.status(200).json({ ok: true, sent: false, reason: "stale_token_cleared" });
+        return;
+      }
+      throw sendErr;
     }
-    return;
+  } catch (err) {
+    res.status(502).json({
+      error: "Failed to relay notification",
+      code: err && err.code ? err.code : "unknown",
+    });
   }
-
-  if (eventType === "call_ended") {
-    const callId = String(body.callId || "");
-    const receiverUid = String(body.receiverUid || "");
-
-    if (!SAFE_ID_REGEX.test(callId) || !SAFE_ID_REGEX.test(receiverUid)) {
-      res.status(400).json({ error: "Invalid call_ended payload" });
-      return;
-    }
-
-    const receiverSnap = await db.collection("users").doc(receiverUid).get();
-    const fcmToken = receiverSnap.exists ? receiverSnap.get("fcmToken") : "";
-    if (typeof fcmToken !== "string" || !fcmToken.trim()) {
-      res.status(200).json({ skipped: true });
-      return;
-    }
-
-    try {
-      await admin.messaging().send({
-        token: fcmToken.trim(),
-        android: {
-          priority: "high",
-          ttl: 30 * 1000,
-        },
-        data: {
-          type: "call_ended",
-          callId,
-          sentAtMs: String(Date.now()),
-        },
-      });
-      res.status(200).json({ sent: true });
-    } catch (err) {
-      await clearStaleTokenIfUnregistered(db, receiverUid, err);
-      res.status(200).json({ sent: false });
-    }
-    return;
-  }
-
-  res.status(400).json({ error: "Unsupported event type" });
 };

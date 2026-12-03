@@ -26,8 +26,11 @@ class CallAudioController(context: Context) {
   private var activeRingtone: Ringtone? = null
   private var isConfigured: Boolean = false
 
+  private var desiredSpeakerOn: Boolean = false
+
   fun startCallAudio(speakerOn: Boolean) {
     val am = audioManager ?: return
+    desiredSpeakerOn = speakerOn
     runCatching {
       if (!isConfigured) {
         previousMode = am.mode
@@ -67,7 +70,11 @@ class CallAudioController(context: Context) {
 
   fun setSpeakerphone(enabled: Boolean) {
     val am = audioManager ?: return
+    desiredSpeakerOn = enabled
     runCatching {
+      if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
+      }
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val targetType = if (enabled) {
           AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
@@ -76,13 +83,23 @@ class CallAudioController(context: Context) {
         }
         val targetDevice = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
         if (targetDevice != null) {
-          am.setCommunicationDevice(targetDevice)
-          return
+          val applied = am.setCommunicationDevice(targetDevice)
+          if (applied) {
+            return
+          }
+        } else if (!enabled) {
+          am.clearCommunicationDevice()
         }
       }
       @Suppress("DEPRECATION")
       am.isSpeakerphoneOn = enabled
+    }.onFailure { err ->
+      Log.w(TAG, "Unable to set speakerphone=$enabled: ${err.javaClass.simpleName}")
     }
+  }
+
+  fun reapplyDesiredSpeakerphone() {
+    setSpeakerphone(desiredSpeakerOn)
   }
 
   fun setMicrophoneMuted(muted: Boolean) {

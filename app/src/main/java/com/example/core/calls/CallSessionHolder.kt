@@ -23,6 +23,9 @@ object CallSessionHolder {
   private val _isCallMinimized = MutableStateFlow(false)
   val isCallMinimized: StateFlow<Boolean> = _isCallMinimized.asStateFlow()
 
+  private val _remoteEndedCallId = MutableStateFlow<String?>(null)
+  val remoteEndedCallId: StateFlow<String?> = _remoteEndedCallId.asStateFlow()
+
   fun getOrCreate(context: Context, uid: String): WebRtcCallManager {
     synchronized(lock) {
       val existing = activeManager
@@ -31,6 +34,7 @@ object CallSessionHolder {
       }
       existing?.dispose()
       _isCallMinimized.value = false
+      _remoteEndedCallId.value = null
       val created = WebRtcCallManager(context.applicationContext)
       activeUid = uid
       activeManager = created
@@ -42,6 +46,16 @@ object CallSessionHolder {
     _isCallMinimized.value = minimized
   }
 
+  fun notifyRemoteCallEnded(callId: String?) {
+    if (!callId.isNullOrBlank()) {
+      _remoteEndedCallId.value = callId
+    }
+  }
+
+  fun consumeRemoteEndedCallId() {
+    _remoteEndedCallId.value = null
+  }
+
   fun disposeSession(uid: String? = null) {
     synchronized(lock) {
       if (uid != null && activeUid != uid) return
@@ -49,6 +63,7 @@ object CallSessionHolder {
       activeManager = null
       activeUid = null
       _isCallMinimized.value = false
+      _remoteEndedCallId.value = null
     }
   }
 }

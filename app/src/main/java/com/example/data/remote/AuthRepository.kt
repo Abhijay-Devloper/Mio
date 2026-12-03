@@ -13,7 +13,6 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
-import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -35,14 +34,12 @@ interface AuthService {
   suspend fun checkUsernameAvailable(rawUsername: String): Result<Boolean>
   suspend fun changeUsername(uid: String, oldUsername: String, newUsername: String): Result<Unit>
   suspend fun syncPublicKeyIfNeeded(profile: UserProfile)
-  suspend fun syncFcmToken(uid: String, token: String)
-  suspend fun syncNotificationPreferences(
+  suspend fun syncFcmToken(uid: String, token: String) {}
+  suspend fun updateNotificationPreferences(
     uid: String,
     notificationsEnabled: Boolean,
     callNotificationsEnabled: Boolean,
-    muteAllUntilMs: Long,
-  )
-  suspend fun clearFcmToken(uid: String)
+  ) {}
   suspend fun deleteAccount(uid: String, username: String): Result<Unit>
 }
 
@@ -107,9 +104,6 @@ class FirebaseAuthRepository(
       require(ageConfirmed) { "You must confirm you are 18 or older to join Mio." }
 
       val publicKey = cryptoService.ensureKeyPair(uid)
-      val fcmToken = runCatching {
-        FirebaseMessaging.getInstance().token.await()
-      }.getOrNull()?.takeIf { it.isNotBlank() && it.length <= MAX_FCM_TOKEN_LENGTH }
       val userRef = db.collection("users").document(uid)
       val usernameRef = db.collection("usernames").document(normalized)
 
@@ -138,9 +132,6 @@ class FirebaseAuthRepository(
           put("publicKey", publicKey)
           put("ageConfirmed", true)
           put("ageConfirmedAt", FieldValue.serverTimestamp())
-          if (fcmToken != null) {
-            put("fcmToken", fcmToken)
-          }
           put("createdAt", FieldValue.serverTimestamp())
           put("updatedAt", FieldValue.serverTimestamp())
         }
@@ -398,31 +389,28 @@ class FirebaseAuthRepository(
 
   override suspend fun syncFcmToken(uid: String, token: String) {
     try {
-      if (token.isBlank() || token.length > MAX_FCM_TOKEN_LENGTH) return
+      val cleanToken = token.trim().take(MAX_FCM_TOKEN_LENGTH)
+      if (cleanToken.isBlank()) return
       if (auth.currentUser?.uid != uid) return
       db.collection("users").document(uid)
         .update(
           mapOf(
-            "fcmToken" to token,
+            "fcmToken" to cleanToken,
             "updatedAt" to FieldValue.serverTimestamp(),
-          )
-        ).await()
+          ),
+        )
+        .await()
     } catch (e: CancellationException) {
       throw e
-    } catch (e: FirebaseFirestoreException) {
-      if (e.code != FirebaseFirestoreException.Code.NOT_FOUND) {
-        Log.w(TAG, "FCM token sync skipped: ${e.code}")
-      }
     } catch (e: Exception) {
       Log.w(TAG, "FCM token sync skipped: ${e.javaClass.simpleName}")
     }
   }
 
-  override suspend fun syncNotificationPreferences(
+  override suspend fun updateNotificationPreferences(
     uid: String,
     notificationsEnabled: Boolean,
     callNotificationsEnabled: Boolean,
-    muteAllUntilMs: Long,
   ) {
     try {
       if (auth.currentUser?.uid != uid) return
@@ -431,35 +419,14 @@ class FirebaseAuthRepository(
           mapOf(
             "notificationsEnabled" to notificationsEnabled,
             "callNotificationsEnabled" to callNotificationsEnabled,
-            "muteAllUntilMs" to muteAllUntilMs.coerceAtLeast(0L),
             "updatedAt" to FieldValue.serverTimestamp(),
           ),
-        ).await()
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: FirebaseFirestoreException) {
-      if (e.code != FirebaseFirestoreException.Code.NOT_FOUND) {
-        Log.w(TAG, "Notification pref sync skipped: ${e.code}")
-      }
-    } catch (e: Exception) {
-      Log.w(TAG, "Notification pref sync skipped: ${e.javaClass.simpleName}")
-    }
-  }
-
-  override suspend fun clearFcmToken(uid: String) {
-    try {
-      if (auth.currentUser?.uid != uid) return
-      db.collection("users").document(uid)
-        .update(
-          mapOf(
-            "fcmToken" to "",
-            "updatedAt" to FieldValue.serverTimestamp(),
-          )
-        ).await()
+        )
+        .await()
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      Log.w(TAG, "FCM token clear skipped: ${e.javaClass.simpleName}")
+      Log.w(TAG, "Notification preference sync skipped: ${e.javaClass.simpleName}")
     }
   }
 

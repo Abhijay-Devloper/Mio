@@ -86,8 +86,9 @@ class MeteredIceServerProvider(
       val idToken = auth?.currentUser?.getIdToken(false)?.await()?.token
       if (idToken.isNullOrBlank()) return@withContext emptyList()
 
-      val functionUrl = readBuildConfigField("BACKEND_TURN_FUNCTION_URL")
-        ?.takeIf { it.isNotBlank() }
+      val functionUrl = BuildConfig.BACKEND_TURN_FUNCTION_URL
+        .trim()
+        .takeIf { it.isNotBlank() }
         ?: MioConstants.DEFAULT_BACKEND_TURN_URL
 
       val request = Request.Builder()
@@ -182,12 +183,6 @@ class MeteredIceServerProvider(
         ?: MioConstants.DEFAULT_RTDB_URL
       FirebaseDatabase.getInstance(explicitUrl)
     }.getOrNull()
-  }
-
-  private fun readBuildConfigField(name: String): String? {
-    return runCatching {
-      BuildConfig::class.java.getField(name).get(null) as? String
-    }.getOrNull()?.trim()
   }
 
   private companion object {

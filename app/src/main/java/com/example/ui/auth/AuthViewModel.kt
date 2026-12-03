@@ -24,7 +24,6 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Co
 import com.google.firebase.Firebase
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
-import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -246,35 +245,22 @@ class ProfileViewModel(
     }
   }
 
-  fun syncCurrentFcmTokenIfNeeded(currentSavedToken: String, pendingToken: String? = null) {
+  fun syncFcmToken(token: String) {
+    val clean = token.trim()
+    if (clean.isBlank()) return
     viewModelScope.launch {
-      runCatching {
-        val fetched = runCatching { FirebaseMessaging.getInstance().token.await() }.getOrNull().orEmpty()
-        val token = fetched.ifBlank { pendingToken.orEmpty() }
-        if (token.isNotBlank() && token != currentSavedToken) {
-          authService.syncFcmToken(currentUserId, token)
-        }
-      }
+      authService.syncFcmToken(currentUserId, clean)
     }
   }
 
-  fun syncNotificationPreferences(
-    notificationsEnabled: Boolean,
-    callNotificationsEnabled: Boolean,
-    muteAllUntilMs: Long,
-  ) {
+  fun updateNotificationPreferences(notificationsEnabled: Boolean, callNotificationsEnabled: Boolean) {
     viewModelScope.launch {
-      authService.syncNotificationPreferences(
+      authService.updateNotificationPreferences(
         uid = currentUserId,
         notificationsEnabled = notificationsEnabled,
         callNotificationsEnabled = callNotificationsEnabled,
-        muteAllUntilMs = muteAllUntilMs,
       )
     }
-  }
-
-  suspend fun clearFcmTokenForSignOut() {
-    authService.clearFcmToken(currentUserId)
   }
 
   fun deleteAccount(username: String, onSuccess: () -> Unit) {

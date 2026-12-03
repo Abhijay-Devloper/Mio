@@ -38,25 +38,41 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ui.theme.MioColors
 
 enum class MioDiscreteTab(
   val route: String,
   val label: String,
   val iconRes: Int,
   val activeColor: Color,
+  val activePillBg: Color,
 ) {
-  CHATS(
+  CHAT(
     route = "chats",
-    label = "Chats",
+    label = "Chat",
     iconRes = com.example.R.drawable.ic_nav_chats,
-    activeColor = Color(0xFFFE8492), // Blush Rose
+    activeColor = Color(0xFF2A75E6), // Blue
+    activePillBg = Color(0xFF2A75E6).copy(alpha = 0.25f),
+  ),
+  SEARCH(
+    route = "search",
+    label = "Search",
+    iconRes = com.example.R.drawable.ic_nav_search,
+    activeColor = Color(0xFFFFFFFF), // White
+    activePillBg = Color.White.copy(alpha = 0.25f),
+  ),
+  CALLS(
+    route = "calls",
+    label = "Calls",
+    iconRes = com.example.R.drawable.ic_nav_calls,
+    activeColor = Color(0xFF22C55E), // Green
+    activePillBg = Color(0xFF22C55E).copy(alpha = 0.25f),
   ),
   PROFILE(
     route = "settings",
     label = "Profile",
     iconRes = com.example.R.drawable.ic_nav_profile,
-    activeColor = Color(0xFFF8E8EE), // Warm Off-White
+    activeColor = Color(0xFF000000), // Black
+    activePillBg = Color(0xFFFFFFFF), // White background for Profile so black text is crisp and readable
   ),
 }
 
@@ -70,92 +86,85 @@ fun MioDiscreteBottomBar(
   Box(
     modifier = modifier
       .fillMaxWidth()
-      .padding(horizontal = 24.dp, vertical = 14.dp)
+      .padding(horizontal = 20.dp, vertical = 12.dp)
       .navigationBarsPadding(),
     contentAlignment = Alignment.Center,
   ) {
-    // Liquid Glass Container with Frosted Translucency & Gradient Rim
+    // Clean Dark Fluid Glass Container (neutral dark palette like in reference video)
     Surface(
       modifier = Modifier
         .clip(RoundedCornerShape(36.dp))
         .border(
           BorderStroke(
-            1.5.dp,
+            1.dp,
             Brush.linearGradient(
               colors = listOf(
-                MioColors.BlushRose.copy(alpha = 0.55f),
-                MioColors.TwilightBlue.copy(alpha = 0.35f),
-                MioColors.BurgundySurface.copy(alpha = 0.2f),
+                Color.White.copy(alpha = 0.2f),
+                Color.White.copy(alpha = 0.05f),
               )
             )
           ),
           RoundedCornerShape(36.dp)
         ),
-      color = MioColors.MidnightSlate.copy(alpha = 0.82f),
-      shadowElevation = 24.dp,
-      tonalElevation = 24.dp,
+      color = Color(0xFF141418).copy(alpha = 0.90f),
+      shadowElevation = 20.dp,
+      tonalElevation = 20.dp,
     ) {
       Row(
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
         MioDiscreteTab.entries.forEach { tab ->
           val isSelected = when (tab) {
-            MioDiscreteTab.CHATS -> currentRoute == "chats"
+            MioDiscreteTab.CHAT -> currentRoute == "chats"
+            MioDiscreteTab.SEARCH -> currentRoute == "search"
+            MioDiscreteTab.CALLS -> currentRoute == "calls"
             MioDiscreteTab.PROFILE -> currentRoute == "settings"
           }
 
           val tintColor by animateColorAsState(
-            targetValue = if (isSelected) tab.activeColor else MioColors.MutedRose,
+            targetValue = if (isSelected) tab.activeColor else Color(0xFF9CA3AF),
             animationSpec = spring(),
             label = "TabTint",
           )
 
-          val pillBrush = if (isSelected) {
-            Brush.horizontalGradient(
-              colors = listOf(
-                tab.activeColor.copy(alpha = 0.30f),
-                tab.activeColor.copy(alpha = 0.10f),
-              )
-            )
-          } else {
-            Brush.horizontalGradient(
-              colors = listOf(Color.Transparent, Color.Transparent)
-            )
-          }
+          val pillColor by animateColorAsState(
+            targetValue = if (isSelected) tab.activePillBg else Color.Transparent,
+            animationSpec = spring(),
+            label = "PillBg",
+          )
 
           Surface(
             modifier = Modifier
-              .clip(RoundedCornerShape(28.dp))
+              .clip(RoundedCornerShape(24.dp))
               .clickable { onTabSelected(tab) }
               .border(
                 BorderStroke(
                   width = if (isSelected) 1.dp else 0.dp,
-                  color = if (isSelected) tab.activeColor.copy(alpha = 0.45f) else Color.Transparent,
+                  color = if (isSelected) tab.activeColor.copy(alpha = 0.4f) else Color.Transparent,
                 ),
-                shape = RoundedCornerShape(28.dp)
+                shape = RoundedCornerShape(24.dp)
               )
               .testTag("nav_${tab.route}"),
-            color = Color.Transparent,
-            shape = RoundedCornerShape(28.dp),
+            color = pillColor,
+            shape = RoundedCornerShape(24.dp),
           ) {
             Box(
               modifier = Modifier
-                .background(pillBrush, RoundedCornerShape(28.dp))
-                .padding(horizontal = 18.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
               contentAlignment = Alignment.Center,
             ) {
               Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
               ) {
-                if (tab == MioDiscreteTab.CHATS && chatBadgeCount > 0) {
+                if (tab == MioDiscreteTab.CHAT && chatBadgeCount > 0) {
                   BadgedBox(
                     badge = {
                       Badge(
-                        containerColor = MioColors.BlushRose,
-                        contentColor = MioColors.PlumBase,
+                        containerColor = Color(0xFF2A75E6),
+                        contentColor = Color.White,
                       ) {
                         Text(if (chatBadgeCount > 99) "99+" else chatBadgeCount.toString())
                       }
@@ -165,7 +174,7 @@ fun MioDiscreteBottomBar(
                       painter = painterResource(id = tab.iconRes),
                       contentDescription = tab.label,
                       tint = tintColor,
-                      modifier = Modifier.size(22.dp),
+                      modifier = Modifier.size(20.dp),
                     )
                   }
                 } else {
@@ -173,7 +182,7 @@ fun MioDiscreteBottomBar(
                     painter = painterResource(id = tab.iconRes),
                     contentDescription = tab.label,
                     tint = tintColor,
-                    modifier = Modifier.size(22.dp),
+                    modifier = Modifier.size(20.dp),
                   )
                 }
 
@@ -183,12 +192,12 @@ fun MioDiscreteBottomBar(
                   exit = fadeOut(animationSpec = spring()) + shrinkHorizontally(animationSpec = spring(), shrinkTowards = Alignment.Start),
                 ) {
                   Row(verticalAlignment = Alignment.CenterVertically) {
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                       text = tab.label,
                       color = tintColor,
                       style = androidx.compose.material3.MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                       ),
                     )

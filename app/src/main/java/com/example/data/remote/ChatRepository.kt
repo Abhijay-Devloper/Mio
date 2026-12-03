@@ -5,6 +5,8 @@ import com.example.core.config.CatMood
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
 import com.example.core.crypto.CryptoService
+import com.example.core.notifications.OkHttpPushNotificationRelay
+import com.example.core.notifications.PushNotificationRelay
 import com.example.data.local.LocalMessageDao
 import com.example.data.local.LocalMessageEntity
 import com.example.data.model.BlockRecord
@@ -109,6 +111,7 @@ class FirebaseChatRepository(
   private val pushRelay: PushNotificationRelay = OkHttpPushNotificationRelay(),
 ) : ChatService {
 
+  private val pushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var lastLookupAtMs: Long = 0L
   private var lastReportAtMs: Long = 0L
 
@@ -635,13 +638,13 @@ class FirebaseChatRepository(
       )
       batch.commit().await()
       localMessageDao.updateStatus(messageId, myUid, MessageStatus.SENT.wire)
-      CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+      pushScope.launch {
         pushRelay.notifyNewMessage(
           chatId = chat.chatId,
-          messageId = messageId,
           recipientUid = chat.partnerUid,
-          senderDisplayName = myProfile.displayName.ifBlank { myProfile.username },
-          senderUsername = myProfile.username,
+          messageId = messageId,
+          isMood = typeStr == "mood",
+          moodId = moodId,
         )
       }
       Result.success(Unit)

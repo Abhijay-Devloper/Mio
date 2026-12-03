@@ -1,23 +1,14 @@
-const admin = require("firebase-admin");
+const { admin, ensureFirebaseAdmin } = require("../lib/firebaseAdmin");
 
 let turnCredentialsCache = null;
 let turnCredentialsExpiry = 0;
 
-function ensureFirebaseAdmin() {
-  if (admin.apps.length > 0) return;
-
-  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
-  if (!rawJson) {
-    throw new Error("Missing FIREBASE_SERVICE_ACCOUNT_JSON environment variable");
+module.exports = async function handler(req, res) {
+  if (req.method === "OPTIONS") {
+    res.status(204).end();
+    return;
   }
 
-  const serviceAccount = JSON.parse(rawJson);
-  admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount),
-  });
-}
-
-module.exports = async function handler(req, res) {
   if (req.method !== "GET" && req.method !== "POST") {
     res.status(405).json({ error: "Method Not Allowed" });
     return;

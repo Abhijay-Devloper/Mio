@@ -4,14 +4,44 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [LocalMessageEntity::class], version = 1, exportSchema = false)
+@Database(
+  entities = [LocalMessageEntity::class, LocalMomentEntity::class],
+  version = 2,
+  exportSchema = false,
+)
 abstract class MioDatabase : RoomDatabase() {
   abstract fun localMessageDao(): LocalMessageDao
+  abstract fun localMomentDao(): LocalMomentDao
 
   companion object {
     @Volatile
     private var instance: MioDatabase? = null
+
+    val MIGRATION_1_2 = object : Migration(1, 2) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `local_moments` (
+            `id` TEXT NOT NULL,
+            `ownerUid` TEXT NOT NULL,
+            `imagePath` TEXT NOT NULL,
+            `caption` TEXT NOT NULL,
+            `createdAtMs` INTEGER NOT NULL,
+            PRIMARY KEY(`id`)
+          )
+          """.trimIndent()
+        )
+        db.execSQL(
+          """
+          CREATE INDEX IF NOT EXISTS `index_local_moments_ownerUid_createdAtMs`
+          ON `local_moments` (`ownerUid`, `createdAtMs`)
+          """.trimIndent()
+        )
+      }
+    }
 
     fun getInstance(context: Context): MioDatabase {
       return instance ?: synchronized(this) {
@@ -19,7 +49,11 @@ abstract class MioDatabase : RoomDatabase() {
           context.applicationContext,
           MioDatabase::class.java,
           "mio_local_history.db",
-        ).fallbackToDestructiveMigration(dropAllTables = true).build().also { instance = it }
+        )
+          .addMigrations(MIGRATION_1_2)
+          .fallbackToDestructiveMigration(dropAllTables = true)
+          .build()
+          .also { instance = it }
       }
     }
   }

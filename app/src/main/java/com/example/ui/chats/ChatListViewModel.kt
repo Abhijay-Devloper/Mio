@@ -3,8 +3,6 @@ package com.example.ui.chats
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.config.MioCopy
-import com.example.core.feedback.ActiveChatTracker
-import com.example.core.feedback.MioNotificationHelper
 import com.example.data.local.MioPreferences
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
@@ -36,14 +34,11 @@ import kotlinx.coroutines.launch
 class ChatListViewModel(
   private val chatService: ChatService,
   private val presenceService: PresenceService,
-  private val notificationHelper: MioNotificationHelper,
   private val preferences: MioPreferences,
   private val currentUserId: String,
 ) : ViewModel() {
 
-  private val lastNotifiedTimestamps = mutableMapOf<String, Long>()
   private val lastAckedTimestamps = mutableMapOf<String, Long>()
-  private var initialLoadDone = false
 
   init {
     viewModelScope.launch {
@@ -73,7 +68,7 @@ class ChatListViewModel(
         chat
       }
     }
-    notifyIfNewIncomingMessage(adjusted)
+    acknowledgePendingDeliveries(adjusted)
     adjusted
   }
 
@@ -213,45 +208,6 @@ class ChatListViewModel(
     }
   }
 
-  private suspend fun notifyIfNewIncomingMessage(chats: List<ChatThreadPreview>) {
-    acknowledgePendingDeliveries(chats)
-    if (!initialLoadDone) {
-      chats.forEach { lastNotifiedTimestamps[it.chatId] = it.lastMessageTimeMs }
-      initialLoadDone = true
-      return
-    }
-    val settings = preferences.settings.first()
-    val notificationsAllowed = settings.notificationsEnabled &&
-      settings.muteAllUntilMs <= System.currentTimeMillis()
-
-    for (chat in chats) {
-      if (chat.unreadCount == 0) {
-        notificationHelper.onChatOpened(chat.chatId)
-      }
-
-      val prevTime = lastNotifiedTimestamps[chat.chatId] ?: 0L
-      if (chat.lastMessageTimeMs > prevTime) {
-        lastNotifiedTimestamps[chat.chatId] = chat.lastMessageTimeMs
-        val isIncomingUnread = chat.unreadCount > 0 &&
-          chat.lastMessageSenderUid.isNotBlank() &&
-          chat.lastMessageSenderUid != currentUserId
-        if (
-          notificationsAllowed &&
-          isIncomingUnread &&
-          !ActiveChatTracker.isActivelyViewingChat(chat.chatId)
-        ) {
-          notificationHelper.showIncomingChatMessage(
-            chatId = chat.chatId,
-            senderDisplayName = chat.partnerDisplayName,
-            senderUsername = chat.partnerUsername,
-            messageTimestampMs = chat.lastMessageTimeMs,
-            isFromFcm = false,
-          )
-        }
-      }
-    }
-  }
-
   private fun acknowledgePendingDeliveries(chats: List<ChatThreadPreview>) {
     for (chat in chats) {
       val needsDeliveryAck = chat.status == ChatRequestStatus.ACCEPTED &&
@@ -259,8 +215,7 @@ class ChatListViewModel(
         chat.unreadCount > 0 &&
         chat.lastMessageSenderUid.isNotBlank() &&
         chat.lastMessageSenderUid != currentUserId &&
-        chat.lastMessageStatus == MessageStatus.SENT &&
-        !ActiveChatTracker.isActivelyViewingChat(chat.chatId)
+        chat.lastMessageStatus == MessageStatus.SENT
       if (!needsDeliveryAck) continue
 
       val ackKey = maxOf(chat.lastMessageTimeMs, 1L)

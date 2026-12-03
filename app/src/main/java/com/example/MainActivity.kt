@@ -1,10 +1,16 @@
 package com.example
 
 import android.Manifest
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
+import android.os.PowerManager
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -46,6 +52,7 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,19 +86,20 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.core.calls.CallSessionHolder
+import com.example.core.calls.MioCallForegroundService
 import com.example.core.calls.WebRtcCallManager
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
 import com.example.core.crypto.CryptoService
 import com.example.core.crypto.EcdhAesCryptoService
-import com.example.core.feedback.ActiveChatTracker
-import com.example.core.feedback.MioNotificationHelper
 import com.example.core.feedback.MoodFeedbackManager
+import com.example.core.notifications.ActiveChatTracker
+import com.example.core.notifications.MioNotificationHelper
+import com.example.data.local.LocalMomentEntity
 import com.example.data.local.MioDatabase
 import com.example.data.local.MioPreferences
 import com.example.data.local.MioUserSettings
 import com.example.data.model.CallStatus
-import com.example.data.model.CallTransport
 import com.example.data.model.CallType
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
@@ -116,10 +124,15 @@ import com.example.ui.chats.ChatDetailScreen
 import com.example.ui.chats.ChatDetailViewModel
 import com.example.ui.chats.ChatListScreen
 import com.example.ui.chats.ChatListViewModel
+import com.example.ui.chats.SearchScreen
+import com.example.ui.calls.CallsScreen
+import com.example.ui.components.LocalMomentOverlayController
 import com.example.ui.components.MioDiscreteBottomBar
 import com.example.ui.components.MioDiscreteTab
 import com.example.ui.components.MioErrorState
 import com.example.ui.components.MioLoadingState
+import com.example.ui.components.MomentExpansionOverlay
+import com.example.ui.components.MomentOverlayController
 import com.example.ui.components.OpeningIntroVideo
 import com.example.ui.settings.LegalDocumentType
 import com.example.ui.settings.LegalScreen
@@ -130,6 +143,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -137,9 +151,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import java.io.File
+import java.util.UUID
 
 object MioRoutes {
   const val ROUTE_CHATS = "chats"
+  const val ROUTE_SEARCH = "search"
+  const val ROUTE_CALLS = "calls"
   const val ROUTE_SETTINGS = "settings"
   const val ROUTE_CHAT_DETAIL = "chat_detail/{chatId}?fromCircle={fromCircle}"
   const val ROUTE_PRIVACY = "privacy"
@@ -150,11 +169,16 @@ object MioRoutes {
 }
 
 
+private data class PendingIncomingCallAction(
+  val invite: IncomingCallInvite,
+  val autoAnswer: Boolean,
+)
+
 class MainActivity : ComponentActivity() {
   private val pendingChatIdState = MutableStateFlow<String?>(null)
   private val pendingOpenActiveCallState = MutableStateFlow(false)
-  private val pendingAnswerInviteState = MutableStateFlow<IncomingCallInvite?>(null)
-  private val pendingIncomingInviteState = MutableStateFlow<IncomingCallInvite?>(null)
+  private val pendingIncomingCallActionState = MutableStateFlow<PendingIncomingCallAction?>(null)
+  private var callWakeLock: PowerManager.WakeLock? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -168,27 +192,86 @@ class MainActivity : ComponentActivity() {
     setContent {
       val pendingChatId by pendingChatIdState.collectAsStateWithLifecycle()
       val pendingOpenActiveCall by pendingOpenActiveCallState.collectAsStateWithLifecycle()
-      val pendingAnswerInvite by pendingAnswerInviteState.collectAsStateWithLifecycle()
-      val pendingIncomingInvite by pendingIncomingInviteState.collectAsStateWithLifecycle()
+      val pendingIncomingCallAction by pendingIncomingCallActionState.collectAsStateWithLifecycle()
       MioTheme {
         MioRootApp(
           pendingChatId = pendingChatId,
           pendingOpenActiveCall = pendingOpenActiveCall,
-          pendingAnswerInvite = pendingAnswerInvite,
-          pendingIncomingInvite = pendingIncomingInvite,
+          pendingIncomingCallAction = pendingIncomingCallAction,
           onConsumePendingChatId = { pendingChatIdState.value = null },
           onConsumePendingOpenActiveCall = { pendingOpenActiveCallState.value = false },
-          onConsumePendingAnswerInvite = { pendingAnswerInviteState.value = null },
-          onConsumePendingIncomingInvite = { pendingIncomingInviteState.value = null },
-          onLockScreenModeChanged = { showOverLockScreen ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-              setShowWhenLocked(showOverLockScreen)
-              setTurnScreenOn(showOverLockScreen)
-            }
+          onConsumePendingIncomingCallAction = { pendingIncomingCallActionState.value = null },
+          onCallWakeStateChanged = { holdCpuWakeLock, keepScreenOn, showOverLockScreen, turnScreenOn ->
+            updateCallWakeState(holdCpuWakeLock, keepScreenOn, showOverLockScreen, turnScreenOn)
           },
         )
       }
     }
+  }
+
+  override fun onDestroy() {
+    updateCallWakeState(
+      holdCpuWakeLock = false,
+      keepScreenOn = false,
+      showOverLockScreen = false,
+      turnScreenOn = false,
+    )
+    super.onDestroy()
+  }
+
+  private fun updateCallWakeState(
+    holdCpuWakeLock: Boolean,
+    keepScreenOn: Boolean,
+    showOverLockScreen: Boolean,
+    turnScreenOn: Boolean,
+  ) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      setShowWhenLocked(showOverLockScreen)
+      setTurnScreenOn(turnScreenOn)
+    } else {
+      @Suppress("DEPRECATION")
+      if (showOverLockScreen) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+      } else {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+      }
+      @Suppress("DEPRECATION")
+      if (turnScreenOn) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+      } else {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+      }
+    }
+
+    if (keepScreenOn) {
+      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    } else {
+      window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    if (holdCpuWakeLock) {
+      runCatching {
+        if (callWakeLock?.isHeld != true) {
+          val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+          callWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, CALL_WAKELOCK_TAG)?.apply {
+            setReferenceCounted(false)
+            acquire(CALL_WAKELOCK_TIMEOUT_MS)
+          }
+        }
+      }
+    } else {
+      runCatching {
+        if (callWakeLock?.isHeld == true) {
+          callWakeLock?.release()
+        }
+      }
+      callWakeLock = null
+    }
+  }
+
+  private companion object {
+    const val CALL_WAKELOCK_TAG = "Mio:CallingActivityWakeLock"
+    const val CALL_WAKELOCK_TIMEOUT_MS = 12 * 60 * 60 * 1000L
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -199,26 +282,23 @@ class MainActivity : ComponentActivity() {
 
   private fun processIntent(intent: Intent?) {
     if (intent == null) return
-    val action = intent.action
-    if (action == MioNotificationHelper.ACTION_OPEN_ACTIVE_CALL ||
-      intent.getBooleanExtra(MioNotificationHelper.EXTRA_OPEN_ACTIVE_CALL, false)
-    ) {
-      pendingOpenActiveCallState.value = true
-      return
-    }
-
-    if (action == MioNotificationHelper.ACTION_ANSWER_CALL ||
-      action == MioNotificationHelper.ACTION_INCOMING_CALL
-    ) {
-      val invite = extractIncomingCallInvite(intent) ?: return
-      if (action == MioNotificationHelper.ACTION_ANSWER_CALL) {
-        MioNotificationHelper(applicationContext).cancelIncomingCallNotification(invite.callId)
-        pendingIncomingInviteState.value = null
-        pendingAnswerInviteState.value = invite
-      } else {
-        pendingIncomingInviteState.value = invite
+    when (intent.action) {
+      MioCallForegroundService.ACTION_OPEN_ACTIVE_CALL -> {
+        pendingOpenActiveCallState.value = true
+        return
       }
-      return
+      MioNotificationHelper.ACTION_ANSWER_INCOMING_CALL -> {
+        MioNotificationHelper.parseIncomingCallInvite(intent)?.let { invite ->
+          pendingIncomingCallActionState.value = PendingIncomingCallAction(invite, autoAnswer = true)
+          return
+        }
+      }
+      MioNotificationHelper.ACTION_VIEW_INCOMING_CALL -> {
+        MioNotificationHelper.parseIncomingCallInvite(intent)?.let { invite ->
+          pendingIncomingCallActionState.value = PendingIncomingCallAction(invite, autoAnswer = false)
+          return
+        }
+      }
     }
 
     val nextChatId = extractSafeChatId(intent)
@@ -228,39 +308,9 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun extractSafeChatId(intent: Intent?): String? {
-    val rawChatId = intent?.getStringExtra("open_chat_id") ?: intent?.getStringExtra("chatId")
+    val rawChatId = intent?.getStringExtra(MioNotificationHelper.EXTRA_OPEN_CHAT_ID)
+      ?: intent?.getStringExtra("chatId")
     return rawChatId?.takeIf { MioConstants.SAFE_ID_REGEX.matches(it) }
-  }
-
-  private fun extractIncomingCallInvite(intent: Intent): IncomingCallInvite? {
-    val callId = intent.getStringExtra(MioNotificationHelper.EXTRA_CALL_ID)
-      ?.takeIf { MioConstants.SAFE_ID_REGEX.matches(it) } ?: return null
-    val callerId = intent.getStringExtra(MioNotificationHelper.EXTRA_CALLER_ID)
-      ?.takeIf { MioConstants.SAFE_ID_REGEX.matches(it) } ?: return null
-    val chatId = intent.getStringExtra(MioNotificationHelper.EXTRA_CALL_CHAT_ID)
-      ?.takeIf { MioConstants.SAFE_ID_REGEX.matches(it) }.orEmpty()
-    val callerName = intent.getStringExtra(MioNotificationHelper.EXTRA_CALLER_NAME)
-      ?.trim()?.takeIf { it.isNotBlank() } ?: MioCopy.APP_NAME
-    val callerUsername = intent.getStringExtra(MioNotificationHelper.EXTRA_CALLER_USERNAME)
-      ?.trim().orEmpty()
-    val callType = CallType.fromWire(intent.getStringExtra(MioNotificationHelper.EXTRA_CALL_TYPE))
-    val transport = if (intent.getStringExtra(MioNotificationHelper.EXTRA_CALL_TRANSPORT) == CallTransport.FIRESTORE.name) {
-      CallTransport.FIRESTORE
-    } else {
-      CallTransport.RTDB
-    }
-    val createdAtMs = intent.getLongExtra(MioNotificationHelper.EXTRA_CALL_CREATED_AT_MS, System.currentTimeMillis())
-    return IncomingCallInvite(
-      callId = callId,
-      chatId = chatId,
-      callerId = callerId,
-      callerName = callerName,
-      callerUsername = callerUsername,
-      type = callType,
-      status = CallStatus.RINGING,
-      createdAtMs = createdAtMs,
-      transport = transport,
-    )
   }
 }
 
@@ -268,23 +318,24 @@ class MainActivity : ComponentActivity() {
 private fun MioRootApp(
   pendingChatId: String?,
   pendingOpenActiveCall: Boolean,
-  pendingAnswerInvite: IncomingCallInvite?,
-  pendingIncomingInvite: IncomingCallInvite?,
+  pendingIncomingCallAction: PendingIncomingCallAction?,
   onConsumePendingChatId: () -> Unit,
   onConsumePendingOpenActiveCall: () -> Unit,
-  onConsumePendingAnswerInvite: () -> Unit,
-  onConsumePendingIncomingInvite: () -> Unit,
-  onLockScreenModeChanged: (Boolean) -> Unit,
+  onConsumePendingIncomingCallAction: () -> Unit,
+  onCallWakeStateChanged: (
+    holdCpuWakeLock: Boolean,
+    keepScreenOn: Boolean,
+    showOverLockScreen: Boolean,
+    turnScreenOn: Boolean,
+  ) -> Unit,
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val credentialManager = remember(context) { CredentialManager.create(context) }
-  val notificationHelper = remember(context) { MioNotificationHelper(context.applicationContext) }
 
   val hasCallContext = CallSessionHolder.activeManager?.activeCall?.value != null ||
     pendingOpenActiveCall ||
-    pendingAnswerInvite != null ||
-    pendingIncomingInvite != null
+    pendingIncomingCallAction != null
   var showIntro by rememberSaveable { mutableStateOf(!hasCallContext) }
   LaunchedEffect(hasCallContext) {
     if (hasCallContext) {
@@ -348,16 +399,13 @@ private fun MioRootApp(
           AuthenticatedMioSession(
             currentUserId = uid,
             defaultDisplayName = user.displayName ?: "",
-            introFinished = !showIntro,
             pendingChatId = pendingChatId,
             pendingOpenActiveCall = pendingOpenActiveCall,
-            pendingAnswerInvite = pendingAnswerInvite,
-            pendingIncomingInvite = pendingIncomingInvite,
+            pendingIncomingCallAction = pendingIncomingCallAction,
             onConsumePendingChatId = onConsumePendingChatId,
             onConsumePendingOpenActiveCall = onConsumePendingOpenActiveCall,
-            onConsumePendingAnswerInvite = onConsumePendingAnswerInvite,
-            onConsumePendingIncomingInvite = onConsumePendingIncomingInvite,
-            onLockScreenModeChanged = onLockScreenModeChanged,
+            onConsumePendingIncomingCallAction = onConsumePendingIncomingCallAction,
+            onCallWakeStateChanged = onCallWakeStateChanged,
             onSignOut = { clearRemoteToken ->
               performSignOut(
                 credentialManager = credentialManager,
@@ -365,7 +413,6 @@ private fun MioRootApp(
                 onClearLocalArtifacts = {
                   clearRemoteToken()
                   CallSessionHolder.disposeSession(uid)
-                  notificationHelper.cancelAll()
                 },
               ) {
                 currentUser = null
@@ -393,16 +440,18 @@ private fun MioRootApp(
 private fun AuthenticatedMioSession(
   currentUserId: String,
   defaultDisplayName: String,
-  introFinished: Boolean,
   pendingChatId: String?,
   pendingOpenActiveCall: Boolean,
-  pendingAnswerInvite: IncomingCallInvite?,
-  pendingIncomingInvite: IncomingCallInvite?,
+  pendingIncomingCallAction: PendingIncomingCallAction?,
   onConsumePendingChatId: () -> Unit,
   onConsumePendingOpenActiveCall: () -> Unit,
-  onConsumePendingAnswerInvite: () -> Unit,
-  onConsumePendingIncomingInvite: () -> Unit,
-  onLockScreenModeChanged: (Boolean) -> Unit,
+  onConsumePendingIncomingCallAction: () -> Unit,
+  onCallWakeStateChanged: (
+    holdCpuWakeLock: Boolean,
+    keepScreenOn: Boolean,
+    showOverLockScreen: Boolean,
+    turnScreenOn: Boolean,
+  ) -> Unit,
   onSignOut: (clearRemoteToken: suspend () -> Unit) -> Unit,
 ) {
   val context = LocalContext.current
@@ -471,16 +520,13 @@ private fun AuthenticatedMioSession(
           profileViewModel = profileViewModel,
           presenceService = presenceService,
           callManager = callManager,
-          introFinished = introFinished,
           pendingChatId = pendingChatId,
           pendingOpenActiveCall = pendingOpenActiveCall,
-          pendingAnswerInvite = pendingAnswerInvite,
-          pendingIncomingInvite = pendingIncomingInvite,
+          pendingIncomingCallAction = pendingIncomingCallAction,
           onConsumePendingChatId = onConsumePendingChatId,
           onConsumePendingOpenActiveCall = onConsumePendingOpenActiveCall,
-          onConsumePendingAnswerInvite = onConsumePendingAnswerInvite,
-          onConsumePendingIncomingInvite = onConsumePendingIncomingInvite,
-          onLockScreenModeChanged = onLockScreenModeChanged,
+          onConsumePendingIncomingCallAction = onConsumePendingIncomingCallAction,
+          onCallWakeStateChanged = onCallWakeStateChanged,
           onSignOut = {
             onSignOut {
               callManager.endCall(CallStatus.ENDED)
@@ -488,7 +534,6 @@ private fun AuthenticatedMioSession(
                 !MioPreferences(context.applicationContext).settings.first().showOnlineStatus
               }.getOrDefault(false)
               presenceService.goOfflineAndClear(currentUserId, removeNode = hidePresence)
-              profileViewModel.clearFcmTokenForSignOut()
             }
           },
         )
@@ -504,16 +549,18 @@ private fun MioMainScaffold(
   profileViewModel: ProfileViewModel,
   presenceService: PresenceService,
   callManager: WebRtcCallManager,
-  introFinished: Boolean,
   pendingChatId: String?,
   pendingOpenActiveCall: Boolean,
-  pendingAnswerInvite: IncomingCallInvite?,
-  pendingIncomingInvite: IncomingCallInvite?,
+  pendingIncomingCallAction: PendingIncomingCallAction?,
   onConsumePendingChatId: () -> Unit,
   onConsumePendingOpenActiveCall: () -> Unit,
-  onConsumePendingAnswerInvite: () -> Unit,
-  onConsumePendingIncomingInvite: () -> Unit,
-  onLockScreenModeChanged: (Boolean) -> Unit,
+  onConsumePendingIncomingCallAction: () -> Unit,
+  onCallWakeStateChanged: (
+    holdCpuWakeLock: Boolean,
+    keepScreenOn: Boolean,
+    showOverLockScreen: Boolean,
+    turnScreenOn: Boolean,
+  ) -> Unit,
   onSignOut: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -527,18 +574,21 @@ private fun MioMainScaffold(
 
   val preferences = remember(context) { MioPreferences(context.applicationContext) }
   val settings by preferences.settings.collectAsStateWithLifecycle(initialValue = MioUserSettings())
-  val pendingFcmToken by preferences.pendingFcmToken.collectAsStateWithLifecycle(initialValue = null)
   val cryptoService: CryptoService = remember(context) { EcdhAesCryptoService(context.applicationContext) }
   val keyFingerprint by produceState(initialValue = "Loading...", key1 = currentUserId) {
     value = cryptoService.getKeyFingerprint(currentUserId)
   }
 
+  val localMomentDao = remember(context) {
+    MioDatabase.getInstance(context.applicationContext).localMomentDao()
+  }
   val chatRepo = remember(currentUserId) {
     val db = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
     val dao = MioDatabase.getInstance(context).localMessageDao()
     FirebaseChatRepository(db, cryptoService, dao)
   }
   val blockedUsers by chatRepo.observeBlockedUsers(currentUserId).collectAsStateWithLifecycle(initialValue = emptyList())
+  val localMoments by localMomentDao.observeMoments(currentUserId).collectAsStateWithLifecycle(initialValue = emptyList())
 
   val chatListViewModel: ChatListViewModel = viewModel(
     key = "${currentUserId}_chatlist_$chatListReloadTick",
@@ -551,7 +601,6 @@ private fun MioMainScaffold(
         ChatListViewModel(
           chatService = FirebaseChatRepository(db, crypto, dao),
           presenceService = presenceService,
-          notificationHelper = MioNotificationHelper(app),
           preferences = MioPreferences(app),
           currentUserId = currentUserId,
         )
@@ -567,7 +616,6 @@ private fun MioMainScaffold(
   val profileSubmitting by profileViewModel.isSubmitting.collectAsStateWithLifecycle()
   val profileError by profileViewModel.actionError.collectAsStateWithLifecycle()
 
-  var hasRequestedNotifPermission by rememberSaveable(currentUserId) { mutableStateOf(false) }
   var pendingOutgoingCall by remember { mutableStateOf<Pair<ChatThreadPreview, Boolean>?>(null) }
   var pendingIncomingAccept by remember { mutableStateOf<IncomingCallInvite?>(null) }
   var callPermissionNotice by remember { mutableStateOf<String?>(null) }
@@ -661,12 +709,72 @@ private fun MioMainScaffold(
 
   val notificationPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission(),
-  ) { granted ->
-    scope.launch { preferences.setNotificationsEnabled(granted) }
-  }
+  ) { _ -> }
 
+  var requestedNotifPromptThisSession by rememberSaveable(currentUserId) { mutableStateOf(false) }
   LaunchedEffect(currentUserId) {
     callManager.startIncomingCallListener(currentUserId)
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      !requestedNotifPromptThisSession &&
+      ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    ) {
+      requestedNotifPromptThisSession = true
+      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+  }
+
+  LaunchedEffect(currentUserId, settings.pendingFcmToken, myProfile.fcmToken) {
+    val pending = settings.pendingFcmToken
+    if (pending.isNotBlank() && pending != myProfile.fcmToken) {
+      profileViewModel.syncFcmToken(pending)
+    }
+    val freshToken = runCatching {
+      FirebaseMessaging.getInstance().token.await()
+    }.getOrNull()?.trim().orEmpty()
+    if (freshToken.isNotBlank()) {
+      if (freshToken != settings.pendingFcmToken) {
+        preferences.setPendingFcmToken(freshToken)
+      }
+      if (freshToken != myProfile.fcmToken) {
+        profileViewModel.syncFcmToken(freshToken)
+      }
+    }
+  }
+
+  LaunchedEffect(pendingIncomingCallAction, activeCall) {
+    val action = pendingIncomingCallAction ?: return@LaunchedEffect
+    MioNotificationHelper.cancelIncomingCallNotification(context)
+    if (activeCall == null) {
+      if (action.autoAnswer) {
+        answerCallWithPermissions(action.invite)
+      } else {
+        callManager.presentIncomingInviteFromPush(action.invite)
+      }
+    }
+    onConsumePendingIncomingCallAction()
+  }
+
+  DisposableEffect(activeCall?.callId) {
+    val activeId = activeCall?.callId
+    if (activeId == null) {
+      onDispose {}
+    } else {
+      val bindIntent = Intent(context, MioCallForegroundService::class.java)
+      var isBound = false
+      val conn = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) = Unit
+        override fun onServiceDisconnected(name: ComponentName?) = Unit
+      }
+      isBound = runCatching {
+        context.bindService(bindIntent, conn, Context.BIND_AUTO_CREATE)
+      }.getOrDefault(false)
+      onDispose {
+        if (isBound) {
+          runCatching { context.unbindService(conn) }
+        }
+      }
+    }
   }
 
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -682,23 +790,21 @@ private fun MioMainScaffold(
   DisposableEffect(lifecycleOwner, currentUserId, persistedShowOnlineStatus) {
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
-        Lifecycle.Event.ON_START,
-        Lifecycle.Event.ON_RESUME -> {
-          ActiveChatTracker.isAppInForeground = true
-          if (event == Lifecycle.Event.ON_START) {
-            callManager.onAppForegrounded()
-            profileViewModel.syncCurrentFcmTokenIfNeeded(myProfile.fcmToken, pendingFcmToken)
-            val enabled = persistedShowOnlineStatus
-            if (enabled != null) {
-              presenceService.bindPresence(currentUserId, enabled)
-            }
+        Lifecycle.Event.ON_START -> {
+          ActiveChatTracker.setAppForegrounded(true)
+          callManager.onAppForegrounded()
+          val enabled = persistedShowOnlineStatus
+          if (enabled != null) {
+            presenceService.bindPresence(currentUserId, enabled)
           }
         }
         Lifecycle.Event.ON_STOP -> {
           val rotating = (context as? ComponentActivity)?.isChangingConfigurations == true
           if (!rotating) {
-            ActiveChatTracker.isAppInForeground = false
-            callManager.onAppBackgrounded()
+            ActiveChatTracker.setAppForegrounded(false)
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val isScreenInteractive = pm?.isInteractive ?: true
+            callManager.onAppBackgrounded(isScreenInteractive = isScreenInteractive)
             val enabled = persistedShowOnlineStatus
             if (enabled != null) {
               CoroutineScope(Dispatchers.IO + NonCancellable).launch {
@@ -715,69 +821,36 @@ private fun MioMainScaffold(
     }
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose {
-      ActiveChatTracker.isAppInForeground = false
+      ActiveChatTracker.setAppForegrounded(false)
       lifecycleOwner.lifecycle.removeObserver(observer)
     }
   }
 
-  LaunchedEffect(currentUserId, pendingFcmToken, myProfile.fcmToken) {
-    MioNotificationHelper(context.applicationContext).ensureChannel()
-    profileViewModel.syncCurrentFcmTokenIfNeeded(myProfile.fcmToken, pendingFcmToken)
-  }
-
-  LaunchedEffect(
-    currentUserId,
-    settings.notificationsEnabled,
-    settings.callNotificationsEnabled,
-    settings.muteAllUntilMs,
-  ) {
-    if (
-      myProfile.notificationsEnabled != settings.notificationsEnabled ||
-      myProfile.callNotificationsEnabled != settings.callNotificationsEnabled ||
-      myProfile.muteAllUntilMs != settings.muteAllUntilMs
-    ) {
-      profileViewModel.syncNotificationPreferences(
-        notificationsEnabled = settings.notificationsEnabled,
-        callNotificationsEnabled = settings.callNotificationsEnabled,
-        muteAllUntilMs = settings.muteAllUntilMs,
-      )
-    }
-  }
-
-  LaunchedEffect(activeCall, incomingInvite, pendingIncomingInvite) {
-    onLockScreenModeChanged(
-      activeCall != null || incomingInvite != null || pendingIncomingInvite != null,
+  LaunchedEffect(activeCall, isCallMinimized, incomingInvite, pendingIncomingCallAction) {
+    val hasActiveCall = activeCall != null
+    val hasIncomingRing = incomingInvite != null || pendingIncomingCallAction != null
+    val hasCallOrRing = hasActiveCall || hasIncomingRing
+    val keepScreenOnForVideo = activeCall?.let {
+      it.type == CallType.VIDEO && it.isCameraEnabled && !isCallMinimized
+    } == true
+    onCallWakeStateChanged(
+      hasCallOrRing,
+      keepScreenOnForVideo,
+      hasCallOrRing,
+      hasIncomingRing,
     )
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      onCallWakeStateChanged(false, false, false, false)
+    }
   }
 
   LaunchedEffect(pendingOpenActiveCall) {
     if (pendingOpenActiveCall) {
       CallSessionHolder.setMinimized(false)
       onConsumePendingOpenActiveCall()
-    }
-  }
-
-  LaunchedEffect(pendingAnswerInvite) {
-    val inviteToAnswer = pendingAnswerInvite ?: return@LaunchedEffect
-    onConsumePendingAnswerInvite()
-    answerCallWithPermissions(inviteToAnswer)
-  }
-
-  LaunchedEffect(currentUserId, introFinished, settings.notificationsEnabled) {
-    if (
-      introFinished &&
-      !hasRequestedNotifPermission &&
-      settings.notificationsEnabled &&
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    ) {
-      val granted = ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.POST_NOTIFICATIONS,
-      ) == PackageManager.PERMISSION_GRANTED
-      if (!granted) {
-        hasRequestedNotifPermission = true
-        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-      }
     }
   }
 
@@ -803,12 +876,21 @@ private fun MioMainScaffold(
 
   val showChrome = currentRoute in setOf(
     MioRoutes.ROUTE_CHATS,
+    MioRoutes.ROUTE_SEARCH,
+    MioRoutes.ROUTE_CALLS,
     MioRoutes.ROUTE_SETTINGS,
   )
 
   val currentActiveCall = activeCall
   val showMinimizedBanner = currentActiveCall != null && isCallMinimized
+  val momentOverlayController = remember { MomentOverlayController() }
+  LaunchedEffect(currentRoute) {
+    if (currentRoute != MioRoutes.ROUTE_SETTINGS) {
+      momentOverlayController.clear()
+    }
+  }
 
+  CompositionLocalProvider(LocalMomentOverlayController provides momentOverlayController) {
   Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
       if (showMinimizedBanner && currentActiveCall != null) {
@@ -834,8 +916,22 @@ private fun MioMainScaffold(
           chatBadgeCount = chatBadgeCount,
           onTabSelected = { tab ->
             when (tab) {
-              MioDiscreteTab.CHATS -> {
+              MioDiscreteTab.CHAT -> {
                 navController.navigate(MioRoutes.ROUTE_CHATS) {
+                  popUpTo(MioRoutes.ROUTE_CHATS) { saveState = true }
+                  launchSingleTop = true
+                  restoreState = true
+                }
+              }
+              MioDiscreteTab.SEARCH -> {
+                navController.navigate(MioRoutes.ROUTE_SEARCH) {
+                  popUpTo(MioRoutes.ROUTE_CHATS) { saveState = true }
+                  launchSingleTop = true
+                  restoreState = true
+                }
+              }
+              MioDiscreteTab.CALLS -> {
+                navController.navigate(MioRoutes.ROUTE_CALLS) {
                   popUpTo(MioRoutes.ROUTE_CHATS) { saveState = true }
                   launchSingleTop = true
                   restoreState = true
@@ -890,17 +986,66 @@ private fun MioMainScaffold(
         )
       }
 
+      composable(MioRoutes.ROUTE_SEARCH) {
+        val existingChats = (chatsState as? UiState.Success)?.data ?: emptyList()
+        SearchScreen(
+          myProfile = myProfile,
+          searchResult = searchResult,
+          searchError = searchError,
+          isSearching = isSearching,
+          contentPadding = innerPadding,
+          onSearchExactUsername = { query -> chatListViewModel.searchExactUsername(query) },
+          onClearSearch = { chatListViewModel.clearSearch() },
+          onSendChatRequest = { target ->
+            chatListViewModel.sendChatRequest(myProfile, target) { chatId ->
+              navController.navigate(MioRoutes.chatDetail(chatId))
+            }
+          },
+          onOpenChat = { chatId -> navController.navigate(MioRoutes.chatDetail(chatId)) },
+          existingChats = existingChats,
+        )
+      }
+
+      composable(MioRoutes.ROUTE_CALLS) {
+        CallsScreen(contentPadding = innerPadding)
+      }
+
       composable(MioRoutes.ROUTE_SETTINGS) {
-        val activeMipChat = (chatsState as? UiState.Success)?.data?.firstOrNull { it.isMipActive }
+        val allChats = (chatsState as? UiState.Success)?.data.orEmpty()
+        val activeMipChat = allChats.firstOrNull { it.isMipActive }
+        val connectionsCount = allChats.count {
+          it.status == ChatRequestStatus.ACCEPTED && !it.isBlockedAny
+        }
         SettingsScreen(
           profile = myProfile,
           keyFingerprint = keyFingerprint,
           settings = settings,
           blockedUsers = blockedUsers,
           activeMipPartnerName = activeMipChat?.partnerDisplayName,
+          connectionsCount = connectionsCount,
+          moments = localMoments,
           isSubmitting = profileSubmitting,
           actionError = profileError,
           contentPadding = innerPadding,
+          onAddMoment = { imagePath, caption ->
+            scope.launch(Dispatchers.IO) {
+              localMomentDao.insert(
+                LocalMomentEntity(
+                  id = UUID.randomUUID().toString(),
+                  ownerUid = currentUserId,
+                  imagePath = imagePath,
+                  caption = caption,
+                  createdAtMs = System.currentTimeMillis(),
+                )
+              )
+            }
+          },
+          onDeleteMoment = { moment ->
+            scope.launch(Dispatchers.IO) {
+              localMomentDao.deleteById(moment.id, currentUserId)
+              runCatching { File(moment.imagePath).delete() }
+            }
+          },
           onUpdateDisplayName = { newName ->
             profileViewModel.updateDisplayName(myProfile.username, newName)
           },
@@ -930,9 +1075,6 @@ private fun MioMainScaffold(
           },
           onToggleSounds = { enabled ->
             scope.launch { preferences.setSoundsEnabled(enabled) }
-          },
-          onToggleNotifications = { enabled ->
-            scope.launch { preferences.setNotificationsEnabled(enabled) }
           },
           onToggleShowOnlineStatus = { enabled ->
             scope.launch { preferences.setShowOnlineStatus(enabled) }
@@ -982,6 +1124,24 @@ private fun MioMainScaffold(
           onSetCallRingtone = { ringtone ->
             scope.launch { preferences.setCallRingtone(ringtone) }
           },
+          onSetNotificationsEnabled = { enabled ->
+            scope.launch {
+              preferences.setNotificationsEnabled(enabled)
+              profileViewModel.updateNotificationPreferences(
+                notificationsEnabled = enabled,
+                callNotificationsEnabled = settings.callNotificationsEnabled,
+              )
+            }
+          },
+          onSetCallNotificationsEnabled = { enabled ->
+            scope.launch {
+              preferences.setCallNotificationsEnabled(enabled)
+              profileViewModel.updateNotificationPreferences(
+                notificationsEnabled = settings.notificationsEnabled,
+                callNotificationsEnabled = enabled,
+              )
+            }
+          },
           onSetMipNotificationSounds = { enabled ->
             scope.launch { preferences.setMipNotificationSounds(enabled) }
           },
@@ -990,18 +1150,6 @@ private fun MioMainScaffold(
           },
           onSetMipHelloTune = { enabled ->
             scope.launch { preferences.setMipHelloTune(enabled) }
-          },
-          onSetMessagePreviewEnabled = { enabled ->
-            scope.launch { preferences.setMessagePreviewEnabled(enabled) }
-          },
-          onSetCallNotificationsEnabled = { enabled ->
-            scope.launch { preferences.setCallNotificationsEnabled(enabled) }
-          },
-          onSetBirthdayAlertsEnabled = { enabled ->
-            scope.launch { preferences.setBirthdayAlertsEnabled(enabled) }
-          },
-          onSetMuteAllUntilMs = { ms ->
-            scope.launch { preferences.setMuteAllUntilMs(ms) }
           },
           onSetAppLockEnabled = { enabled ->
             scope.launch { preferences.setAppLockEnabled(enabled) }
@@ -1017,6 +1165,10 @@ private fun MioMainScaffold(
           onSignOut = onSignOut,
           onDeleteAccount = {
             profileViewModel.deleteAccount(myProfile.username) {
+              scope.launch(Dispatchers.IO) {
+                localMomentDao.deleteAllForUser(currentUserId)
+                runCatching { File(context.filesDir, "moments/$currentUserId").deleteRecursively() }
+              }
               onSignOut()
             }
           },
@@ -1037,6 +1189,15 @@ private fun MioMainScaffold(
             val chatId = rawChatId.takeIf { MioConstants.SAFE_ID_REGEX.matches(it) }.orEmpty()
             val fromCircle = backStackEntry.arguments?.getBoolean("fromCircle") ?: false
             var detailReloadTick by remember { mutableIntStateOf(0) }
+
+            DisposableEffect(chatId) {
+              ActiveChatTracker.setActiveChatId(chatId)
+              onDispose {
+                if (ActiveChatTracker.activeChatId == chatId) {
+                  ActiveChatTracker.setActiveChatId(null)
+                }
+              }
+            }
 
             val detailViewModel: ChatDetailViewModel = viewModel(
               key = "${currentUserId}_chat_${chatId}_$detailReloadTick",
@@ -1124,7 +1285,7 @@ private fun MioMainScaffold(
       }
     }
 
-  val currentIncomingInvite = incomingInvite ?: pendingIncomingInvite
+  val currentIncomingInvite = incomingInvite
   if (currentActiveCall != null && !isCallMinimized) {
     ActiveCallScreen(
       callState = currentActiveCall,
@@ -1139,11 +1300,9 @@ private fun MioMainScaffold(
     IncomingCallOverlay(
       invite = currentIncomingInvite,
       onAccept = {
-        onConsumePendingIncomingInvite()
         answerCallWithPermissions(currentIncomingInvite)
       },
       onDecline = {
-        onConsumePendingIncomingInvite()
         callManager.declineCall(currentIncomingInvite, currentUserId)
       },
     )
@@ -1180,6 +1339,9 @@ private fun MioMainScaffold(
         }
       },
     )
+  }
+
+  MomentExpansionOverlay(controller = momentOverlayController)
   }
   }
 }

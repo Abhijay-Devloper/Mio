@@ -8,6 +8,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -80,6 +81,8 @@ import java.io.FileOutputStream
 fun EditProfileDialog(
   profile: UserProfile,
   initialBio: String,
+  profilePhotoPath: String?,
+  onPickProfilePhoto: () -> Unit,
   onDismiss: () -> Unit,
   onSave: (displayName: String, bio: String) -> Unit,
 ) {
@@ -94,8 +97,49 @@ fun EditProfileDialog(
       Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
+        horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val photoBitmap = remember(profilePhotoPath) {
+          if (!profilePhotoPath.isNullOrBlank()) {
+            runCatching {
+              val file = File(profilePhotoPath)
+              if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
+            }.getOrNull()
+          } else null
+        }
+        Box(
+          modifier = Modifier
+            .size(80.dp)
+            .clip(androidx.compose.foundation.shape.CircleShape)
+            .background(MioColors.PureBlack)
+            .border(1.dp, MioColors.SubtleBorder, androidx.compose.foundation.shape.CircleShape)
+            .clickable(onClick = onPickProfilePhoto),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (photoBitmap != null) {
+            Image(
+              bitmap = photoBitmap.asImageBitmap(),
+              contentDescription = "Profile Photo",
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.fillMaxSize(),
+            )
+          } else {
+            Icon(
+              imageVector = androidx.compose.material.icons.Icons.Outlined.Person,
+              contentDescription = "Set Profile Photo",
+              tint = MioColors.RoseAccent,
+              modifier = Modifier.size(32.dp),
+            )
+          }
+        }
+        TextButton(
+          onClick = onPickProfilePhoto,
+          modifier = Modifier.testTag("edit_profile_photo_button"),
+        ) {
+          Text("Set Profile Photo", color = MioColors.RoseAccent, fontWeight = FontWeight.SemiBold)
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
           Text("Display Name", color = MioColors.MutedText, style = MaterialTheme.typography.labelMedium)
           OutlinedTextField(
             value = displayName,
@@ -113,7 +157,7 @@ fun EditProfileDialog(
           )
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
           Text("Bio", color = MioColors.MutedText, style = MaterialTheme.typography.labelMedium)
           OutlinedTextField(
             value = bio,
@@ -315,55 +359,6 @@ fun UnblockConfirmDialog(
     dismissButton = {
       TextButton(onClick = onDismiss) {
         Text("Cancel", color = MioColors.MutedText)
-      }
-    },
-  )
-}
-
-@Composable
-fun MuteAllDurationDialog(
-  onDismiss: () -> Unit,
-  onSelectDuration: (Long) -> Unit,
-) {
-  val durations = listOf(
-    "1 Hour" to 1 * 3600_000L,
-    "8 Hours" to 8 * 3600_000L,
-    "24 Hours" to 24 * 3600_000L,
-    "7 Days" to 7 * 24 * 3600_000L,
-    "Always (Until turned back on)" to Long.MAX_VALUE,
-    "Unmute" to 0L,
-  )
-
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    containerColor = MioColors.CardSurface,
-    title = { Text("Mute All Notifications", color = MioColors.PrimaryText, style = MaterialTheme.typography.titleLarge) },
-    text = {
-      Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(MioSpacing.xs),
-      ) {
-        durations.forEach { (label, durationMs) ->
-          Button(
-            onClick = {
-              val targetTime = if (durationMs == 0L || durationMs == Long.MAX_VALUE) durationMs else System.currentTimeMillis() + durationMs
-              onSelectDuration(targetTime)
-              onDismiss()
-            },
-            colors = ButtonDefaults.buttonColors(
-              containerColor = if (durationMs == 0L) MioColors.DangerEmber.copy(alpha = 0.2f) else MioColors.BurgundySurface,
-            ),
-            shape = RoundedCornerShape(MioRadii.sm),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Text(label, color = if (durationMs == 0L) MioColors.DangerEmber else MioColors.PrimaryText)
-          }
-        }
-      }
-    },
-    confirmButton = {
-      TextButton(onClick = onDismiss) {
-        Text("Close", color = MioColors.MutedText)
       }
     },
   )

@@ -37,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 interface CallSignalingService {
   fun registerIncomingCallContext(callId: String, chatId: String, transport: CallTransport) {}
+  fun getCallTransport(callId: String): CallTransport = CallTransport.RTDB
   fun observeIncomingCalls(myUid: String): Flow<IncomingCallInvite?>
   fun observeCallSession(callId: String): Flow<CallSessionSnapshot?>
   fun observeRemoteCandidates(callId: String, isCallerObservingReceiver: Boolean): Flow<IceCandidateSignal>
@@ -57,6 +58,7 @@ interface CallSignalingService {
   suspend fun cleanupCallNodes(callId: String, receiverId: String?)
   suspend fun armDisconnectCleanup(callId: String, receiverId: String?)
   suspend fun disarmDisconnectCleanup(callId: String, receiverId: String?)
+  fun ensureOnline() {}
 }
 
 /**
@@ -87,6 +89,14 @@ class RtdbCallSignalingRepository(
     if (chatId.isNotBlank()) {
       callChatIds[callId] = chatId
     }
+  }
+
+  override fun getCallTransport(callId: String): CallTransport {
+    return callTransports[callId] ?: CallTransport.RTDB
+  }
+
+  override fun ensureOnline() {
+    runCatching { database?.goOnline() }
   }
 
   private fun resolveDefaultDatabase(): FirebaseDatabase? {
@@ -271,52 +281,75 @@ class RtdbCallSignalingRepository(
     val db = database ?: return flowOf(null)
     return callbackFlow {
       val ref = db.getReference(PATH_CALLS).child(callId)
-      val listener = object : ValueEventListener {
-        override fun onDataChange(snapshot: DataSnapshot) {
-          if (!snapshot.exists()) {
-            trySend(null)
-            return
+      var currentListener: ValueEventListener? = null
+      var retryJob: kotlinx.coroutines.Job? = null
+      var retryAttempt = 0
+
+      fun attach() {
+        val listener = object : ValueEventListener {
+          override fun onDataChange(snapshot: DataSnapshot) {
+            retryAttempt = 0
+            if (!snapshot.exists()) {
+              trySend(null)
+              return
+            }
+            val callerId = snapshot.child("callerId").getValue(String::class.java).orEmpty()
+            val receiverId = snapshot.child("receiverId").getValue(String::class.java).orEmpty()
+            val type = CallType.fromWire(snapshot.child("type").getValue(String::class.java))
+            val status = CallStatus.fromWire(snapshot.child("status").getValue(String::class.java))
+            val offer = snapshot.child("offer").takeIf { it.exists() }?.let {
+              SessionDescriptionSignal(
+                type = it.child("type").getValue(String::class.java).orEmpty(),
+                sdp = it.child("sdp").getValue(String::class.java).orEmpty(),
+              )
+            }?.takeIf { it.sdp.isNotBlank() }
+            val answer = snapshot.child("answer").takeIf { it.exists() }?.let {
+              SessionDescriptionSignal(
+                type = it.child("type").getValue(String::class.java).orEmpty(),
+                sdp = it.child("sdp").getValue(String::class.java).orEmpty(),
+              )
+            }?.takeIf { it.sdp.isNotBlank() }
+
+            trySend(
+              CallSessionSnapshot(
+                callId = callId,
+                callerId = callerId,
+                receiverId = receiverId,
+                type = type,
+                status = status,
+                offer = offer,
+                answer = answer,
+              ),
+            )
           }
-          val callerId = snapshot.child("callerId").getValue(String::class.java).orEmpty()
-          val receiverId = snapshot.child("receiverId").getValue(String::class.java).orEmpty()
-          val type = CallType.fromWire(snapshot.child("type").getValue(String::class.java))
-          val status = CallStatus.fromWire(snapshot.child("status").getValue(String::class.java))
-          val offer = snapshot.child("offer").takeIf { it.exists() }?.let {
-            SessionDescriptionSignal(
-              type = it.child("type").getValue(String::class.java).orEmpty(),
-              sdp = it.child("sdp").getValue(String::class.java).orEmpty(),
-            )
-          }?.takeIf { it.sdp.isNotBlank() }
-          val answer = snapshot.child("answer").takeIf { it.exists() }?.let {
-            SessionDescriptionSignal(
-              type = it.child("type").getValue(String::class.java).orEmpty(),
-              sdp = it.child("sdp").getValue(String::class.java).orEmpty(),
-            )
-          }?.takeIf { it.sdp.isNotBlank() }
 
-          trySend(
-            CallSessionSnapshot(
-              callId = callId,
-              callerId = callerId,
-              receiverId = receiverId,
-              type = type,
-              status = status,
-              offer = offer,
-              answer = answer,
-            ),
-          )
+          override fun onCancelled(error: DatabaseError) {
+            Log.w(TAG, "observeCallSession(RTDB) cancelled: ${error.code}")
+            if (currentListener == this) currentListener = null
+            if (retryAttempt < MAX_RETRIES) {
+              val backoff = RETRY_BASE_MS * (retryAttempt + 1)
+              retryAttempt++
+              retryJob?.cancel()
+              retryJob = launch {
+                delay(backoff)
+                attach()
+              }
+            }
+          }
         }
-
-        override fun onCancelled(error: DatabaseError) {
-          Log.w(TAG, "observeCallSession(RTDB) cancelled: ${error.code}")
-          trySend(null)
+        currentListener = listener
+        runCatching { ref.addValueEventListener(listener) }.onFailure { err ->
+          Log.w(TAG, "observeCallSession(RTDB) attach failed: ${err.javaClass.simpleName}")
         }
       }
 
-      runCatching { ref.addValueEventListener(listener) }.onFailure { trySend(null) }
+      attach()
 
       awaitClose {
-        runCatching { ref.removeEventListener(listener) }
+        retryJob?.cancel()
+        currentListener?.let { listener ->
+          runCatching { ref.removeEventListener(listener) }
+        }
       }
     }
   }
@@ -333,7 +366,6 @@ class RtdbCallSignalingRepository(
         docRef.addSnapshotListener { snapshot, error ->
           if (error != null) {
             Log.w(TAG, "observeCallSession(FS) error: ${error.code}")
-            trySend(null)
             return@addSnapshotListener
           }
           if (snapshot == null || !snapshot.exists()) {
