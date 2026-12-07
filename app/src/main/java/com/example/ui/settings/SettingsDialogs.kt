@@ -65,7 +65,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.core.config.MioConstants
+import com.example.core.config.MioCopy
+import com.example.core.media.ImageUploadStage
 import com.example.data.model.UserProfile
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
@@ -82,15 +85,23 @@ fun EditProfileDialog(
   profile: UserProfile,
   initialBio: String,
   profilePhotoPath: String?,
+  avatarUploadStage: ImageUploadStage = ImageUploadStage.IDLE,
+  uploadError: String? = null,
   onPickProfilePhoto: () -> Unit,
   onDismiss: () -> Unit,
   onSave: (displayName: String, bio: String) -> Unit,
 ) {
   var displayName by rememberSaveable { mutableStateOf(profile.displayName) }
   var bio by rememberSaveable { mutableStateOf(if (profile.bio.isNotBlank()) profile.bio else initialBio) }
+  val isUploadingPhoto = avatarUploadStage != ImageUploadStage.IDLE
+  val stageLabel = when (avatarUploadStage) {
+    ImageUploadStage.COMPRESSING -> MioCopy.IMAGE_STATUS_COMPRESSING
+    ImageUploadStage.UPLOADING -> MioCopy.IMAGE_STATUS_UPLOADING
+    ImageUploadStage.IDLE -> null
+  }
 
   AlertDialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = { if (!isUploadingPhoto) onDismiss() },
     containerColor = MioColors.CardSurface,
     title = { Text("Edit Profile", color = MioColors.PrimaryText, style = MaterialTheme.typography.titleLarge) },
     text = {
@@ -113,12 +124,19 @@ fun EditProfileDialog(
             .clip(androidx.compose.foundation.shape.CircleShape)
             .background(MioColors.PureBlack)
             .border(1.dp, MioColors.SubtleBorder, androidx.compose.foundation.shape.CircleShape)
-            .clickable(onClick = onPickProfilePhoto),
+            .clickable(enabled = !isUploadingPhoto, onClick = onPickProfilePhoto),
           contentAlignment = Alignment.Center,
         ) {
           if (photoBitmap != null) {
             Image(
               bitmap = photoBitmap.asImageBitmap(),
+              contentDescription = "Profile Photo",
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.fillMaxSize(),
+            )
+          } else if (profile.resolvedAvatarUrl().isNotBlank()) {
+            AsyncImage(
+              model = profile.resolvedAvatarUrl(),
               contentDescription = "Profile Photo",
               contentScale = ContentScale.Crop,
               modifier = Modifier.fillMaxSize(),
@@ -131,12 +149,56 @@ fun EditProfileDialog(
               modifier = Modifier.size(32.dp),
             )
           }
+
+          if (isUploadingPhoto) {
+            Box(
+              modifier = Modifier
+                .fillMaxSize()
+                .background(MioColors.PureBlack.copy(alpha = 0.65f)),
+              contentAlignment = Alignment.Center,
+            ) {
+              CircularProgressIndicator(
+                color = MioColors.RoseAccent,
+                strokeWidth = 2.5.dp,
+                modifier = Modifier.size(24.dp),
+              )
+            }
+          }
         }
-        TextButton(
-          onClick = onPickProfilePhoto,
-          modifier = Modifier.testTag("edit_profile_photo_button"),
-        ) {
-          Text("Set Profile Photo", color = MioColors.RoseAccent, fontWeight = FontWeight.SemiBold)
+
+        if (stageLabel != null) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(MioSpacing.xs),
+          ) {
+            CircularProgressIndicator(
+              color = MioColors.RoseAccent,
+              strokeWidth = 2.dp,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = stageLabel,
+              color = MioColors.RoseAccent,
+              style = MaterialTheme.typography.labelLarge,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.testTag("avatar_upload_progress_label"),
+            )
+          }
+        } else {
+          TextButton(
+            onClick = onPickProfilePhoto,
+            modifier = Modifier.testTag("edit_profile_photo_button"),
+          ) {
+            Text("Set Profile Photo", color = MioColors.RoseAccent, fontWeight = FontWeight.SemiBold)
+          }
+        }
+
+        if (!uploadError.isNullOrBlank()) {
+          Text(
+            text = uploadError,
+            color = MioColors.DangerEmber,
+            style = MaterialTheme.typography.bodySmall,
+          )
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
@@ -190,7 +252,7 @@ fun EditProfileDialog(
           onSave(displayName, bio)
           onDismiss()
         },
-        enabled = displayName.isNotBlank(),
+        enabled = displayName.isNotBlank() && !isUploadingPhoto,
         colors = ButtonDefaults.buttonColors(containerColor = MioColors.RoseAccent),
         modifier = Modifier.testTag("save_profile_button"),
       ) {
@@ -198,7 +260,10 @@ fun EditProfileDialog(
       }
     },
     dismissButton = {
-      TextButton(onClick = onDismiss) {
+      TextButton(
+        onClick = onDismiss,
+        enabled = !isUploadingPhoto,
+      ) {
         Text("Cancel", color = MioColors.MutedText)
       }
     },

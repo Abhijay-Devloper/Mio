@@ -1,6 +1,5 @@
 package com.example.ui.settings
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -18,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -32,6 +32,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -45,9 +46,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
-import com.example.data.local.LocalMomentEntity
+import com.example.core.media.ImageUploadStage
+import com.example.core.media.PreparedImageUpload
+import com.example.core.media.WebpImageCompressor
+import com.example.data.model.MomentItem
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
@@ -55,7 +60,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -66,16 +70,28 @@ fun AddMomentDialog(
   ownerUid: String,
   imageUri: Uri,
   onDismiss: () -> Unit,
-  onSaveMoment: (imagePath: String, caption: String) -> Unit,
+  onSaveMoment: suspend (
+    momentId: String,
+    localPath: String,
+    preparedUpload: PreparedImageUpload,
+    caption: String,
+  ) -> Result<Unit>,
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   var caption by rememberSaveable { mutableStateOf("") }
-  var isSaving by remember { mutableStateOf(false) }
+  var uploadStage by remember { mutableStateOf(ImageUploadStage.IDLE) }
+  val isSaving = uploadStage != ImageUploadStage.IDLE
   var saveError by remember { mutableStateOf<String?>(null) }
 
-  val previewBitmap = remember(imageUri) {
-    decodeSampledBitmapFromUri(context, imageUri, 900)
+  val previewBitmap by produceState<Bitmap?>(initialValue = null, key1 = imageUri) {
+    value = WebpImageCompressor.decodeSampledPreview(context, imageUri, 900)
+  }
+
+  val stageLabel = when (uploadStage) {
+    ImageUploadStage.COMPRESSING -> MioCopy.IMAGE_STATUS_COMPRESSING
+    ImageUploadStage.UPLOADING -> MioCopy.IMAGE_STATUS_UPLOADING
+    ImageUploadStage.IDLE -> null
   }
 
   AlertDialog(
@@ -104,7 +120,7 @@ fun AddMomentDialog(
         ) {
           if (previewBitmap != null) {
             Image(
-              bitmap = previewBitmap.asImageBitmap(),
+              bitmap = previewBitmap!!.asImageBitmap(),
               contentDescription = MioCopy.ADD_MOMENT_TITLE,
               contentScale = ContentScale.Crop,
               modifier = Modifier.fillMaxSize(),
@@ -112,11 +128,39 @@ fun AddMomentDialog(
           } else {
             CircularProgressIndicator(color = MioColors.RoseAccent)
           }
+
+          if (stageLabel != null) {
+            Box(
+              modifier = Modifier
+                .fillMaxSize()
+                .background(MioColors.PureBlack.copy(alpha = 0.65f)),
+              contentAlignment = Alignment.Center,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm),
+              ) {
+                CircularProgressIndicator(
+                  color = MioColors.RoseAccent,
+                  strokeWidth = 2.5.dp,
+                  modifier = Modifier.size(20.dp),
+                )
+                Text(
+                  text = stageLabel,
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MioColors.PrimaryText,
+                  fontWeight = FontWeight.SemiBold,
+                  modifier = Modifier.testTag("moment_upload_progress_label"),
+                )
+              }
+            }
+          }
         }
 
         OutlinedTextField(
           value = caption,
           onValueChange = { caption = it.take(MioConstants.MAX_MOMENT_CAPTION_LENGTH) },
+          enabled = !isSaving,
           placeholder = {
             Text(MioCopy.ADD_MOMENT_HINT, color = MioColors.MutedText)
           },
@@ -162,18 +206,54 @@ fun AddMomentDialog(
       Button(
         onClick = {
           if (isSaving) return@Button
-          isSaving = true
+          uploadStage = ImageUploadStage.COMPRESSING
           saveError = null
           scope.launch {
-            val savedPath = withContext(Dispatchers.IO) {
-              saveMomentImageLocally(context, ownerUid, imageUri)
+            val momentId = UUID.randomUUID().toString().replace("-", "")
+            val prepResult = WebpImageCompressor.prepareForUpload(
+              context = context,
+              uri = imageUri,
+              baseFileName = "moment_$momentId",
+              maxEdgePx = MioConstants.MOMENT_IMAGE_MAX_DIM,
+            )
+            if (prepResult.isFailure) {
+              uploadStage = ImageUploadStage.IDLE
+              saveError = MioCopy.IMAGE_COMPRESS_ERROR
+              return@launch
             }
-            if (savedPath != null) {
-              onSaveMoment(savedPath, caption.trim())
-              onDismiss()
-            } else {
-              isSaving = false
-              saveError = "Could not save this photo locally. Please try another image."
+
+            val prepared = prepResult.getOrThrow()
+            try {
+              val localPath = withContext(Dispatchers.IO) {
+                runCatching {
+                  val dir = File(context.filesDir, "moments/$ownerUid")
+                  if (!dir.exists()) {
+                    dir.mkdirs()
+                  }
+                  val ext = prepared.file.extension.ifBlank { "webp" }
+                  val localFile = File(dir, "moment_$momentId.$ext")
+                  prepared.file.copyTo(localFile, overwrite = true)
+                  localFile.absolutePath
+                }.getOrNull()
+              }
+              if (localPath == null) {
+                saveError = MioCopy.IMAGE_COMPRESS_ERROR
+                return@launch
+              }
+
+              uploadStage = ImageUploadStage.UPLOADING
+              val uploadResult = onSaveMoment(momentId, localPath, prepared, caption.trim())
+              uploadResult.onSuccess {
+                onDismiss()
+              }.onFailure { err ->
+                saveError = err.message?.takeIf { it.isNotBlank() && !it.contains("Exception") }
+                  ?: MioCopy.MOMENT_UPLOAD_ERROR
+              }
+            } finally {
+              withContext(Dispatchers.IO) {
+                prepared.cleanup()
+              }
+              uploadStage = ImageUploadStage.IDLE
             }
           }
         },
@@ -184,7 +264,7 @@ fun AddMomentDialog(
           .testTag("confirm_add_moment_button"),
       ) {
         Text(
-          text = if (isSaving) "Saving..." else MioCopy.ADD_MOMENT_CTA,
+          text = stageLabel ?: MioCopy.ADD_MOMENT_CTA,
           color = MioColors.PureBlack,
           fontWeight = FontWeight.Bold,
         )
@@ -204,15 +284,18 @@ fun AddMomentDialog(
 
 @Composable
 fun MomentViewerDialog(
-  moment: LocalMomentEntity,
+  moment: MomentItem,
   onDismiss: () -> Unit,
-  onDelete: () -> Unit,
+  isReadOnly: Boolean = false,
+  onDelete: (() -> Unit)? = null,
 ) {
-  val bitmap = remember(moment.imagePath) {
-    runCatching {
-      val file = File(moment.imagePath)
-      if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
-    }.getOrNull()
+  val bitmap = remember(moment.localImagePath) {
+    if (moment.localImagePath.isNotBlank()) {
+      runCatching {
+        val file = File(moment.localImagePath)
+        if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
+      }.getOrNull()
+    } else null
   }
   val formattedDate = remember(moment.createdAtMs) {
     SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault()).format(Date(moment.createdAtMs))
@@ -248,13 +331,20 @@ fun MomentViewerDialog(
               contentScale = ContentScale.Crop,
               modifier = Modifier.fillMaxSize(),
             )
+          } else if (moment.imageUrl.isNotBlank()) {
+            AsyncImage(
+              model = moment.imageUrl,
+              contentDescription = moment.caption.ifBlank { "Moment" },
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.fillMaxSize(),
+            )
           } else {
             Box(
               modifier = Modifier.fillMaxSize(),
               contentAlignment = Alignment.Center,
             ) {
               Text(
-                text = "Photo unavailable on device",
+                text = "Photo unavailable",
                 style = MaterialTheme.typography.bodySmall,
                 color = MioColors.MutedText,
               )
@@ -272,71 +362,40 @@ fun MomentViewerDialog(
       }
     },
     confirmButton = {
-      TextButton(
-        onClick = {
-          onDelete()
-          onDismiss()
-        },
-        modifier = Modifier
-          .heightIn(min = MioSpacing.minTouchTarget)
-          .testTag("delete_moment_button"),
-      ) {
-        Text(
-          text = MioCopy.DELETE_MOMENT_CTA,
-          color = MioColors.DangerEmber,
-          fontWeight = FontWeight.SemiBold,
-        )
+      if (!isReadOnly && onDelete != null) {
+        TextButton(
+          onClick = {
+            onDelete()
+            onDismiss()
+          },
+          modifier = Modifier
+            .heightIn(min = MioSpacing.minTouchTarget)
+            .testTag("delete_moment_button"),
+        ) {
+          Text(
+            text = MioCopy.DELETE_MOMENT_CTA,
+            color = MioColors.DangerEmber,
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+      } else {
+        TextButton(
+          onClick = onDismiss,
+          modifier = Modifier.heightIn(min = MioSpacing.minTouchTarget),
+        ) {
+          Text("Close", color = MioColors.PrimaryText)
+        }
       }
     },
-    dismissButton = {
-      TextButton(
-        onClick = onDismiss,
-        modifier = Modifier.heightIn(min = MioSpacing.minTouchTarget),
-      ) {
-        Text("Close", color = MioColors.PrimaryText)
+    dismissButton = if (!isReadOnly && onDelete != null) {
+      {
+        TextButton(
+          onClick = onDismiss,
+          modifier = Modifier.heightIn(min = MioSpacing.minTouchTarget),
+        ) {
+          Text("Close", color = MioColors.PrimaryText)
+        }
       }
-    },
+    } else null,
   )
-}
-
-private fun decodeSampledBitmapFromUri(
-  context: Context,
-  uri: Uri,
-  maxDimension: Int,
-): Bitmap? {
-  return runCatching {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    context.contentResolver.openInputStream(uri)?.use { stream ->
-      BitmapFactory.decodeStream(stream, null, bounds)
-    }
-    var sampleSize = 1
-    while (bounds.outWidth / sampleSize > maxDimension || bounds.outHeight / sampleSize > maxDimension) {
-      sampleSize *= 2
-    }
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-    context.contentResolver.openInputStream(uri)?.use { stream ->
-      BitmapFactory.decodeStream(stream, null, decodeOpts)
-    }
-  }.getOrNull()
-}
-
-private fun saveMomentImageLocally(
-  context: Context,
-  ownerUid: String,
-  uri: Uri,
-): String? {
-  return runCatching {
-    val bitmap = decodeSampledBitmapFromUri(context, uri, MioConstants.MOMENT_IMAGE_MAX_DIM)
-      ?: return@runCatching null
-    val dir = File(context.filesDir, "moments/$ownerUid")
-    if (!dir.exists()) {
-      dir.mkdirs()
-    }
-    val file = File(dir, "moment_${UUID.randomUUID()}.jpg")
-    FileOutputStream(file).use { output ->
-      bitmap.compress(Bitmap.CompressFormat.JPEG, 88, output)
-      output.flush()
-    }
-    file.absolutePath
-  }.getOrNull()
 }

@@ -59,12 +59,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -89,7 +93,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import coil.compose.AsyncImage
 import com.example.R
+import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioTheme
 import java.io.File
 import kotlin.math.abs
@@ -102,6 +108,8 @@ data class ImageCardData(
   @DrawableRes val avatarRes: Int = 0,
   val imagePath: String? = null,
   val avatarPath: String? = null,
+  val imageUrl: String? = null,
+  val avatarUrl: String? = null,
   val username: String,
   val caption: String,
   val contentDescription: String,
@@ -466,6 +474,13 @@ private fun WigglingImageCardItem(
               contentScale = ContentScale.Crop,
               modifier = Modifier.size(32.dp).clip(CircleShape),
             )
+          } else if (!card.avatarUrl.isNullOrBlank()) {
+            AsyncImage(
+              model = card.avatarUrl,
+              contentDescription = null,
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.size(32.dp).clip(CircleShape),
+            )
           } else {
             Box(
               modifier =
@@ -545,6 +560,13 @@ private fun WigglingImageCardItem(
         if (imageBitmap != null) {
           Image(
             bitmap = imageBitmap.asImageBitmap(),
+            contentDescription = card.contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+          )
+        } else if (!card.imageUrl.isNullOrBlank()) {
+          AsyncImage(
+            model = card.imageUrl,
             contentDescription = card.contentDescription,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
@@ -660,22 +682,13 @@ internal fun FrostedMomentCardContainer(
     } else null
   }
 
-  val glassBorderBrush = remember {
+  val liquidRimBrush = remember {
     Brush.linearGradient(
       colors = listOf(
-        Color.White.copy(alpha = 0.36f),
-        Color.White.copy(alpha = 0.09f),
-        Color.White.copy(alpha = 0.22f),
-      ),
-    )
-  }
-
-  val glassSheenBrush = remember {
-    Brush.linearGradient(
-      colors = listOf(
-        Color.White.copy(alpha = 0.16f),
-        Color.White.copy(alpha = 0.04f),
-        Color.White.copy(alpha = 0.09f),
+        MioColors.GlassRimBright,
+        MioColors.VideoCallIconIce.copy(alpha = 0.28f),
+        MioColors.GlassRimSubtle,
+        MioColors.GlassRimBright.copy(alpha = 0.45f),
       ),
     )
   }
@@ -683,11 +696,60 @@ internal fun FrostedMomentCardContainer(
   Surface(
     modifier = modifier,
     shape = shape,
-    color = Color(0xFF141115).copy(alpha = 0.62f),
-    border = BorderStroke(1.dp, glassBorderBrush),
+    color = MioColors.PureBlack.copy(alpha = 0.84f),
+    border = BorderStroke(1.dp, liquidRimBrush),
   ) {
-    Box(modifier = Modifier.fillMaxSize()) {
-      // Ambient blurred photo refraction behind the frosted glass layer
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .drawWithContent {
+          drawContent()
+          val radiusPx = CardCornerRadiusDp.toPx()
+          val corner = CornerRadius(radiusPx, radiusPx)
+
+          // Crisp top meniscus highlight (clear liquid glass bevel, not milky frost)
+          drawRoundRect(
+            brush = Brush.verticalGradient(
+              colors = listOf(
+                Color.White.copy(alpha = 0.14f),
+                Color.White.copy(alpha = 0.02f),
+                Color.Transparent,
+              ),
+              startY = 0f,
+              endY = size.height * 0.16f,
+            ),
+            cornerRadius = corner,
+          )
+
+          // Subtle TIR chromatic edge glints along curved left & right walls
+          drawRoundRect(
+            brush = Brush.horizontalGradient(
+              0.0f to MioColors.GlassTirCyan.copy(alpha = 0.12f),
+              0.04f to Color.Transparent,
+              0.96f to Color.Transparent,
+              1.0f to MioColors.GlassTirWarm.copy(alpha = 0.12f),
+            ),
+            cornerRadius = corner,
+          )
+
+          // Inner glass thickness lip
+          val inset = 1.2.dp.toPx()
+          drawRoundRect(
+            color = MioColors.GlassInnerShadow,
+            topLeft = Offset(inset, inset),
+            size = Size(
+              (size.width - inset * 2f).coerceAtLeast(0f),
+              (size.height - inset * 2f).coerceAtLeast(0f),
+            ),
+            cornerRadius = CornerRadius(
+              (radiusPx - inset).coerceAtLeast(0f),
+              (radiusPx - inset).coerceAtLeast(0f),
+            ),
+            style = Stroke(width = 0.9.dp.toPx()),
+          )
+        },
+    ) {
+      // Subtle low-blur ambient color reflection from the moment photo (never murky grey frost)
       if (ambientBitmap != null) {
         Image(
           bitmap = ambientBitmap.asImageBitmap(),
@@ -697,11 +759,26 @@ internal fun FrostedMomentCardContainer(
             Modifier
               .fillMaxSize()
               .graphicsLayer {
-                scaleX = 1.25f
-                scaleY = 1.25f
-                alpha = 0.32f
+                scaleX = 1.18f
+                scaleY = 1.18f
+                alpha = 0.22f
               }
-              .blur(radius = 40.dp, edgeTreatment = BlurredEdgeTreatment.Rectangle),
+              .blur(radius = 12.dp, edgeTreatment = BlurredEdgeTreatment.Rectangle),
+        )
+      } else if (!card.imageUrl.isNullOrBlank()) {
+        AsyncImage(
+          model = card.imageUrl,
+          contentDescription = null,
+          contentScale = ContentScale.Crop,
+          modifier =
+            Modifier
+              .fillMaxSize()
+              .graphicsLayer {
+                scaleX = 1.18f
+                scaleY = 1.18f
+                alpha = 0.22f
+              }
+              .blur(radius = 12.dp, edgeTreatment = BlurredEdgeTreatment.Rectangle),
         )
       } else if (card.imageRes != 0) {
         Image(
@@ -712,21 +789,27 @@ internal fun FrostedMomentCardContainer(
             Modifier
               .fillMaxSize()
               .graphicsLayer {
-                scaleX = 1.25f
-                scaleY = 1.25f
-                alpha = 0.32f
+                scaleX = 1.18f
+                scaleY = 1.18f
+                alpha = 0.22f
               }
-              .blur(radius = 40.dp, edgeTreatment = BlurredEdgeTreatment.Rectangle),
+              .blur(radius = 12.dp, edgeTreatment = BlurredEdgeTreatment.Rectangle),
         )
       }
 
-      // Frosted dark tint + diagonal specular glass sheen
+      // Clear obsidian glass depth wash (keeps frame clean, sharp, and dark)
       Box(
         modifier =
           Modifier
             .fillMaxSize()
-            .background(Color(0xFF0D0A0E).copy(alpha = 0.48f))
-            .background(glassSheenBrush),
+            .background(
+              Brush.verticalGradient(
+                colors = listOf(
+                  MioColors.GlassBarFill,
+                  MioColors.PureBlack.copy(alpha = 0.56f),
+                )
+              )
+            ),
       )
 
       content()

@@ -67,6 +67,8 @@ import android.graphics.BitmapFactory
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -79,21 +81,26 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
-import com.example.data.local.LocalMomentEntity
+import com.example.core.media.ImageUploadStage
+import com.example.core.media.PreparedImageUpload
+import com.example.core.media.WebpImageCompressor
 import com.example.data.local.MioUserSettings
 import com.example.data.model.BlockRecord
+import com.example.data.model.MomentItem
 import com.example.data.model.UserProfile
 import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import androidx.compose.material3.CircularProgressIndicator
 import com.example.ui.components.ImageCardData
+import com.example.ui.components.LiquidGlassPillSurface
 import com.example.ui.components.LocalMomentOverlayController
 import com.example.ui.components.WigglingCards
 import com.example.ui.theme.MioColors
@@ -109,12 +116,18 @@ fun SettingsScreen(
   blockedUsers: List<BlockRecord> = emptyList(),
   activeMipPartnerName: String? = null,
   connectionsCount: Int = 0,
-  moments: List<LocalMomentEntity> = emptyList(),
+  moments: List<MomentItem> = emptyList(),
   isSubmitting: Boolean,
   actionError: String?,
   contentPadding: PaddingValues,
-  onAddMoment: (imagePath: String, caption: String) -> Unit = { _, _ -> },
-  onDeleteMoment: (LocalMomentEntity) -> Unit = {},
+  onAddMoment: suspend (
+    momentId: String,
+    localPath: String,
+    preparedUpload: PreparedImageUpload,
+    caption: String,
+  ) -> Result<Unit> = { _, _, _, _ -> Result.success(Unit) },
+  onDeleteMoment: (MomentItem) -> Unit = {},
+  onUploadProfilePhoto: suspend (PreparedImageUpload) -> Result<String> = { Result.success("") },
   onUpdateDisplayName: (String) -> Unit,
   onUpdateProfile: (displayName: String, bio: String, photoUrl: String) -> Unit = { _, _, _ -> },
   onChangeUsername: (oldName: String, newName: String, onSuccess: () -> Unit) -> Unit = { _, _, _ -> },
@@ -151,6 +164,8 @@ fun SettingsScreen(
   onOpenTerms: () -> Unit,
   onSignOut: () -> Unit,
   onDeleteAccount: () -> Unit,
+  onToggleIsPrivate: (Boolean) -> Unit = {},
+  onSetSaveToGalleryDefault: (Boolean) -> Unit = {},
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -169,7 +184,10 @@ fun SettingsScreen(
   var deleteConfirmText by rememberSaveable { mutableStateOf("") }
   var pendingWallpaperUri by remember { mutableStateOf<Uri?>(null) }
   var pendingMomentUri by remember { mutableStateOf<Uri?>(null) }
-  var selectedMoment by remember { mutableStateOf<LocalMomentEntity?>(null) }
+  var selectedMoment by remember { mutableStateOf<MomentItem?>(null) }
+  var avatarUploadStage by remember { mutableStateOf(ImageUploadStage.IDLE) }
+  var avatarUploadError by rememberSaveable { mutableStateOf<String?>(null) }
+  var momentLimitNotice by rememberSaveable { mutableStateOf<String?>(null) }
 
   val wallpaperPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
@@ -190,27 +208,53 @@ fun SettingsScreen(
   val profilePhotoPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
   ) { uri ->
-    if (uri != null) {
-      scope.launch(Dispatchers.IO) {
-        runCatching {
-          val inputStream = context.contentResolver.openInputStream(uri)
-          val bmp = BitmapFactory.decodeStream(inputStream)
-          inputStream?.close()
-          if (bmp != null) {
-            context.filesDir.listFiles()?.forEach { existing ->
-              if (existing.name.startsWith("profile_photo") && existing.name.endsWith(".jpg")) {
-                existing.delete()
-              }
+    if (uri != null && avatarUploadStage == ImageUploadStage.IDLE) {
+      scope.launch {
+        avatarUploadError = null
+        avatarUploadStage = ImageUploadStage.COMPRESSING
+        val prepResult = WebpImageCompressor.prepareForUpload(
+          context = context,
+          uri = uri,
+          baseFileName = "avatar_${profile.uid}",
+          maxEdgePx = MioConstants.AVATAR_IMAGE_MAX_DIM,
+        )
+        if (prepResult.isFailure) {
+          avatarUploadStage = ImageUploadStage.IDLE
+          avatarUploadError = MioCopy.IMAGE_COMPRESS_ERROR
+          return@launch
+        }
+
+        val prepared = prepResult.getOrThrow()
+        try {
+          avatarUploadStage = ImageUploadStage.UPLOADING
+          val uploadResult = onUploadProfilePhoto(prepared)
+          uploadResult.onSuccess {
+            val savedLocalPath = withContext(Dispatchers.IO) {
+              runCatching {
+                context.filesDir.listFiles()?.forEach { existing ->
+                  if (existing.name.startsWith("profile_photo")) {
+                    existing.delete()
+                  }
+                }
+                val ext = prepared.file.extension.ifBlank { "webp" }
+                val file = File(context.filesDir, "profile_photo_${System.currentTimeMillis()}.$ext")
+                prepared.file.copyTo(file, overwrite = true)
+                file.absolutePath
+              }.getOrNull()
             }
-            val file = File(context.filesDir, "profile_photo_${System.currentTimeMillis()}.jpg")
-            FileOutputStream(file).use { outputStream ->
-              bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, outputStream)
-              outputStream.flush()
+            if (savedLocalPath != null) {
+              onSetProfilePhotoPath(savedLocalPath)
             }
-            withContext(Dispatchers.Main) {
-              onSetProfilePhotoPath(file.absolutePath)
-            }
+          }.onFailure { err ->
+            avatarUploadError = err.message
+              ?.takeIf { it.isNotBlank() && !it.contains("Exception") }
+              ?: MioCopy.PROFILE_PHOTO_UPLOAD_ERROR
           }
+        } finally {
+          withContext(Dispatchers.IO) {
+            prepared.cleanup()
+          }
+          avatarUploadStage = ImageUploadStage.IDLE
         }
       }
     }
@@ -228,8 +272,7 @@ fun SettingsScreen(
   Column(
     modifier = Modifier
       .fillMaxSize()
-      .background(MioColors.PureBlack)
-      .padding(bottom = contentPadding.calculateBottomPadding()),
+      .background(MioColors.PureBlack),
     horizontalAlignment = Alignment.CenterHorizontally,
   ) {
     // Top App Bar
@@ -279,13 +322,24 @@ fun SettingsScreen(
             fontWeight = FontWeight.Bold,
           )
 
-          // Top Right Settings Button on Profile Page with requested SVG icon
+          // Top Right Settings Button on Profile Page with Liquid Glass rim
           IconButton(
             onClick = { inSettingsMode = true },
             modifier = Modifier
               .size(44.dp)
-              .background(MioColors.CardSurface, CircleShape)
-              .border(BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)), CircleShape)
+              .clip(CircleShape)
+              .background(
+                Brush.verticalGradient(
+                  colors = listOf(MioColors.GlassSurfaceElevated, MioColors.GlassBarDeep)
+                )
+              )
+              .border(
+                width = 1.dp,
+                brush = Brush.linearGradient(
+                  colors = listOf(MioColors.GlassRimBright, MioColors.GlassRimMid, MioColors.GlassRimSubtle)
+                ),
+                shape = CircleShape,
+              )
               .testTag("profile_top_right_settings_button"),
           ) {
             Icon(
@@ -299,7 +353,43 @@ fun SettingsScreen(
       }
     }
 
-    if (actionError != null) {
+    val combinedError = avatarUploadError ?: momentLimitNotice ?: actionError
+    if (avatarUploadStage != ImageUploadStage.IDLE) {
+      val stageLabel = when (avatarUploadStage) {
+        ImageUploadStage.COMPRESSING -> MioCopy.IMAGE_STATUS_COMPRESSING
+        ImageUploadStage.UPLOADING -> MioCopy.IMAGE_STATUS_UPLOADING
+        ImageUploadStage.IDLE -> ""
+      }
+      Surface(
+        shape = RoundedCornerShape(MioRadii.md),
+        color = MioColors.CardSurface,
+        border = BorderStroke(1.dp, MioColors.RoseAccent.copy(alpha = 0.45f)),
+        modifier = Modifier
+          .widthIn(max = 600.dp)
+          .fillMaxWidth()
+          .padding(horizontal = MioSpacing.md, vertical = 4.dp),
+      ) {
+        Row(
+          modifier = Modifier.padding(MioSpacing.sm),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm),
+        ) {
+          CircularProgressIndicator(
+            color = MioColors.RoseAccent,
+            strokeWidth = 2.dp,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = stageLabel,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MioColors.PrimaryText,
+            fontWeight = FontWeight.Medium,
+          )
+        }
+      }
+    }
+
+    if (combinedError != null) {
       Surface(
         shape = RoundedCornerShape(MioRadii.md),
         color = MioColors.DangerEmber.copy(alpha = 0.14f),
@@ -310,7 +400,7 @@ fun SettingsScreen(
           .padding(horizontal = MioSpacing.md, vertical = 4.dp),
       ) {
         Text(
-          text = actionError,
+          text = combinedError,
           style = MaterialTheme.typography.bodyMedium,
           color = MioColors.DangerEmber,
           modifier = Modifier.padding(MioSpacing.sm),
@@ -336,7 +426,12 @@ fun SettingsScreen(
           modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = MioSpacing.md, vertical = MioSpacing.md),
+            .padding(
+              start = MioSpacing.md,
+              end = MioSpacing.md,
+              top = MioSpacing.md,
+              bottom = contentPadding.calculateBottomPadding() + MioSpacing.lg,
+            ),
           verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
         ) {
           // Profile Header Card with avatar, details, edit button, real stats & local moments
@@ -355,20 +450,30 @@ fun SettingsScreen(
             },
             onEditClick = { showEditProfileDialog = true },
             onAddMomentClick = {
-              momentPickerLauncher.launch(
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-              )
+              if (moments.size >= 10) {
+                momentLimitNotice = MioCopy.MOMENTS_LIMIT_NOTICE
+              } else {
+                momentLimitNotice = null
+                momentPickerLauncher.launch(
+                  PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+              }
             },
             onMomentClick = { moment -> selectedMoment = moment },
           )
         }
       } else if (currentCategory == null) {
-        // SETTINGS 9 CATEGORIES LIST
+        // SETTINGS CATEGORIES LIST
         Column(
           modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = MioSpacing.md, vertical = MioSpacing.md),
+            .padding(
+              start = MioSpacing.md,
+              end = MioSpacing.md,
+              top = MioSpacing.md,
+              bottom = contentPadding.calculateBottomPadding() + MioSpacing.lg,
+            ),
           verticalArrangement = Arrangement.spacedBy(MioSpacing.sm),
         ) {
           SettingsSectionKey.entries.forEach { section ->
@@ -404,7 +509,12 @@ fun SettingsScreen(
           modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = MioSpacing.md, vertical = MioSpacing.md),
+            .padding(
+              start = MioSpacing.md,
+              end = MioSpacing.md,
+              top = MioSpacing.md,
+              bottom = contentPadding.calculateBottomPadding() + MioSpacing.lg,
+            ),
           verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
         ) {
           when (currentCategory) {
@@ -420,6 +530,7 @@ fun SettingsScreen(
                   onSignOut()
                 },
                 onDeleteAccount = { showDeleteStepOne = true },
+                onToggleIsPrivate = onToggleIsPrivate,
               )
             }
             SettingsSectionKey.PRIVACY -> {
@@ -498,6 +609,12 @@ fun SettingsScreen(
                 onOpenTerms = onOpenTerms,
               )
             }
+            SettingsSectionKey.STORIES -> {
+              StoriesSectionContent(
+                settings = settings,
+                onToggleSaveToGallery = onSetSaveToGalleryDefault,
+              )
+            }
           }
         }
       }
@@ -510,6 +627,8 @@ fun SettingsScreen(
       profile = profile,
       initialBio = settings.bio,
       profilePhotoPath = settings.profilePhotoPath,
+      avatarUploadStage = avatarUploadStage,
+      uploadError = avatarUploadError,
       onPickProfilePhoto = {
         profilePhotoPickerLauncher.launch(
           PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -575,9 +694,8 @@ fun SettingsScreen(
       ownerUid = profile.uid,
       imageUri = uri,
       onDismiss = { pendingMomentUri = null },
-      onSaveMoment = { imagePath, caption ->
-        onAddMoment(imagePath, caption)
-        pendingMomentUri = null
+      onSaveMoment = { momentId, localPath, preparedUpload, caption ->
+        onAddMoment(momentId, localPath, preparedUpload, caption)
       },
     )
   }
@@ -585,6 +703,7 @@ fun SettingsScreen(
   selectedMoment?.let { moment ->
     MomentViewerDialog(
       moment = moment,
+      isReadOnly = false,
       onDismiss = { selectedMoment = null },
       onDelete = {
         onDeleteMoment(moment)
@@ -694,11 +813,11 @@ private fun ProfileHeaderCard(
   activeMipPartnerName: String?,
   connectionsCount: Int,
   isActiveStatusOn: Boolean,
-  moments: List<LocalMomentEntity>,
+  moments: List<MomentItem>,
   onChangePhotoClick: () -> Unit,
   onEditClick: () -> Unit,
   onAddMomentClick: () -> Unit,
-  onMomentClick: (LocalMomentEntity) -> Unit,
+  onMomentClick: (MomentItem) -> Unit,
 ) {
   val profileBitmap = remember(profilePhotoPath) {
     if (!profilePhotoPath.isNullOrBlank()) {
@@ -715,11 +834,16 @@ private fun ProfileHeaderCard(
       .padding(horizontal = MioSpacing.md),
     verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
   ) {
-    // 1. Main Profile Card with Full-Bleed Portrait + Bottom Scrim
+    // 1. Main Profile Card with Full-Bleed Portrait, Bottom Scrim & Specular Glass Rim
     Surface(
       shape = RoundedCornerShape(32.dp),
-      color = MioColors.CardSurface,
-      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      color = MioColors.PureBlack,
+      border = BorderStroke(
+        1.dp,
+        Brush.linearGradient(
+          colors = listOf(MioColors.GlassRimBright, MioColors.GlassRimMid, MioColors.GlassRimSubtle)
+        ),
+      ),
       modifier = Modifier
         .fillMaxWidth()
         .height(440.dp),
@@ -730,6 +854,13 @@ private fun ProfileHeaderCard(
           Image(
             bitmap = profileBitmap.asImageBitmap(),
             contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+          )
+        } else if (profile.resolvedAvatarUrl().isNotBlank()) {
+          AsyncImage(
+            model = profile.resolvedAvatarUrl(),
+            contentDescription = profile.displayName,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
           )
@@ -800,16 +931,18 @@ private fun ProfileHeaderCard(
             }
           }
 
+          val privacyLabel = if (profile.isPrivate) "🔒 Private" else "🌐 Public"
           val handleLine = if (profile.username.isNotBlank()) {
-            "@${profile.username} • End-to-End Encrypted"
+            "@${profile.username} • $privacyLabel • End-to-End Encrypted"
           } else {
-            "End-to-End Encrypted"
+            "$privacyLabel • End-to-End Encrypted"
           }
           Text(
             text = handleLine,
             style = MaterialTheme.typography.bodyMedium,
             color = MioColors.MutedText,
           )
+
 
           if (bio.isNotBlank()) {
             Text(
@@ -884,14 +1017,29 @@ private fun ProfileHeaderCard(
       }
     }
 
-    // 2. Real Stats Row Under the Bio (Connections, Local Moments, Live Active Status)
+    // 2. Real Stats Row Under the Bio (Liquid Glass capsule bar)
     Surface(
       shape = RoundedCornerShape(24.dp),
-      color = MioColors.CardSurface,
-      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      color = MioColors.GlassSurfaceFill,
+      border = BorderStroke(
+        1.dp,
+        Brush.linearGradient(
+          colors = listOf(MioColors.GlassRimBright, MioColors.GlassRimMid, MioColors.GlassRimSubtle)
+        ),
+      ),
       modifier = Modifier
         .fillMaxWidth()
-        .height(76.dp),
+        .height(76.dp)
+        .drawBehind {
+          drawRoundRect(
+            brush = Brush.verticalGradient(
+              colors = listOf(Color.White.copy(alpha = 0.08f), Color.Transparent),
+              startY = 0f,
+              endY = size.height * 0.35f,
+            ),
+            cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
+          )
+        },
     ) {
       Row(
         modifier = Modifier
@@ -994,14 +1142,11 @@ private fun ProfileHeaderCard(
           )
         }
 
-        Surface(
-          shape = RoundedCornerShape(MioRadii.pill),
-          color = MioColors.CardSurface,
-          border = BorderStroke(1.dp, MioColors.SubtleBorder),
-          modifier = Modifier
-            .heightIn(min = 36.dp)
-            .clickable(onClick = onAddMomentClick)
-            .testTag("add_moment_tile"),
+        LiquidGlassPillSurface(
+          onClick = onAddMomentClick,
+          accentHighlight = true,
+          minHeight = 36.dp,
+          modifier = Modifier.testTag("add_moment_tile"),
         ) {
           Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1026,8 +1171,13 @@ private fun ProfileHeaderCard(
       if (moments.isEmpty()) {
         Surface(
           shape = RoundedCornerShape(24.dp),
-          color = MioColors.CardSurface,
-          border = BorderStroke(1.dp, MioColors.SubtleBorder),
+          color = MioColors.GlassSurfaceFill,
+          border = BorderStroke(
+            1.dp,
+            Brush.linearGradient(
+              colors = listOf(MioColors.GlassRimBright, MioColors.GlassRimMid, MioColors.GlassRimSubtle)
+            ),
+          ),
           modifier = Modifier
             .fillMaxWidth()
             .height(140.dp)
@@ -1059,14 +1209,17 @@ private fun ProfileHeaderCard(
         val displayUsername = remember(profile.username, profile.displayName) {
           profile.username.ifBlank { profile.displayName.ifBlank { MioCopy.APP_NAME } }
         }
-        val cards = remember(moments, profilePhotoPath, displayUsername) {
+        val avatarUrl = profile.resolvedAvatarUrl().ifBlank { null }
+        val cards = remember(moments, profilePhotoPath, avatarUrl, displayUsername) {
           moments.mapIndexed { index, moment ->
             val dateLabel = SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(moment.createdAtMs))
             ImageCardData(
               id = index,
               avatarRes = 0,
-              imagePath = moment.imagePath,
+              imagePath = moment.localImagePath.ifBlank { null },
+              imageUrl = moment.imageUrl.ifBlank { null },
               avatarPath = profilePhotoPath,
+              avatarUrl = avatarUrl,
               username = displayUsername,
               caption = moment.caption.ifBlank { dateLabel },
               contentDescription = moment.caption.ifBlank { "Moment from $dateLabel" },

@@ -22,6 +22,8 @@
         "uid": { "type": "string", "description": "Firebase Auth UID" },
         "username": { "type": "string", "description": "Immutable unique username" },
         "displayName": { "type": "string", "description": "User's display name" },
+        "bio": { "type": "string", "description": "Optional profile bio (max 200 chars)" },
+        "avatarUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url for the user's profile avatar" },
         "publicKey": { "type": "string", "description": "Base64-encoded ECDH P-256 public key" },
         "ageConfirmed": { "type": "boolean", "description": "18+ confirmation flag (no birth date stored)" },
         "ageConfirmedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of 18+ confirmation" },
@@ -32,6 +34,7 @@
         "notificationsEnabled": { "type": "boolean", "description": "Whether push alerts are enabled for this user" },
         "callNotificationsEnabled": { "type": "boolean", "description": "Whether incoming call push alerts are enabled" },
         "muteAllUntilMs": { "type": "integer", "description": "Optional epoch timestamp until which message pushes are muted" },
+        "saveToGalleryDefault": { "type": "boolean", "description": "Default preference for saving posted stories locally to Pictures/Mio" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },
@@ -114,6 +117,61 @@
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },
       "required": ["reporterUid", "reportedUid", "chatId", "reason", "createdAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-sensitive public profile projection for viewing another user's profile by exact UID without exposing private account/PII settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID of the profile owner" },
+        "username": { "type": "string", "description": "Unique handle matching ^[a-z0-9_]{3,20}$" },
+        "displayName": { "type": "string", "description": "Display name (1-40 chars)" },
+        "bio": { "type": "string", "description": "Optional profile bio (max 200 chars)" },
+        "avatarUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url for profile hero image" },
+        "photoUrl": { "type": "string", "description": "Legacy optional avatar URL" },
+        "publicKey": { "type": "string", "description": "Base64-encoded ECDH P-256 public key" },
+        "connectionsCount": { "type": "integer", "description": "Accepted connections count" },
+        "mipActive": { "type": "boolean", "description": "Whether the user currently has an active MIP seal" },
+        "mipPartnerName": { "type": "string", "description": "Optional display name of MIP partner" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["uid", "username", "displayName", "publicKey", "createdAt", "updatedAt"]
+    },
+    "Moment": {
+      "title": "Moment",
+      "description": "User-posted photo moment backed by Cloudinary imageUrl and Cloud Firestore metadata.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "description": "Firebase Auth UID of the moment author" },
+        "authorUsername": { "type": "string", "description": "Author username" },
+        "authorDisplayName": { "type": "string", "description": "Author display name (1-40 chars)" },
+        "authorAvatarUrl": { "type": "string", "description": "Optional Cloudinary HTTPS URL for author avatar" },
+        "imageUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url of the moment photo" },
+        "caption": { "type": "string", "description": "Optional moment caption (max 140 chars)" },
+        "visibility": { "type": "string", "enum": ["public", "friends"], "description": "Moment visibility scope" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["authorUid", "authorUsername", "authorDisplayName", "imageUrl", "visibility", "createdAt", "updatedAt"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "24-hour photo story hosted on Cloudinary with expiry, real likes, and privacy rules in Cloud Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "description": "Firebase Auth UID of the story owner" },
+        "ownerUsername": { "type": "string", "description": "Owner username" },
+        "ownerDisplayName": { "type": "string", "description": "Owner display name (1-40 chars)" },
+        "ownerAvatarUrl": { "type": "string", "description": "Optional Cloudinary HTTPS URL for owner avatar" },
+        "imageUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url of the story photo" },
+        "cloudinaryPublicId": { "type": "string", "description": "Cloudinary public_id for server-side erasure" },
+        "likes": { "type": "array", "description": "UIDs of users who liked this story (no duplicates)" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "expiresAt": { "type": "string", "format": "date-time", "description": "24-hour expiration timestamp (createdAt + 24h)" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["ownerUid", "ownerUsername", "ownerDisplayName", "imageUrl", "cloudinaryPublicId", "likes", "createdAt", "expiresAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -124,6 +182,18 @@
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user profile isolated to the authenticated owner."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Read-only public profile projection accessible by exact UID when not blocked; no listing."
+    },
+    "/moments/{momentId}": {
+      "schema": { "$ref": "#/entities/Moment" },
+      "description": "User photo moments hosted on Cloudinary with metadata in Cloud Firestore."
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/Story" },
+      "description": "24-hour ephemeral photo stories with real likes and owner/24h erasure."
     },
     "/users/{userId}/blocks/{blockedUid}": {
       "schema": { "$ref": "#/entities/BlockRecord" },

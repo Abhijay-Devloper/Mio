@@ -26,6 +26,10 @@ object MioConstants {
   const val MAX_MIP_NOTE_LENGTH = 280
   const val MAX_MOMENT_CAPTION_LENGTH = 140
   const val MOMENT_IMAGE_MAX_DIM = 1440
+  const val AVATAR_IMAGE_MAX_DIM = 1440
+  const val IMAGE_COMPRESS_MAX_EDGE_PX = 1440
+  const val IMAGE_WEBP_QUALITY = 82
+  const val IMAGE_UPLOAD_CACHE_DIR = "mio_image_upload_cache"
   const val MAX_REPORT_EXCERPT_LENGTH = 500
   const val MESSAGE_TTL_DAYS = 30L
   const val MIP_COOLDOWN_HOURS = 24L
@@ -62,13 +66,34 @@ object MioConstants {
   )
   const val DEFAULT_BACKEND_TURN_URL =
     "https://asia-southeast1-gen-lang-client-0609526912.cloudfunctions.net/getTurnCredentials"
-  const val TURN_FETCH_TIMEOUT_MS = 1_500L
+  const val TURN_FETCH_TIMEOUT_MS = 5_000L
   const val CALL_RING_TIMEOUT_MS = 45_000L
   const val CALL_CONNECT_TIMEOUT_MS = 25_000L
   const val CALL_STALE_INVITE_MS = 90_000L
-  const val CALL_DISCONNECT_GRACE_MS = 45_000L
+  const val CALL_DISCONNECT_GRACE_MS = 180_000L
   const val CALL_STATS_POLL_MS = 3_000L
-  const val CALL_MEDIA_STALL_POLLS = 20
+  const val CALL_MEDIA_STALL_POLLS = 40
+  const val CALL_KEEPALIVE_INTERVAL_MS = 15_000L
+  const val CALL_ICE_RESTART_DEBOUNCE_MS = 4_000L
+  const val CALL_ICE_RESTART_COOLDOWN_MS = 12_000L
+  const val CALL_MAX_RECOVERY_WINDOW_MS = 180_000L
 
   const val PUSH_HTTP_TIMEOUT_MS = 6_000L
+
+  const val CLOUDINARY_CLOUD_NAME = "mmx0gyph"
+  const val CLOUDINARY_UPLOAD_PRESET = "mio_imgbase"
+  const val CLOUDINARY_UPLOAD_URL =
+    "https://api.cloudinary.com/v1_1/$CLOUDINARY_CLOUD_NAME/image/upload"
+  const val CLOUDINARY_UPLOAD_TIMEOUT_MS = 30_000L
+
+  // 24-Hour Stories
+  const val STORY_DURATION_MS = 24 * 60 * 60 * 1000L
+  const val STORIES_QUERY_LIMIT = 30L
+  const val STORY_IMAGE_MAX_DIM = 1440
+  const val STORY_GALLERY_ALBUM = "Mio"
+  const val STORY_GALLERY_RELATIVE_PATH = "Pictures/Mio"
+  val ALLOWED_STORY_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif")
+  val ALLOWED_STORY_MIME_TYPES = setOf("image/png", "image/jpeg", "image/gif")
+  const val MAX_STORY_LIKES = 500
+  const val STORY_DELETE_TIMEOUT_MS = 10_000L
 }

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PhoneAndroid
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
@@ -104,6 +105,7 @@ enum class SettingsSectionKey(val title: String, val subtitle: String, val icon:
   MIP("7. MIP & Mood Cats", "Most Important Person, cat sounds & haptics", Icons.Outlined.Favorite),
   SECURITY("8. Security", "E2EE verification, key fingerprint, app lock", Icons.Outlined.Security),
   HELP("9. Help and About", "Report problem via email, terms, policy, version", Icons.Outlined.HelpOutline),
+  STORIES("10. Story Settings", "Save posted stories to device gallery", Icons.Outlined.PhotoCamera),
 }
 
 @Composable
@@ -171,6 +173,7 @@ fun AccountSectionContent(
   onOpenWallpaperPicker: () -> Unit,
   onDeactivateAccount: () -> Unit,
   onDeleteAccount: () -> Unit,
+  onToggleIsPrivate: (Boolean) -> Unit = {},
 ) {
   Column(verticalArrangement = Arrangement.spacedBy(MioSpacing.md)) {
     Surface(
@@ -208,6 +211,25 @@ fun AccountSectionContent(
         }
       }
     }
+
+    // Account Privacy Card
+    Surface(
+      shape = RoundedCornerShape(MioRadii.lg),
+      color = MioColors.CardSurface,
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.padding(MioSpacing.md), verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
+        Text("Account Privacy", style = MaterialTheme.typography.titleMedium, color = MioColors.PrimaryText)
+        SettingsToggleItem(
+          title = "Private Account",
+          subtitle = "When Private is enabled, only approved friends can see your moments and shared moment links, and blocked users cannot view your profile or moments.",
+          checked = profile.isPrivate,
+          onCheckedChange = onToggleIsPrivate,
+        )
+      }
+    }
+
 
     // Linked Devices
     Surface(
@@ -1166,6 +1188,45 @@ fun HelpAboutSectionContent(
         Text("App Version", style = MaterialTheme.typography.titleMedium, color = MioColors.PrimaryText)
         Text("Mio v1.0.0 (Phase 1 MVP - Couples E2EE Chat)", color = MioColors.RoseAccent, style = MaterialTheme.typography.bodyMedium)
         Text("Built with Kotlin & Jetpack Compose", color = MioColors.MutedText, style = MaterialTheme.typography.labelSmall)
+      }
+    }
+  }
+}
+
+// -------------------------------------------------------------
+// 10. Story Settings Section
+// -------------------------------------------------------------
+@Composable
+fun StoriesSectionContent(
+  settings: MioUserSettings,
+  onToggleSaveToGallery: (Boolean) -> Unit,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(MioSpacing.md)) {
+    Surface(
+      shape = RoundedCornerShape(MioRadii.lg),
+      color = MioColors.CardSurface,
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      modifier = Modifier
+        .fillMaxWidth()
+        .testTag("story_settings_card"),
+    ) {
+      Column(modifier = Modifier.padding(MioSpacing.md), verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
+        Text(
+          text = MioCopy.STORY_SETTINGS_TITLE,
+          style = MaterialTheme.typography.titleMedium,
+          color = MioColors.PrimaryText,
+        )
+        SettingsToggleItem(
+          title = MioCopy.STORY_SAVE_GALLERY_TITLE,
+          subtitle = MioCopy.STORY_SAVE_GALLERY_SUBTITLE,
+          checked = settings.saveToGalleryDefault,
+          onCheckedChange = onToggleSaveToGallery,
+        )
+        Text(
+          text = "Stories vanish permanently after 24 hours with zero cloud archive. Keeping gallery save on ensures you always keep your own copy locally.",
+          color = MioColors.MutedText,
+          style = MaterialTheme.typography.bodySmall,
+        )
       }
     }
   }

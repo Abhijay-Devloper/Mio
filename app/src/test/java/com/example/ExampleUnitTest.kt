@@ -4,6 +4,7 @@ import androidx.compose.ui.graphics.toArgb
 import com.example.core.config.CatMood
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
+import com.example.core.media.WebpImageCompressor
 import com.example.data.local.MioUserSettings
 import com.example.data.local.UserSettingsStore
 import com.example.data.model.BlockRecord
@@ -13,10 +14,13 @@ import com.example.data.model.CallType
 import com.example.data.model.ChatMessage
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
+import com.example.data.model.FriendConnectionStatus
 import com.example.data.model.MessageContent
 import com.example.data.model.MessageStatus
 import com.example.data.model.MipStatus
+import com.example.data.model.MomentItem
 import com.example.data.model.PresenceStatus
+import com.example.data.model.PublicProfileDoc
 import com.example.data.model.ReplyQuote
 import com.example.data.model.ReportReason
 import com.example.data.model.UiState
@@ -24,9 +28,13 @@ import com.example.data.model.UserProfile
 import com.example.data.model.UsernameClaim
 import com.example.data.remote.ChatService
 import com.example.data.remote.MipService
+import com.example.data.remote.MomentsService
 import com.example.data.remote.PresenceService
+import com.example.data.remote.PublicProfileService
 import com.example.data.remote.toHumanMessage
 import com.example.ui.chats.ChatDetailViewModel
+import com.example.ui.chats.ChatListViewModel
+import com.example.ui.profile.OtherUserProfileViewModel
 import com.example.ui.theme.MioColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -82,7 +90,21 @@ class ExampleUnitTest {
     assertEquals(0xFFFF6B35.toInt(), MioColors.DangerEmber.toArgb())
     assertEquals(0xFF5196CE.toInt(), MioColors.TwilightBlue.toArgb())
     assertEquals(0xFF22C55E.toInt(), MioColors.OnlineGreen.toArgb())
+    assertEquals(0xFF2DC653.toInt(), MioColors.CallIconGreen.toArgb())
+    assertEquals(0xFFCAF0F8.toInt(), MioColors.VideoCallIconIce.toArgb())
     assertEquals(16f / 9f, MioConstants.INTRO_VIDEO_ASPECT_RATIO, 0.0001f)
+  }
+
+  @Test
+  fun liquid_glass_physics_and_magnification_bounds_are_controlled() {
+    assertEquals(1.0f, com.example.ui.theme.MioLiquidPhysics.minMagnification, 0.0001f)
+    assertTrue(com.example.ui.theme.MioLiquidPhysics.searchBarFocusMaxMag in 1.01f..1.06f)
+    assertTrue(com.example.ui.theme.MioLiquidPhysics.searchLensMaxMag in 1.10f..1.32f)
+    assertEquals(1.0f, com.example.ui.theme.MioLiquidPhysics.navLensRestMag, 0.0001f)
+    assertTrue(com.example.ui.theme.MioLiquidPhysics.navLensMaxMag in 1.10f..1.20f)
+    assertTrue(com.example.ui.theme.MioLiquidPhysics.maxStretchFraction in 0.05f..0.16f)
+    assertTrue(com.example.ui.theme.MioLiquidPhysics.lensTranslateDamping in 0.5f..0.95f)
+    assertTrue(com.example.ui.theme.MioLiquidPhysics.lensMagDamping in 0.5f..0.95f)
   }
 
   @Test
@@ -145,10 +167,36 @@ class ExampleUnitTest {
       ),
     )
     assertEquals(
+      "https://mio-push.vercel.app/api/notify",
+      com.example.core.notifications.OkHttpPushNotificationRelay.resolveEndpointUrl(
+        explicitPushUrl = "https://mio-push.vercel.app",
+        turnFunctionUrl = "",
+      ),
+    )
+    assertEquals(
+      "https://mio-push.vercel.app/api/notify",
+      com.example.core.notifications.OkHttpPushNotificationRelay.resolveEndpointUrl(
+        explicitPushUrl = "\"https://mio-push.vercel.app/\"",
+        turnFunctionUrl = "",
+      ),
+    )
+    assertEquals(
       "https://mio-backend.vercel.app/api/notify",
       com.example.core.notifications.OkHttpPushNotificationRelay.resolveEndpointUrl(
         explicitPushUrl = "",
         turnFunctionUrl = "https://mio-backend.vercel.app/api/turn",
+      ),
+    )
+    assertNull(
+      com.example.core.notifications.OkHttpPushNotificationRelay.resolveEndpointUrl(
+        explicitPushUrl = "YOUR_BACKEND_PUSH_URL",
+        turnFunctionUrl = "",
+      ),
+    )
+    assertNull(
+      com.example.core.notifications.OkHttpPushNotificationRelay.resolveEndpointUrl(
+        explicitPushUrl = "https://your-vercel-app.vercel.app/api/notify",
+        turnFunctionUrl = "",
       ),
     )
     assertNull(
@@ -314,6 +362,225 @@ class ExampleUnitTest {
     }
   }
 
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun chat_list_double_delete_keeps_preview_cleared_and_shows_only_newer_messages() = runTest {
+    val dispatcher = StandardTestDispatcher(testScheduler)
+    Dispatchers.setMain(dispatcher)
+    try {
+      val initialThread = sampleAcceptedThread().copy(
+        lastMessagePreview = "Goodnight my love",
+        lastMessageSenderUid = "uid_2",
+        lastMessageStatus = MessageStatus.DELIVERED,
+        lastMessageTimeMs = 1_000_000L,
+        unreadCount = 3,
+      )
+      val chatsFlow = MutableStateFlow(listOf(initialThread))
+      val clearedFlow = MutableStateFlow<Map<String, Long>>(emptyMap())
+      val fakeStore = object : UserSettingsStore {
+        override val settings: Flow<MioUserSettings> = MutableStateFlow(MioUserSettings())
+        override fun observeClearedChatTimestamps(uid: String): Flow<Map<String, Long>> = clearedFlow
+        override suspend fun getChatClearedAt(uid: String, chatId: String): Long =
+          clearedFlow.value[chatId] ?: 0L
+        override suspend fun setChatClearedAt(uid: String, chatId: String, timestampMs: Long) {
+          val mutable = clearedFlow.value.toMutableMap()
+          if (timestampMs <= 0L) mutable.remove(chatId) else mutable[chatId] = timestampMs
+          clearedFlow.value = mutable
+        }
+        override suspend fun advanceChatClearedAt(uid: String, chatId: String, minTimestampMs: Long) {
+          val mutable = clearedFlow.value.toMutableMap()
+          val existing = mutable[chatId] ?: 0L
+          mutable[chatId] = maxOf(existing, minTimestampMs, 1L)
+          clearedFlow.value = mutable
+        }
+      }
+      val fakeChat = FakeChatService(chatsFlow = chatsFlow)
+      val vm = ChatListViewModel(
+        chatService = fakeChat,
+        presenceService = FakePresenceService(),
+        preferences = fakeStore,
+        currentUserId = "uid_1",
+      )
+
+      val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+        vm.chatsState.collect()
+      }
+      advanceUntilIdle()
+
+      val beforeDelete = (vm.chatsState.value as UiState.Success).data.single()
+      assertEquals("Goodnight my love", beforeDelete.lastMessagePreview)
+      assertEquals(3, beforeDelete.unreadCount)
+
+      // 1st delete from outside the chat
+      vm.clearChatHistory(beforeDelete)
+      advanceUntilIdle()
+
+      val afterFirstDelete = (vm.chatsState.value as UiState.Success).data.single()
+      assertEquals(MioCopy.EMPTY_THREAD_PREVIEW, afterFirstDelete.lastMessagePreview)
+      assertEquals(0L, afterFirstDelete.lastMessageTimeMs)
+      assertEquals("", afterFirstDelete.lastMessageSenderUid)
+      assertEquals(0, afterFirstDelete.unreadCount)
+
+      // 2nd delete from outside the chat using the already-masked row (lastMessageTimeMs == 0L)
+      vm.clearChatHistory(afterFirstDelete)
+      advanceUntilIdle()
+
+      val afterSecondDelete = (vm.chatsState.value as UiState.Success).data.single()
+      assertEquals(MioCopy.EMPTY_THREAD_PREVIEW, afterSecondDelete.lastMessagePreview)
+      assertEquals(0L, afterSecondDelete.lastMessageTimeMs)
+      assertEquals("", afterSecondDelete.lastMessageSenderUid)
+      assertEquals(0, afterSecondDelete.unreadCount)
+      assertEquals(listOf("chat_1", "chat_1"), fakeChat.clearedChats)
+      assertEquals(1_000_000L, clearedFlow.value["chat_1"])
+
+      // A newer incoming message after the cleared watermark appears normally
+      chatsFlow.value = listOf(
+        initialThread.copy(
+          lastMessagePreview = "Morning!",
+          lastMessageTimeMs = 2_000_000L,
+          unreadCount = 1,
+        )
+      )
+      advanceUntilIdle()
+
+      val afterNewMessage = (vm.chatsState.value as UiState.Success).data.single()
+      assertEquals("Morning!", afterNewMessage.lastMessagePreview)
+      assertEquals(2_000_000L, afterNewMessage.lastMessageTimeMs)
+      assertEquals(1, afterNewMessage.unreadCount)
+
+      collectJob.cancel()
+    } finally {
+      Dispatchers.resetMain()
+    }
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun other_user_profile_viewmodel_tracks_friend_states_and_moments() {
+    val dispatcher = StandardTestDispatcher()
+    Dispatchers.setMain(dispatcher)
+    try {
+      runTest(dispatcher) {
+        val chatFlow = MutableStateFlow<ChatThreadPreview?>(null)
+        val fakeChat = FakeChatService(chatFlow = chatFlow)
+        val fakePresence = FakePresenceService()
+        val fakePublicProfile = FakePublicProfileService(
+          MutableStateFlow(
+            PublicProfileDoc(
+              uid = "uid_2",
+              username = "partner",
+              displayName = "Partner",
+              bio = "Moonlit walks",
+              avatarUrl = "https://res.cloudinary.com/mmx0gyph/image/upload/v1/avatar.jpg",
+              publicKey = "partner_pub",
+              connectionsCount = 4,
+              mipActive = true,
+              mipPartnerName = "Me",
+            )
+          )
+        )
+        val fakeMoments = FakeMomentsService(
+          MutableStateFlow(
+            listOf(
+              MomentItem(
+                id = "m_1",
+                authorUid = "uid_2",
+                authorUsername = "partner",
+                authorDisplayName = "Partner",
+                authorAvatarUrl = "https://res.cloudinary.com/mmx0gyph/image/upload/v1/avatar.jpg",
+                imageUrl = "https://res.cloudinary.com/mmx0gyph/image/upload/v1/m1.jpg",
+                caption = "Evening tea",
+                createdAtMs = 1_000L,
+              )
+            )
+          )
+        )
+        val vm = OtherUserProfileViewModel(
+          publicProfileService = fakePublicProfile,
+          momentsService = fakeMoments,
+          chatService = fakeChat,
+          presenceService = fakePresence,
+          myProfile = UserProfile(uid = "uid_1", username = "me", displayName = "Me", publicKey = "mypub"),
+          targetUid = "uid_2",
+        )
+
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+          vm.uiState.collect()
+        }
+        advanceUntilIdle()
+
+        val initial = vm.uiState.value
+        assertEquals(FriendConnectionStatus.NONE, initial.connectionStatus)
+        val resolvedProfile = (initial.profileState as UiState.Success).data
+        assertEquals("Partner", resolvedProfile.displayName)
+        assertEquals("https://res.cloudinary.com/mmx0gyph/image/upload/v1/avatar.jpg", resolvedProfile.avatarUrl)
+        assertEquals(1, (initial.momentsState as UiState.Success).data.size)
+
+        // Tap Add Friend -> sends chat request
+        vm.sendFriendRequest()
+        advanceUntilIdle()
+        assertEquals(listOf("uid_2"), fakeChat.sentRequestsTo)
+
+        // Firestore updates chat to outgoing PENDING -> REQUEST_SENT
+        chatFlow.value = sampleAcceptedThread().copy(
+          status = ChatRequestStatus.PENDING,
+          initiatorUid = "uid_1",
+        )
+        advanceUntilIdle()
+        assertEquals(FriendConnectionStatus.REQUEST_SENT, vm.uiState.value.connectionStatus)
+
+        // Incoming PENDING -> REQUEST_RECEIVED
+        chatFlow.value = sampleAcceptedThread().copy(
+          status = ChatRequestStatus.PENDING,
+          initiatorUid = "uid_2",
+        )
+        advanceUntilIdle()
+        assertEquals(FriendConnectionStatus.REQUEST_RECEIVED, vm.uiState.value.connectionStatus)
+
+        // Accepted -> FRIENDS + online status visible
+        fakePresence.partnerStatus.value = PresenceStatus(state = "online", lastActiveMs = 10_000L)
+        chatFlow.value = sampleAcceptedThread()
+        advanceUntilIdle()
+        assertEquals(FriendConnectionStatus.FRIENDS, vm.uiState.value.connectionStatus)
+        assertTrue(vm.uiState.value.isOnline)
+
+        // Blocked hides online status and switches button state to BLOCKED
+        chatFlow.value = sampleAcceptedThread().copy(blockedByMe = true)
+        advanceUntilIdle()
+        assertEquals(FriendConnectionStatus.BLOCKED, vm.uiState.value.connectionStatus)
+        assertFalse(vm.uiState.value.isOnline)
+
+        collectJob.cancel()
+        advanceTimeBy(5_100L)
+        advanceUntilIdle()
+      }
+    } finally {
+      Dispatchers.resetMain()
+    }
+  }
+
+  @Test
+  fun webp_compressor_scales_large_images_and_never_upscales_small_images() {
+    // Landscape > 1440 preserves aspect ratio
+    assertEquals(1440 to 720, WebpImageCompressor.computeTargetDimensions(2880, 1440, 1440))
+    // Portrait > 1440 preserves aspect ratio
+    assertEquals(720 to 1440, WebpImageCompressor.computeTargetDimensions(1800, 3600, 1440))
+    // Exact boundary 1440 stays unchanged
+    assertEquals(1440 to 1080, WebpImageCompressor.computeTargetDimensions(1440, 1080, 1440))
+    // Smaller images are NEVER upscaled
+    assertEquals(800 to 600, WebpImageCompressor.computeTargetDimensions(800, 600, 1440))
+    assertEquals(320 to 480, WebpImageCompressor.computeTargetDimensions(320, 480, 1440))
+
+    // Safe power-of-2 downsampling for large camera photos
+    assertEquals(4, WebpImageCompressor.calculateInSampleSize(6000, 4000, 1440))
+    assertEquals(2, WebpImageCompressor.calculateInSampleSize(3000, 2000, 1440))
+    assertEquals(1, WebpImageCompressor.calculateInSampleSize(1200, 900, 1440))
+
+    // WebP quality constant sits in visually lossless 80-85 range
+    assertTrue(MioConstants.IMAGE_WEBP_QUALITY in 80..85)
+    assertEquals(1440, MioConstants.IMAGE_COMPRESS_MAX_EDGE_PX)
+  }
+
   private fun sampleAcceptedThread() = ChatThreadPreview(
     chatId = "chat_1",
     partnerUid = "uid_2",
@@ -355,19 +622,26 @@ class ExampleUnitTest {
 
   private class FakeChatService(
     private val chatFlow: Flow<ChatThreadPreview?> = flowOf(null),
+    private val chatsFlow: Flow<List<ChatThreadPreview>> = flowOf(emptyList()),
   ) : ChatService {
     val sentBodies = mutableListOf<String>()
     val clearedChats = mutableListOf<String>()
     val syncedReceiptStatuses = mutableListOf<MessageStatus?>()
     val firestoreTypingWrites = mutableListOf<Boolean>()
     val acknowledgedDeliveries = mutableListOf<String>()
+    val sentRequestsTo = mutableListOf<String>()
 
-    override fun observeChats(myUid: String): Flow<List<ChatThreadPreview>> = flowOf(emptyList())
+    override fun observeChats(myUid: String): Flow<List<ChatThreadPreview>> = chatsFlow
     override fun observeChat(chatId: String, myUid: String): Flow<ChatThreadPreview?> = chatFlow
     override fun observeMessages(chatId: String, myUid: String, partnerDisplayName: String, partnerPublicKey: String): Flow<List<ChatMessage>> = flowOf(emptyList())
     override suspend fun findUserByExactUsername(rawUsername: String, myUid: String): Result<UsernameClaim?> = Result.success(null)
-    override suspend fun sendChatRequest(myProfile: UserProfile, target: UsernameClaim): Result<String> = Result.success("chat_1")
+    override suspend fun sendChatRequest(myProfile: UserProfile, target: UsernameClaim): Result<String> {
+      sentRequestsTo += target.uid
+      return Result.success("chat_1")
+    }
     override suspend fun respondToChatRequest(chatId: String, accept: Boolean): Result<Unit> = Result.success(Unit)
+    override suspend fun cancelOutgoingRequest(chatId: String): Result<Unit> = Result.success(Unit)
+    override suspend fun removeFriendConnection(chatId: String): Result<Unit> = Result.success(Unit)
     override suspend fun sendMessage(chat: ChatThreadPreview, myProfile: UserProfile, content: MessageContent, replyQuote: ReplyQuote?): Result<Unit> {
       sentBodies += when (content) {
         is MessageContent.Text -> content.body
@@ -405,5 +679,32 @@ class ExampleUnitTest {
     override suspend fun sendMipLetter(chat: ChatThreadPreview, myProfile: UserProfile, note: String): Result<Unit> = Result.success(Unit)
     override suspend fun respondToMipLetter(chatId: String, myProfile: UserProfile, partnerUid: String, accept: Boolean): Result<Unit> = Result.success(Unit)
     override suspend fun unlinkMip(chatId: String, myProfile: UserProfile): Result<Unit> = Result.success(Unit)
+  }
+
+  private class FakePublicProfileService(
+    private val docFlow: Flow<PublicProfileDoc?> = flowOf(null),
+  ) : PublicProfileService {
+    override fun observePublicProfile(targetUid: String): Flow<PublicProfileDoc?> = docFlow
+    override suspend fun fetchPublicProfile(targetUid: String): Result<PublicProfileDoc?> = Result.success(null)
+    override suspend fun syncOwnPublicProfile(profile: UserProfile, connectionsCount: Int, activeMipPartnerName: String?) {}
+    override suspend fun uploadProfilePhoto(uid: String, jpegBytes: ByteArray): Result<String> = Result.success("https://example.com/p.jpg")
+  }
+
+  private class FakeMomentsService(
+    private val momentsFlow: Flow<List<MomentItem>> = flowOf(emptyList()),
+  ) : MomentsService {
+    override fun observeUserMoments(targetUid: String, isOwner: Boolean): Flow<List<MomentItem>> = momentsFlow
+    override suspend fun uploadAndCreateMoment(profile: UserProfile, momentId: String, jpegBytes: ByteArray, caption: String): Result<MomentItem> =
+      Result.success(
+        MomentItem(
+          id = momentId,
+          authorUid = profile.uid,
+          authorUsername = profile.username,
+          authorDisplayName = profile.displayName,
+          caption = caption,
+          createdAtMs = 1_000L,
+        )
+      )
+    override suspend fun deleteMoment(momentId: String, storagePath: String): Result<Unit> = Result.success(Unit)
   }
 }

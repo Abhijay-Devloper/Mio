@@ -222,7 +222,7 @@ fun AuthScreen(
           text = if (isSignUpMode) {
             "Sign up to start private conversations on Mio."
           } else {
-            "Sign in to continue to your private space."
+            "Sign in, Let's Stay Connected."
           },
           style = MaterialTheme.typography.bodyMedium,
           color = MioColors.MutedText,

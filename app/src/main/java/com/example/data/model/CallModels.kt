@@ -41,6 +41,12 @@ enum class CallConnectionMode {
   RELAY,
 }
 
+enum class CallAudioRoute {
+  EARPIECE,
+  SPEAKER,
+  BLUETOOTH,
+}
+
 data class SessionDescriptionSignal(
   val type: String = "",
   val sdp: String = "",
@@ -89,6 +95,12 @@ data class ActiveCallUiState(
   val isMicMuted: Boolean = false,
   val isCameraEnabled: Boolean = false,
   val isSpeakerOn: Boolean = false,
+  val audioRoute: CallAudioRoute = CallAudioRoute.EARPIECE,
+  val isBluetoothAvailable: Boolean = false,
+  val bluetoothDeviceName: String? = null,
+  val isNearEar: Boolean = false,
+  val isHardwareProximitySupported: Boolean = true,
+  val isReconnecting: Boolean = false,
   val isUsingFrontCamera: Boolean = true,
   val errorMessage: String? = null,
   val eglContext: EglBase.Context? = null,

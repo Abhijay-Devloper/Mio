@@ -360,15 +360,14 @@ class ChatDetailViewModel(
   }
 
   fun clearChatHistory(chat: ChatThreadPreview) {
+    lastMarkedReadIds.clear()
+    lastMarkedUnreadCount = -1
+    seenMoodIds.clear()
+    _replyQuote.value = null
     viewModelScope.launch {
       val watermark = maxOf(chat.lastMessageTimeMs, 1L)
-      preferences.setChatClearedAt(currentUserId, chat.chatId, watermark)
+      preferences.advanceChatClearedAt(currentUserId, chat.chatId, watermark)
       chatService.clearChatMessages(chat.chatId, currentUserId)
-        .onSuccess {
-          lastMarkedReadIds.clear()
-          seenMoodIds.clear()
-          _replyQuote.value = null
-        }
         .onFailure { err ->
           _bannerNotice.value = toHumanMessage(err, "Could not delete chat history.")
         }

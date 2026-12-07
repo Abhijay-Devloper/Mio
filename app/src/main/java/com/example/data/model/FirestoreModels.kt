@@ -26,6 +26,7 @@ data class UserProfile(
   val username: String = "",
   val displayName: String = "",
   val bio: String = "",
+  val avatarUrl: String = "",
   val photoUrl: String = "",
   val publicKey: String = "",
   val ageConfirmed: Boolean = false,
@@ -37,9 +38,13 @@ data class UserProfile(
   val notificationsEnabled: Boolean = true,
   val callNotificationsEnabled: Boolean = true,
   val muteAllUntilMs: Long = 0L,
+  val isPrivate: Boolean = false,
+  val saveToGalleryDefault: Boolean = true,
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
-)
+) {
+  fun resolvedAvatarUrl(): String = avatarUrl.ifBlank { photoUrl }
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -97,4 +102,60 @@ data class ChatMessageDoc(
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
   val expiresAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class PublicProfileDoc(
+  @DocumentId val id: String = "",
+  val uid: String = "",
+  val username: String = "",
+  val displayName: String = "",
+  val bio: String = "",
+  val avatarUrl: String = "",
+  val photoUrl: String = "",
+  val publicKey: String = "",
+  val connectionsCount: Int = 0,
+  val mipActive: Boolean = false,
+  val mipPartnerName: String = "",
+  val isPrivate: Boolean = false,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+  fun resolvedAvatarUrl(): String = avatarUrl.ifBlank { photoUrl }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class MomentDoc(
+  @DocumentId val id: String = "",
+  val authorUid: String = "",
+  val authorUsername: String = "",
+  val authorDisplayName: String = "",
+  val authorAvatarUrl: String = "",
+  val authorPhotoUrl: String = "",
+  val imageUrl: String = "",
+  val storagePath: String = "",
+  val caption: String = "",
+  val visibility: String = "public",
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+  fun resolvedAuthorAvatarUrl(): String = authorAvatarUrl.ifBlank { authorPhotoUrl }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class StoryDoc(
+  @DocumentId val id: String = "",
+  val ownerUid: String = "",
+  val ownerUsername: String = "",
+  val ownerDisplayName: String = "",
+  val ownerAvatarUrl: String = "",
+  val imageUrl: String = "",
+  val cloudinaryPublicId: String = "",
+  val likes: List<String> = emptyList(),
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  val expiresAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
 )

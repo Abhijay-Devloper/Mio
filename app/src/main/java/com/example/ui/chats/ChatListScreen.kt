@@ -1,10 +1,13 @@
 package com.example.ui.chats
 
 import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Favorite
+import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -67,7 +71,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.painterResource
+import com.example.R
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,9 +82,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
+import com.example.core.media.ImageUploadStage
+import com.example.core.media.StoryGallerySaver
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
 import com.example.data.model.MessageStatus
+import com.example.data.model.OwnerStoryGroup
+import com.example.data.model.StoryItem
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.model.UsernameClaim
@@ -88,6 +99,7 @@ import com.example.ui.components.WaxSealEmblem
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
+import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -98,6 +110,10 @@ import java.util.Locale
 fun ChatListScreen(
   myProfile: UserProfile,
   chatsState: UiState<List<ChatThreadPreview>>,
+  storyGroups: List<OwnerStoryGroup> = emptyList(),
+  storyUploadStage: ImageUploadStage = ImageUploadStage.IDLE,
+  storyViewerNotice: String? = null,
+  saveToGalleryDefault: Boolean = true,
   searchResult: UsernameClaim?,
   searchError: String?,
   isSearching: Boolean,
@@ -107,19 +123,52 @@ fun ChatListScreen(
   initialOpenConnectDialog: Boolean = false,
   onConnectDialogDismissed: () -> Unit = {},
   onOpenChat: (String, Boolean) -> Unit,
+  onOpenUserProfile: (uid: String, username: String, displayName: String) -> Unit = { _, _, _ -> },
   onDeleteChatHistory: (ChatThreadPreview) -> Unit,
   onSearchExactUsername: (String) -> Unit,
   onClearSearch: () -> Unit,
   onSendChatRequest: (UsernameClaim) -> Unit,
   onRespondToRequest: (String, Boolean) -> Unit,
+  onPostStory: (Uri, () -> Unit) -> Unit = { _, done -> done() },
+  onInvalidStoryFormat: (String) -> Unit = {},
+  onToggleStoryLike: (StoryItem) -> Unit = {},
+  onDeleteStory: (StoryItem) -> Unit = {},
+  onSendStoryReply: (StoryItem, String) -> Unit = { _, _ -> },
+  onClearStoryViewerNotice: () -> Unit = {},
+  onRefreshStories: () -> Unit = {},
   onRetry: () -> Unit,
   onDismissActionMessage: () -> Unit,
 ) {
+  val context = LocalContext.current
+  val scope = androidx.compose.runtime.rememberCoroutineScope()
   var showConnectDialog by rememberSaveable(initialOpenConnectDialog) { mutableStateOf(initialOpenConnectDialog) }
   var searchQuery by rememberSaveable { mutableStateOf("") }
   var longPressedChatId by rememberSaveable { mutableStateOf<String?>(null) }
   var confirmDeleteChatId by rememberSaveable { mutableStateOf<String?>(null) }
+  var pendingStoryUri by remember { mutableStateOf<Uri?>(null) }
+  var viewingStoryOwnerUid by rememberSaveable { mutableStateOf<String?>(null) }
   val listState = rememberLazyListState()
+
+  // Zero-permission Photo Picker restricted to images only (excludes video & audio completely).
+  // Future update note: Audio-with-photos and video stories will be supported in a later update.
+  val storyPhotoPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) {
+      scope.launch {
+        val valid = StoryGallerySaver.validateStoryImageFormat(context, uri)
+        if (valid.isSuccess) {
+          pendingStoryUri = uri
+        } else {
+          onInvalidStoryFormat(valid.exceptionOrNull()?.message ?: MioCopy.STORY_INVALID_FORMAT_ERROR)
+        }
+      }
+    }
+  }
+
+  LaunchedEffect(Unit) {
+    onRefreshStories()
+  }
 
   LaunchedEffect(initialOpenConnectDialog) {
     if (initialOpenConnectDialog) {
@@ -139,8 +188,7 @@ fun ChatListScreen(
   Box(
     modifier = Modifier
       .fillMaxSize()
-      .background(MioColors.PureBlack)
-      .padding(bottom = contentPadding.calculateBottomPadding()),
+      .background(MioColors.PureBlack),
   ) {
     Column(
       modifier = Modifier.fillMaxSize(),
@@ -199,7 +247,7 @@ fun ChatListScreen(
             LazyColumn(
               state = listState,
               modifier = Modifier.fillMaxSize(),
-              contentPadding = PaddingValues(bottom = 88.dp),
+              contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding() + 24.dp),
             ) {
               // Top Rounded Header Card matching reference design ("Let's Stay Connected")
               item(key = "top_header_card") {
@@ -261,112 +309,65 @@ fun ChatListScreen(
                       ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                   ) {
-                    // Large Bold Heading: "Let's Stay Connected"
-                    Text(
-                      text = "Let's Stay\nConnected",
-                      style = MaterialTheme.typography.headlineLarge.copy(
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.Bold,
-                        lineHeight = 36.sp,
-                      ),
-                      color = MioColors.PrimaryText,
-                    )
+                    // Large Bold Heading: "Let's Stay Connected" + top-right Connect action
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      verticalAlignment = Alignment.Top,
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                      Text(
+                        text = "Let's Stay\nConnected",
+                        style = MaterialTheme.typography.headlineLarge.copy(
+                          fontSize = 32.sp,
+                          fontWeight = FontWeight.Bold,
+                          lineHeight = 36.sp,
+                        ),
+                        color = MioColors.PrimaryText,
+                      )
 
-                    // Horizontal Contact Circles Row
+                      IconButton(
+                        onClick = { showConnectDialog = true },
+                        modifier = Modifier
+                          .size(44.dp)
+                          .clip(CircleShape)
+                          .background(MioColors.PureBlack.copy(alpha = 0.45f))
+                          .testTag("chat_list_connect_button"),
+                      ) {
+                        Icon(
+                          imageVector = Icons.Outlined.PersonAdd,
+                          contentDescription = MioCopy.CONNECT_CTA,
+                          tint = Color.White,
+                          modifier = Modifier.size(22.dp),
+                        )
+                      }
+                    }
+
+                    // Horizontal 24-Hour Stories Row: dashed "+" button first, followed by active stories
                     LazyRow(
                       horizontalArrangement = Arrangement.spacedBy(MioSpacing.md),
-                      modifier = Modifier
-                        .fillMaxWidth(),
+                      modifier = Modifier.fillMaxWidth(),
                     ) {
-                      // First item: Add circle
-                      item(key = "add_circle") {
-                        Column(
-                          horizontalAlignment = Alignment.CenterHorizontally,
-                          modifier = Modifier
-                            .clickable { showConnectDialog = true }
-                            .testTag("add_contact_circle"),
-                        ) {
-                          Box(
-                            modifier = Modifier
-                              .size(56.dp)
-                              .clip(CircleShape)
-                              .background(MioColors.PureBlack.copy(alpha = 0.3f))
-                              .border(
-                                BorderStroke(1.5.dp, MioColors.RoseAccent.copy(alpha = 0.6f)),
-                                CircleShape,
-                              ),
-                            contentAlignment = Alignment.Center,
-                          ) {
-                            Icon(
-                              imageVector = Icons.Outlined.Add,
-                              contentDescription = MioCopy.CONNECT_CTA,
-                              tint = MioColors.RoseAccent,
-                              modifier = Modifier.size(24.dp),
+                      item(key = "add_story_dashed_circle") {
+                        DashedAddStoryButton(
+                          uploadStage = storyUploadStage,
+                          onClick = {
+                            // Photo-only picker (.png, .jpg, .jpeg, .gif); video/audio excluded in Phase 1
+                            storyPhotoPickerLauncher.launch(
+                              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
-                          }
-                          Spacer(Modifier.height(6.dp))
-                          Text(
-                            text = "Add",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                            color = MioColors.PrimaryText,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                          )
-                        }
+                          },
+                        )
                       }
 
-                      // Accepted contacts with username under avatar circle
-                      items(acceptedChats, key = { it.chatId }) { chat ->
-                        Column(
-                          horizontalAlignment = Alignment.CenterHorizontally,
-                          modifier = Modifier
-                            .clickable { onOpenChat(chat.chatId, true) }
-                            .testTag("accepted_contact_${chat.chatId}"),
-                        ) {
-                          Box(modifier = Modifier.size(56.dp)) {
-                            Box(
-                              modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .background(MioColors.RoseAccent),
-                              contentAlignment = Alignment.Center,
-                            ) {
-                              Text(
-                                text = chat.partnerDisplayName.take(1).uppercase(),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MioColors.PureBlack,
-                                fontWeight = FontWeight.Bold,
-                              )
-                            }
-                            if (chat.isMipActive) {
-                              Surface(
-                                shape = CircleShape,
-                                color = MioColors.PureBlack,
-                                modifier = Modifier
-                                  .align(Alignment.BottomEnd)
-                                  .size(18.dp),
-                              ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                  Icon(
-                                    imageVector = Icons.Outlined.Favorite,
-                                    contentDescription = "MIP",
-                                    tint = MioColors.RoseAccent,
-                                    modifier = Modifier.size(12.dp),
-                                  )
-                                }
-                              }
-                            }
-                          }
-                          Spacer(Modifier.height(6.dp))
-                          Text(
-                            text = if (chat.partnerUsername.isNotBlank()) "@${chat.partnerUsername}" else chat.partnerDisplayName,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                            color = MioColors.PrimaryText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            modifier = Modifier.widthIn(max = 68.dp),
-                          )
-                        }
+                      items(storyGroups, key = { "story_${it.ownerUid}" }) { group ->
+                        StoryOwnerAvatarItem(
+                          group = group,
+                          isOwn = group.ownerUid == myProfile.uid,
+                          onClick = {
+                            onClearStoryViewerNotice()
+                            viewingStoryOwnerUid = group.ownerUid
+                          },
+                        )
                       }
                     }
                   }
@@ -409,6 +410,9 @@ fun ChatListScreen(
                     Box(modifier = Modifier.padding(start = MioSpacing.md, end = MioSpacing.md, top = 4.dp, bottom = 4.dp)) {
                       IncomingRequestCard(
                         chat = invite,
+                        onOpenProfile = {
+                          onOpenUserProfile(invite.partnerUid, invite.partnerUsername, invite.partnerDisplayName)
+                        },
                         onAccept = { onRespondToRequest(invite.chatId, true) },
                         onDecline = { onRespondToRequest(invite.chatId, false) },
                       )
@@ -421,6 +425,9 @@ fun ChatListScreen(
                     chat = chat,
                     myUid = myProfile.uid,
                     onClick = { onOpenChat(chat.chatId, false) },
+                    onAvatarClick = {
+                      onOpenUserProfile(chat.partnerUid, chat.partnerUsername, chat.partnerDisplayName)
+                    },
                     onLongClick = { longPressedChatId = chat.chatId },
                   )
                 }
@@ -563,11 +570,50 @@ fun ChatListScreen(
       },
     )
   }
+
+  pendingStoryUri?.let { uri ->
+    PostStoryConfirmDialog(
+      imageUri = uri,
+      saveToGalleryDefault = saveToGalleryDefault,
+      uploadStage = storyUploadStage,
+      onDismiss = { pendingStoryUri = null },
+      onConfirmPost = {
+        onPostStory(uri) {
+          pendingStoryUri = null
+        }
+      },
+    )
+  }
+
+  val activeStoryGroup = viewingStoryOwnerUid?.let { uid ->
+    storyGroups.firstOrNull { it.ownerUid == uid }
+  }
+  if (activeStoryGroup != null) {
+    val canReply = allSuccessChats.any {
+      it.partnerUid == activeStoryGroup.ownerUid &&
+        it.status == ChatRequestStatus.ACCEPTED &&
+        !it.isBlockedAny
+    }
+    StoryViewerDialog(
+      group = activeStoryGroup,
+      myUid = myProfile.uid,
+      canReplyInChat = canReply,
+      replyStatusNotice = storyViewerNotice,
+      onDismiss = {
+        onClearStoryViewerNotice()
+        viewingStoryOwnerUid = null
+      },
+      onToggleLike = onToggleStoryLike,
+      onDeleteStory = onDeleteStory,
+      onSendReply = onSendStoryReply,
+    )
+  }
 }
 
 @Composable
 private fun IncomingRequestCard(
   chat: ChatThreadPreview,
+  onOpenProfile: () -> Unit = {},
   onAccept: () -> Unit,
   onDecline: () -> Unit,
 ) {
@@ -581,16 +627,24 @@ private fun IncomingRequestCard(
       .testTag("incoming_request_${chat.chatId}"),
   ) {
     Column(modifier = Modifier.padding(MioSpacing.md)) {
-      Text(
-        text = chat.partnerDisplayName,
-        style = MaterialTheme.typography.titleMedium,
-        color = MioColors.PrimaryText,
-      )
-      Text(
-        text = "@${chat.partnerUsername} ${MioCopy.PENDING_INCOMING_BANNER}",
-        style = MaterialTheme.typography.bodyMedium,
-        color = MioColors.MutedText,
-      )
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(MioRadii.sm))
+          .clickable(onClick = onOpenProfile)
+          .testTag("incoming_request_profile_${chat.chatId}"),
+      ) {
+        Text(
+          text = chat.partnerDisplayName,
+          style = MaterialTheme.typography.titleMedium,
+          color = MioColors.PrimaryText,
+        )
+        Text(
+          text = "@${chat.partnerUsername} ${MioCopy.PENDING_INCOMING_BANNER}",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MioColors.MutedText,
+        )
+      }
       Spacer(Modifier.height(MioSpacing.sm))
       Row(horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
         OutlinedButton(
@@ -627,6 +681,7 @@ private fun ChatListRow(
   chat: ChatThreadPreview,
   myUid: String,
   onClick: () -> Unit,
+  onAvatarClick: () -> Unit = {},
   onLongClick: () -> Unit,
 ) {
   val isUnread = chat.unreadCount > 0
@@ -658,23 +713,29 @@ private fun ChatListRow(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(MioSpacing.md),
     ) {
-      // 48dp Avatar circle with green online presence dot
-      Box(modifier = Modifier.size(48.dp)) {
+      // 48dp Avatar circle with green online presence dot (tappable to view partner profile)
+      Box(
+        modifier = Modifier
+          .size(48.dp)
+          .clip(CircleShape)
+          .clickable(onClick = onAvatarClick)
+          .testTag("chat_row_avatar_${chat.chatId}"),
+      ) {
         Box(
           modifier = Modifier
             .size(48.dp)
             .clip(CircleShape)
-            .background(MioColors.RoseAccent),
+            .background(MioColors.PureBlack),
           contentAlignment = Alignment.Center,
         ) {
           if (chat.isMipActive) {
             WaxSealEmblem(size = 36.dp)
           } else {
-            Text(
-              text = chat.partnerDisplayName.take(1).uppercase(),
-              style = MaterialTheme.typography.titleMedium,
-              color = MioColors.PureBlack,
-              fontWeight = FontWeight.Bold,
+            Icon(
+              painter = painterResource(id = R.drawable.ic_chat_avatar),
+              contentDescription = chat.partnerDisplayName,
+              tint = Color.White,
+              modifier = Modifier.size(24.dp),
             )
           }
         }
@@ -755,12 +816,12 @@ private fun ChatListRow(
       }
     }
 
-    // 0.5dp bottom divider in faint tint
+    // 0.5dp bottom divider in subtle visible white
     Spacer(
       modifier = Modifier
         .fillMaxWidth()
         .height(0.5.dp)
-        .background(MioColors.SubtleBorder.copy(alpha = 0.3f))
+        .background(MioColors.ChatListDivider)
     )
   }
 }

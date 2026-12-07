@@ -88,7 +88,8 @@ class MeteredIceServerProvider(
 
       val functionUrl = BuildConfig.BACKEND_TURN_FUNCTION_URL
         .trim()
-        .takeIf { it.isNotBlank() }
+        .trim('"', '\'')
+        .takeIf { it.startsWith("https://") && !it.contains("your-vercel-app.vercel.app") }
         ?: MioConstants.DEFAULT_BACKEND_TURN_URL
 
       val request = Request.Builder()

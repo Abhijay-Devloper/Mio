@@ -212,18 +212,29 @@ object TelecomCallBridge {
     }
   }
 
-  fun setSpeakerphone(callId: String?, speakerOn: Boolean) {
+  fun setAudioRoute(callId: String?, route: com.example.data.model.CallAudioRoute) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || callId.isNullOrBlank()) return
     val conn = activeConnections[callId] ?: return
     runCatching {
-      val route = if (speakerOn) {
-        CallAudioState.ROUTE_SPEAKER
-      } else {
-        CallAudioState.ROUTE_WIRED_OR_EARPIECE
+      val telecomRoute = when (route) {
+        com.example.data.model.CallAudioRoute.BLUETOOTH -> CallAudioState.ROUTE_BLUETOOTH
+        com.example.data.model.CallAudioRoute.SPEAKER -> CallAudioState.ROUTE_SPEAKER
+        com.example.data.model.CallAudioRoute.EARPIECE -> CallAudioState.ROUTE_WIRED_OR_EARPIECE
       }
       @Suppress("DEPRECATION")
-      conn.setAudioRoute(route)
+      conn.setAudioRoute(telecomRoute)
     }
+  }
+
+  fun setSpeakerphone(callId: String?, speakerOn: Boolean) {
+    setAudioRoute(
+      callId = callId,
+      route = if (speakerOn) {
+        com.example.data.model.CallAudioRoute.SPEAKER
+      } else {
+        com.example.data.model.CallAudioRoute.EARPIECE
+      },
+    )
   }
 
   fun markCallActive(callId: String, isVideo: Boolean = false) {

@@ -19,8 +19,12 @@ object FeatureFlags {
   const val PRESENCE_LAST_ACTIVE = true
   const val PUSH_FCM_REMOTE = true
   const val AUDIO_VIDEO_CALLS = true
+  const val STORIES_24H = true
 
   // Phase 2+ seams (inert)
+  // Audio-with-photos and video stories will be enabled in a later update.
+  const val STORY_AUDIO_WITH_PHOTOS = false
+  const val STORY_VIDEO_STORIES = false
   const val VOICE_NOTES = false
   const val PHOTO_MESSAGES = false
   const val SCHEDULED_MESSAGES = false

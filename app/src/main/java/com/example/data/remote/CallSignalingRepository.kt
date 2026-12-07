@@ -51,6 +51,7 @@ interface CallSignalingService {
     type: CallType,
     offer: SessionDescriptionSignal,
   )
+  suspend fun publishOffer(callId: String, offer: SessionDescriptionSignal)
   suspend fun publishAnswer(callId: String, receiverId: String, answer: SessionDescriptionSignal)
   suspend fun pushIceCandidate(callId: String, isFromCaller: Boolean, candidate: IceCandidateSignal)
   suspend fun updateCallStatus(callId: String, receiverId: String?, status: CallStatus)
@@ -180,8 +181,9 @@ class RtdbCallSignalingRepository(
             Log.w(TAG, "observeIncomingCalls(RTDB) cancelled: ${error.code}")
             trySend(null)
             if (currentListener == this) currentListener = null
-            if (error.code == DatabaseError.PERMISSION_DENIED && retryAttempt < MAX_RETRIES) {
-              val backoff = RETRY_BASE_MS * (retryAttempt + 1)
+            val isPermDenied = error.code == DatabaseError.PERMISSION_DENIED
+            if (!isPermDenied || retryAttempt < MAX_RETRIES) {
+              val backoff = (RETRY_BASE_MS * (retryAttempt + 1)).coerceAtMost(MAX_RETRY_BACKOFF_MS)
               retryAttempt++
               retryJob?.cancel()
               retryJob = launch {
@@ -326,8 +328,9 @@ class RtdbCallSignalingRepository(
           override fun onCancelled(error: DatabaseError) {
             Log.w(TAG, "observeCallSession(RTDB) cancelled: ${error.code}")
             if (currentListener == this) currentListener = null
-            if (retryAttempt < MAX_RETRIES) {
-              val backoff = RETRY_BASE_MS * (retryAttempt + 1)
+            val isPermDenied = error.code == DatabaseError.PERMISSION_DENIED
+            if (!isPermDenied || retryAttempt < MAX_RETRIES) {
+              val backoff = (RETRY_BASE_MS * (retryAttempt + 1)).coerceAtMost(MAX_RETRY_BACKOFF_MS)
               retryAttempt++
               retryJob?.cancel()
               retryJob = launch {
@@ -613,6 +616,42 @@ class RtdbCallSignalingRepository(
     callTransports[callId] = CallTransport.FIRESTORE
   }
 
+  override suspend fun publishOffer(
+    callId: String,
+    offer: SessionDescriptionSignal,
+  ) {
+    val transport = callTransports[callId] ?: CallTransport.RTDB
+    if (transport == CallTransport.FIRESTORE) {
+      val fs = firestore ?: throw IllegalStateException("Firestore signaling is unavailable.")
+      val chatId = callChatIds[callId]
+        ?: throw IllegalStateException("Missing chat reference for call.")
+      val callDocRef = fs.collection(COL_CHATS).document(chatId).collection(PATH_CALLS).document(callId)
+      callDocRef.update(
+        mapOf(
+          "offer" to mapOf(
+            "type" to offer.type,
+            "sdp" to offer.sdp,
+          ),
+          "status" to CallStatus.CONNECTING.wire,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        ),
+      ).await()
+      return
+    }
+
+    val db = database ?: throw IllegalStateException("Realtime Database is unavailable.")
+    val callRef = db.getReference(PATH_CALLS).child(callId)
+    callRef.updateChildren(
+      mapOf(
+        "offer" to mapOf(
+          "type" to offer.type,
+          "sdp" to offer.sdp,
+        ),
+        "status" to CallStatus.CONNECTING.wire,
+      ),
+    ).await()
+  }
+
   override suspend fun publishAnswer(
     callId: String,
     receiverId: String,
@@ -821,6 +860,7 @@ class RtdbCallSignalingRepository(
     const val NODE_RECEIVER_CANDIDATES = "receiverCandidates"
     const val MAX_RETRIES = 4
     const val RETRY_BASE_MS = 1_500L
+    const val MAX_RETRY_BACKOFF_MS = 15_000L
     const val RTDB_CALL_WRITE_TIMEOUT_MS = 5_000L
     const val MAX_CANDIDATES_QUERY = 200L
   }

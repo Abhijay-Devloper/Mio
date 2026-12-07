@@ -9,6 +9,7 @@ import com.example.core.notifications.MioNotificationHelper
 import com.example.core.notifications.OkHttpPushNotificationRelay
 import com.example.core.notifications.PushNotificationRelay
 import com.example.data.model.ActiveCallUiState
+import com.example.data.model.CallAudioRoute
 import com.example.data.model.CallConnectionMode
 import com.example.data.model.CallStatus
 import com.example.data.model.CallType
@@ -30,9 +31,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.Camera2Enumerator
@@ -53,15 +54,17 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * Native Android WebRTC (RTCPeerConnection) service for 1-on-1 audio and video calls.
- * Attempts direct P2P via Google STUN first and automatically falls back to TURN relay
- * when configured, keeping all media peer-to-peer and RTDB strictly for signaling.
+ * Supports all-night calls via DataChannel NAT keepalives, automatic ICE restarts with TURN refresh
+ * across network transitions, IR proximity screen-off during earpiece voice calls, and automatic
+ * Bluetooth/hearing-device audio routing.
  */
 class WebRtcCallManager(
   context: Context,
@@ -72,6 +75,7 @@ class WebRtcCallManager(
   ),
   private val iceServerProvider: IceServerProvider = MeteredIceServerProvider(),
   private val audioController: CallAudioController = CallAudioController(context),
+  private val proximityController: CallProximityController = CallProximityController(context),
   private val pushRelay: PushNotificationRelay = OkHttpPushNotificationRelay(),
 ) {
 
@@ -94,10 +98,7 @@ class WebRtcCallManager(
   private var connectTimeoutJob: Job? = null
   private var disconnectGraceJob: Job? = null
   private var statsPollJob: Job? = null
-
-  fun clearCallErrorNotice() {
-    _callErrorNotice.value = null
-  }
+  private var keepaliveJob: Job? = null
 
   private var eglBase: EglBase? = null
   private var peerConnectionFactory: PeerConnectionFactory? = null
@@ -109,6 +110,7 @@ class WebRtcCallManager(
   private var remoteVideoTrack: VideoTrack? = null
   private var videoCapturer: CameraVideoCapturer? = null
   private var surfaceTextureHelper: SurfaceTextureHelper? = null
+  private var keepaliveDataChannel: DataChannel? = null
 
   private var remoteDescriptionSet = false
   private var callSessionReadyForCandidates = false
@@ -123,6 +125,52 @@ class WebRtcCallManager(
   private var isCurrentCaller: Boolean = false
   private var isEndingCall: Boolean = false
   private var wasCameraPausedByScreenLock: Boolean = false
+
+  private var wasEverConnected: Boolean = false
+  private var lastAppliedOfferSdp: String? = null
+  private var lastAppliedAnswerSdp: String? = null
+  private var lastIceRestartAtMs: Long = 0L
+  private var recoveryStartMs: Long = 0L
+  private var isIceRestartInFlight: Boolean = false
+  private var lastIceConnectionState: PeerConnection.IceConnectionState? = null
+
+  init {
+    scope.launch {
+      audioController.audioState.collect { audio ->
+        val current = _activeCall.value ?: return@collect
+        val updated = current.copy(
+          audioRoute = audio.activeRoute,
+          isSpeakerOn = audio.activeRoute == CallAudioRoute.SPEAKER,
+          isBluetoothAvailable = audio.isBluetoothAvailable,
+          bluetoothDeviceName = audio.bluetoothDeviceName,
+        )
+        if (updated != current) {
+          _activeCall.value = updated
+          TelecomCallBridge.setAudioRoute(updated.callId, audio.activeRoute)
+          updateProximitySensorState(updated)
+        }
+      }
+    }
+
+    scope.launch {
+      proximityController.isNearEar.collect { nearEar ->
+        val current = _activeCall.value ?: return@collect
+        if (current.isNearEar != nearEar) {
+          _activeCall.value = current.copy(isNearEar = nearEar)
+        }
+      }
+    }
+
+    scope.launch {
+      CallSessionHolder.isCallMinimized.collect {
+        updateProximitySensorState(_activeCall.value)
+      }
+    }
+  }
+
+  fun clearCallErrorNotice() {
+    _callErrorNotice.value = null
+  }
 
   fun startIncomingCallListener(myUid: String) {
     if (!MioConstants.SAFE_ID_REGEX.matches(myUid)) {
@@ -209,8 +257,9 @@ class WebRtcCallManager(
         peerName = updated.peerName,
         isVideo = updated.type == CallType.VIDEO && updated.isCameraEnabled,
       )
-      audioController.setSpeakerphone(updated.isSpeakerOn)
-      TelecomCallBridge.setSpeakerphone(updated.callId, updated.isSpeakerOn)
+      audioController.reapplyCurrentRoute()
+      TelecomCallBridge.setAudioRoute(updated.callId, updated.audioRoute)
+      updateProximitySensorState(updated)
     }
   }
 
@@ -237,8 +286,17 @@ class WebRtcCallManager(
   }
 
   fun onNetworkRestored() {
-    if (_activeCall.value == null || isEndingCall) return
+    val current = _activeCall.value
+    if (current == null || isEndingCall) return
     signaling.ensureOnline()
+    if (wasEverConnected && current.callId == currentCallId) {
+      val iceState = lastIceConnectionState
+      if (iceState != PeerConnection.IceConnectionState.CONNECTED &&
+        iceState != PeerConnection.IceConnectionState.COMPLETED
+      ) {
+        triggerIceRestart("network_restored")
+      }
+    }
   }
 
   fun startCall(
@@ -265,22 +323,26 @@ class WebRtcCallManager(
 
     val callId = UUID.randomUUID().toString().replace("-", "")
     val callType = if (isVideo) CallType.VIDEO else CallType.AUDIO
-    isCurrentCaller = true
-    currentCallId = callId
-    currentChatIdForCleanup = chatId
-    currentReceiverIdForCleanup = receiverId
-    currentPeerUidForPush = receiverId
-    isEndingCall = false
-    wasCameraPausedByScreenLock = false
-    remoteDescriptionSet = false
-    callSessionReadyForCandidates = false
-    pendingRemoteCandidates.clear()
-    pendingLocalCandidates.clear()
-    processedCandidateIds.clear()
+    resetSessionTracking(
+      callId = callId,
+      chatId = chatId,
+      receiverId = receiverId,
+      peerUidForPush = receiverId,
+      isCaller = true,
+    )
 
     val egl = ensureEglBase()
     val resolvedPeerName = receiverName.ifBlank { receiverUsername }
-    _activeCall.value = ActiveCallUiState(
+    val initialAudio = audioController.audioState.value
+    val initialRoute = if (initialAudio.isBluetoothAvailable) {
+      CallAudioRoute.BLUETOOTH
+    } else if (isVideo) {
+      CallAudioRoute.SPEAKER
+    } else {
+      CallAudioRoute.EARPIECE
+    }
+
+    val initialUiState = ActiveCallUiState(
       callId = callId,
       chatId = chatId,
       peerUid = receiverId,
@@ -290,10 +352,17 @@ class WebRtcCallManager(
       type = callType,
       status = CallStatus.CONNECTING,
       isCameraEnabled = isVideo,
-      isSpeakerOn = isVideo,
+      isSpeakerOn = initialRoute == CallAudioRoute.SPEAKER,
+      audioRoute = initialRoute,
+      isBluetoothAvailable = initialAudio.isBluetoothAvailable,
+      bluetoothDeviceName = initialAudio.bluetoothDeviceName,
+      isHardwareProximitySupported = proximityController.isHardwareProximityWakeLockSupported,
       isUsingFrontCamera = true,
       eglContext = egl.eglBaseContext,
     )
+    _activeCall.value = initialUiState
+    updateProximitySensorState(initialUiState)
+
     MioCallForegroundService.startOrUpdate(appContext, resolvedPeerName, isVideo)
     TelecomCallBridge.startOutgoingCall(appContext, callId, resolvedPeerName, isVideo)
 
@@ -310,13 +379,10 @@ class WebRtcCallManager(
           iceServers = iceServers,
         )
         peerConnection = pc
-        audioController.setSpeakerphone(isVideo)
-        TelecomCallBridge.setSpeakerphone(callId, isVideo)
+        audioController.reapplyCurrentRoute()
+        TelecomCallBridge.setAudioRoute(callId, audioController.audioState.value.activeRoute)
 
-        val offerConstraints = MediaConstraints().apply {
-          mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-          mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideo) "true" else "false"))
-        }
+        val offerConstraints = buildOfferConstraints(isVideo = isVideo, iceRestart = false)
         val offerSdp = pc.createOfferAwait(offerConstraints)
         pc.setLocalDescriptionAwait(offerSdp)
 
@@ -351,7 +417,7 @@ class WebRtcCallManager(
             state.copy(status = CallStatus.RINGING)
           } else state
         }
-        observeSignalingForCaller(callId, receiverId)
+        observeSignalingForCaller(callId)
         startRingTimeout(callId, receiverId)
       } catch (e: Exception) {
         Log.w(TAG, "Failed to start call: ${e.javaClass.simpleName}")
@@ -370,22 +436,27 @@ class WebRtcCallManager(
 
     val callId = invite.callId
     val isVideo = invite.type == CallType.VIDEO
-    isCurrentCaller = false
-    currentCallId = callId
-    currentChatIdForCleanup = invite.chatId
-    currentReceiverIdForCleanup = myUid
-    currentPeerUidForPush = invite.callerId
-    isEndingCall = false
-    wasCameraPausedByScreenLock = false
-    remoteDescriptionSet = false
+    resetSessionTracking(
+      callId = callId,
+      chatId = invite.chatId,
+      receiverId = myUid,
+      peerUidForPush = invite.callerId,
+      isCaller = false,
+    )
     callSessionReadyForCandidates = true
-    pendingRemoteCandidates.clear()
-    pendingLocalCandidates.clear()
-    processedCandidateIds.clear()
     signaling.registerIncomingCallContext(callId, invite.chatId, invite.transport)
 
     val egl = ensureEglBase()
-    _activeCall.value = ActiveCallUiState(
+    val initialAudio = audioController.audioState.value
+    val initialRoute = if (initialAudio.isBluetoothAvailable) {
+      CallAudioRoute.BLUETOOTH
+    } else if (isVideo) {
+      CallAudioRoute.SPEAKER
+    } else {
+      CallAudioRoute.EARPIECE
+    }
+
+    val initialUiState = ActiveCallUiState(
       callId = callId,
       chatId = invite.chatId,
       peerUid = invite.callerId,
@@ -395,10 +466,17 @@ class WebRtcCallManager(
       type = invite.type,
       status = CallStatus.CONNECTING,
       isCameraEnabled = isVideo,
-      isSpeakerOn = isVideo,
+      isSpeakerOn = initialRoute == CallAudioRoute.SPEAKER,
+      audioRoute = initialRoute,
+      isBluetoothAvailable = initialAudio.isBluetoothAvailable,
+      bluetoothDeviceName = initialAudio.bluetoothDeviceName,
+      isHardwareProximitySupported = proximityController.isHardwareProximityWakeLockSupported,
       isUsingFrontCamera = true,
       eglContext = egl.eglBaseContext,
     )
+    _activeCall.value = initialUiState
+    updateProximitySensorState(initialUiState)
+
     MioCallForegroundService.startOrUpdate(appContext, invite.callerName, isVideo)
     TelecomCallBridge.reportIncomingCall(appContext, callId, invite.callerName, isVideo)
 
@@ -417,8 +495,8 @@ class WebRtcCallManager(
           iceServers = iceServers,
         )
         peerConnection = pc
-        audioController.setSpeakerphone(isVideo)
-        TelecomCallBridge.setSpeakerphone(callId, isVideo)
+        audioController.reapplyCurrentRoute()
+        TelecomCallBridge.setAudioRoute(callId, audioController.audioState.value.activeRoute)
 
         observeSignalingForReceiver(callId, myUid)
         startConnectTimeout(callId)
@@ -495,21 +573,37 @@ class WebRtcCallManager(
     )
   }
 
+  fun setAudioRoute(route: CallAudioRoute) {
+    val current = _activeCall.value ?: return
+    if (current.type == CallType.VIDEO && route == CallAudioRoute.EARPIECE) {
+      audioController.setAudioRoute(CallAudioRoute.SPEAKER)
+      TelecomCallBridge.setAudioRoute(current.callId, CallAudioRoute.SPEAKER)
+      return
+    }
+    if (route == CallAudioRoute.BLUETOOTH && !current.isBluetoothAvailable) {
+      return
+    }
+    audioController.setAudioRoute(route)
+    TelecomCallBridge.setAudioRoute(current.callId, route)
+  }
+
   fun toggleSpeaker() {
     val current = _activeCall.value ?: return
     if (current.type == CallType.VIDEO) {
-      // Video calls default to loudspeaker and cannot switch to earpiece (WhatsApp behavior)
-      audioController.setSpeakerphone(true)
-      TelecomCallBridge.setSpeakerphone(current.callId, true)
-      if (!current.isSpeakerOn) {
-        _activeCall.value = current.copy(isSpeakerOn = true)
+      val nextRoute = if (current.isBluetoothAvailable && current.audioRoute != CallAudioRoute.BLUETOOTH) {
+        CallAudioRoute.BLUETOOTH
+      } else {
+        CallAudioRoute.SPEAKER
       }
+      setAudioRoute(nextRoute)
       return
     }
-    val nextSpeaker = !current.isSpeakerOn
-    audioController.setSpeakerphone(nextSpeaker)
-    TelecomCallBridge.setSpeakerphone(current.callId, nextSpeaker)
-    _activeCall.value = current.copy(isSpeakerOn = nextSpeaker)
+    val nextRoute = if (current.audioRoute == CallAudioRoute.SPEAKER) {
+      CallAudioRoute.EARPIECE
+    } else {
+      CallAudioRoute.SPEAKER
+    }
+    setAudioRoute(nextRoute)
   }
 
   fun endCall(reasonStatus: CallStatus = CallStatus.ENDED) {
@@ -525,11 +619,13 @@ class WebRtcCallManager(
     connectTimeoutJob?.cancel()
     disconnectGraceJob?.cancel()
     statsPollJob?.cancel()
+    keepaliveJob?.cancel()
     sessionWatchJob?.cancel()
     candidatesWatchJob?.cancel()
 
     val wasCaller = isCurrentCaller
     val wasConnected = _activeCall.value?.status == CallStatus.CONNECTED
+    proximityController.release()
     TelecomCallBridge.endCall(callId)
     releaseWebRtcResources()
     audioController.restore()
@@ -543,6 +639,13 @@ class WebRtcCallManager(
     currentPeerUidForPush = null
     remoteDescriptionSet = false
     callSessionReadyForCandidates = false
+    wasEverConnected = false
+    lastAppliedOfferSdp = null
+    lastAppliedAnswerSdp = null
+    lastIceRestartAtMs = 0L
+    recoveryStartMs = 0L
+    isIceRestartInFlight = false
+    lastIceConnectionState = null
     pendingRemoteCandidates.clear()
     pendingLocalCandidates.clear()
     processedCandidateIds.clear()
@@ -580,8 +683,44 @@ class WebRtcCallManager(
     }
   }
 
-  private fun observeSignalingForCaller(callId: String, receiverId: String) {
-    var answerApplied = false
+  private fun resetSessionTracking(
+    callId: String,
+    chatId: String,
+    receiverId: String,
+    peerUidForPush: String,
+    isCaller: Boolean,
+  ) {
+    isCurrentCaller = isCaller
+    currentCallId = callId
+    currentChatIdForCleanup = chatId
+    currentReceiverIdForCleanup = receiverId
+    currentPeerUidForPush = peerUidForPush
+    isEndingCall = false
+    wasCameraPausedByScreenLock = false
+    remoteDescriptionSet = false
+    callSessionReadyForCandidates = false
+    wasEverConnected = false
+    lastAppliedOfferSdp = null
+    lastAppliedAnswerSdp = null
+    lastIceRestartAtMs = 0L
+    recoveryStartMs = 0L
+    isIceRestartInFlight = false
+    lastIceConnectionState = null
+    pendingRemoteCandidates.clear()
+    pendingLocalCandidates.clear()
+    processedCandidateIds.clear()
+  }
+
+  private fun updateProximitySensorState(call: ActiveCallUiState?) {
+    val shouldActivate = call != null &&
+      !isEndingCall &&
+      call.type == CallType.AUDIO &&
+      call.audioRoute == CallAudioRoute.EARPIECE &&
+      !CallSessionHolder.isCallMinimized.value
+    proximityController.setActive(shouldActivate)
+  }
+
+  private fun observeSignalingForCaller(callId: String) {
     sessionWatchJob?.cancel()
     sessionWatchJob = scope.launch {
       signaling.observeCallSession(callId).collect { session ->
@@ -601,21 +740,28 @@ class WebRtcCallManager(
 
         if (session.status == CallStatus.CONNECTING) {
           ringTimeoutJob?.cancel()
-          _activeCall.value = _activeCall.value?.let { state ->
-            if (state.status == CallStatus.RINGING) state.copy(status = CallStatus.CONNECTING) else state
+          if (!wasEverConnected) {
+            _activeCall.value = _activeCall.value?.let { state ->
+              if (state.status == CallStatus.RINGING) state.copy(status = CallStatus.CONNECTING) else state
+            }
+            startConnectTimeout(callId)
+          } else {
+            // Peer requested mid-call ICE restart after network loss
+            triggerIceRestart("peer_requested_restart")
           }
-          startConnectTimeout(callId)
         }
 
         val answer = session.answer
         val pc = peerConnection
-        if (answer != null && !answerApplied && pc != null) {
-          answerApplied = true
+        if (answer != null && answer.sdp != lastAppliedAnswerSdp && pc != null) {
+          lastAppliedAnswerSdp = answer.sdp
           ringTimeoutJob?.cancel()
-          _activeCall.value = _activeCall.value?.let { state ->
-            if (state.status == CallStatus.RINGING) state.copy(status = CallStatus.CONNECTING) else state
+          if (!wasEverConnected) {
+            _activeCall.value = _activeCall.value?.let { state ->
+              if (state.status == CallStatus.RINGING) state.copy(status = CallStatus.CONNECTING) else state
+            }
+            startConnectTimeout(callId)
           }
-          startConnectTimeout(callId)
           try {
             val remoteDesc = SessionDescription(SessionDescription.Type.ANSWER, answer.sdp)
             pc.setRemoteDescriptionAwait(remoteDesc)
@@ -623,8 +769,10 @@ class WebRtcCallManager(
             flushPendingCandidates(pc)
           } catch (e: Exception) {
             Log.w(TAG, "Applying remote answer failed: ${e.javaClass.simpleName}")
-            _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
-            endCall(CallStatus.ENDED)
+            if (!wasEverConnected) {
+              _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
+              endCall(CallStatus.ENDED)
+            }
           }
         }
       }
@@ -639,7 +787,6 @@ class WebRtcCallManager(
   }
 
   private fun observeSignalingForReceiver(callId: String, myUid: String) {
-    var answerCreated = false
     sessionWatchJob?.cancel()
     sessionWatchJob = scope.launch {
       signaling.observeCallSession(callId).collect { session ->
@@ -659,23 +806,15 @@ class WebRtcCallManager(
 
         val offer = session.offer
         val pc = peerConnection
-        if (offer != null && !answerCreated && pc != null) {
-          answerCreated = true
+        if (offer != null && offer.sdp != lastAppliedOfferSdp && pc != null) {
+          lastAppliedOfferSdp = offer.sdp
           try {
             val remoteDesc = SessionDescription(SessionDescription.Type.OFFER, offer.sdp)
             pc.setRemoteDescriptionAwait(remoteDesc)
             remoteDescriptionSet = true
             flushPendingCandidates(pc)
 
-            val answerConstraints = MediaConstraints().apply {
-              mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-              mandatory.add(
-                MediaConstraints.KeyValuePair(
-                  "OfferToReceiveVideo",
-                  if (session.type == CallType.VIDEO) "true" else "false",
-                ),
-              )
-            }
+            val answerConstraints = buildAnswerConstraints(isVideo = session.type == CallType.VIDEO)
             val answerSdp = pc.createAnswerAwait(answerConstraints)
             pc.setLocalDescriptionAwait(answerSdp)
             signaling.publishAnswer(
@@ -686,14 +825,18 @@ class WebRtcCallManager(
                 sdp = answerSdp.description,
               ),
             )
-            signaling.armDisconnectCleanup(callId, myUid)
-            _activeCall.value = _activeCall.value?.let { state ->
-              if (state.status != CallStatus.CONNECTED) state.copy(status = CallStatus.CONNECTING) else state
+            if (!wasEverConnected) {
+              signaling.armDisconnectCleanup(callId, myUid)
+              _activeCall.value = _activeCall.value?.let { state ->
+                if (state.status != CallStatus.CONNECTED) state.copy(status = CallStatus.CONNECTING) else state
+              }
             }
           } catch (e: Exception) {
             Log.w(TAG, "Answer negotiation failed: ${e.javaClass.simpleName}")
-            _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
-            endCall(CallStatus.ENDED)
+            if (!wasEverConnected) {
+              _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
+              endCall(CallStatus.ENDED)
+            }
           }
         }
       }
@@ -737,6 +880,35 @@ class WebRtcCallManager(
     }
   }
 
+  private fun buildRtcConfiguration(
+    iceServers: List<PeerConnection.IceServer>,
+  ): PeerConnection.RTCConfiguration {
+    return PeerConnection.RTCConfiguration(iceServers).apply {
+      sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+      iceTransportsType = PeerConnection.IceTransportsType.ALL
+      continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+      iceBackupCandidatePairPingInterval = ICE_BACKUP_PING_INTERVAL_MS
+      iceConnectionReceivingTimeout = ICE_RECEIVING_TIMEOUT_MS
+    }
+  }
+
+  private fun buildOfferConstraints(isVideo: Boolean, iceRestart: Boolean): MediaConstraints {
+    return MediaConstraints().apply {
+      mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+      mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideo) "true" else "false"))
+      if (iceRestart) {
+        mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+      }
+    }
+  }
+
+  private fun buildAnswerConstraints(isVideo: Boolean): MediaConstraints {
+    return MediaConstraints().apply {
+      mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+      mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideo) "true" else "false"))
+    }
+  }
+
   private fun createPeerConnectionAndTracks(
     callId: String,
     isCaller: Boolean,
@@ -745,42 +917,33 @@ class WebRtcCallManager(
   ): PeerConnection {
     val factory = ensurePeerConnectionFactory()
     val egl = ensureEglBase()
-
-    val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
-      sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-      iceTransportsType = PeerConnection.IceTransportsType.ALL
-      continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-    }
+    val rtcConfig = buildRtcConfiguration(iceServers)
 
     val observer = object : PeerConnection.Observer {
       override fun onSignalingChange(newState: PeerConnection.SignalingState?) = Unit
 
       override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
         scope.launch {
+          if (isEndingCall || currentCallId != callId) return@launch
+          lastIceConnectionState = newState
           when (newState) {
             PeerConnection.IceConnectionState.CONNECTED,
             PeerConnection.IceConnectionState.COMPLETED -> {
               markPeerConnected(callId, peerConnection)
             }
             PeerConnection.IceConnectionState.DISCONNECTED -> {
-              disconnectGraceJob?.cancel()
-              disconnectGraceJob = scope.launch {
-                delay(MioConstants.CALL_DISCONNECT_GRACE_MS)
-                if (!isEndingCall && currentCallId == callId) {
-                  endCall(CallStatus.ENDED)
-                }
-              }
+              scheduleDisconnectRecovery(callId, reason = "ice_disconnected", immediateRestart = false)
             }
-            PeerConnection.IceConnectionState.FAILED,
-            PeerConnection.IceConnectionState.CLOSED -> {
-              if (!isEndingCall && currentCallId == callId) {
-                if (newState == PeerConnection.IceConnectionState.FAILED &&
-                  _activeCall.value?.status != CallStatus.CONNECTED
-                ) {
-                  _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
-                }
+            PeerConnection.IceConnectionState.FAILED -> {
+              if (wasEverConnected) {
+                scheduleDisconnectRecovery(callId, reason = "ice_failed", immediateRestart = true)
+              } else {
+                _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
                 endCall(CallStatus.ENDED)
               }
+            }
+            PeerConnection.IceConnectionState.CLOSED -> {
+              endCall(CallStatus.ENDED)
             }
             else -> Unit
           }
@@ -789,30 +952,24 @@ class WebRtcCallManager(
 
       override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
         scope.launch {
+          if (isEndingCall || currentCallId != callId) return@launch
           when (newState) {
             PeerConnection.PeerConnectionState.CONNECTED -> {
               markPeerConnected(callId, peerConnection)
             }
             PeerConnection.PeerConnectionState.DISCONNECTED -> {
-              if (disconnectGraceJob?.isActive != true) {
-                disconnectGraceJob = scope.launch {
-                  delay(MioConstants.CALL_DISCONNECT_GRACE_MS)
-                  if (!isEndingCall && currentCallId == callId) {
-                    endCall(CallStatus.ENDED)
-                  }
-                }
-              }
+              scheduleDisconnectRecovery(callId, reason = "pc_disconnected", immediateRestart = false)
             }
-            PeerConnection.PeerConnectionState.FAILED,
-            PeerConnection.PeerConnectionState.CLOSED -> {
-              if (!isEndingCall && currentCallId == callId) {
-                if (newState == PeerConnection.PeerConnectionState.FAILED &&
-                  _activeCall.value?.status != CallStatus.CONNECTED
-                ) {
-                  _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
-                }
+            PeerConnection.PeerConnectionState.FAILED -> {
+              if (wasEverConnected) {
+                scheduleDisconnectRecovery(callId, reason = "pc_failed", immediateRestart = true)
+              } else {
+                _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
                 endCall(CallStatus.ENDED)
               }
+            }
+            PeerConnection.PeerConnectionState.CLOSED -> {
+              endCall(CallStatus.ENDED)
             }
             else -> Unit
           }
@@ -846,7 +1003,13 @@ class WebRtcCallManager(
       override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
       override fun onAddStream(stream: MediaStream?) = Unit
       override fun onRemoveStream(stream: MediaStream?) = Unit
-      override fun onDataChannel(dataChannel: DataChannel?) = Unit
+
+      override fun onDataChannel(dataChannel: DataChannel?) {
+        if (dataChannel?.label() == KEEPALIVE_CHANNEL_LABEL) {
+          keepaliveDataChannel = dataChannel
+        }
+      }
+
       override fun onRenegotiationNeeded() = Unit
 
       override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
@@ -884,6 +1047,16 @@ class WebRtcCallManager(
     localAudioTrack = audioTrack
     pc.addTrack(audioTrack, listOf(STREAM_ID))
 
+    if (isCaller) {
+      val dcInit = DataChannel.Init().apply {
+        ordered = false
+        maxRetransmits = 0
+      }
+      keepaliveDataChannel = runCatching {
+        pc.createDataChannel(KEEPALIVE_CHANNEL_LABEL, dcInit)
+      }.getOrNull()
+    }
+
     if (isVideo) {
       val capturer = createCameraCapturer()
       if (capturer != null) {
@@ -906,6 +1079,97 @@ class WebRtcCallManager(
     return pc
   }
 
+  private fun scheduleDisconnectRecovery(
+    callId: String,
+    reason: String,
+    immediateRestart: Boolean,
+  ) {
+    if (isEndingCall || currentCallId != callId) return
+    if (recoveryStartMs == 0L) {
+      recoveryStartMs = System.currentTimeMillis()
+    }
+    _activeCall.value = _activeCall.value?.let { state ->
+      if (!state.isReconnecting) state.copy(isReconnecting = true) else state
+    }
+    if (disconnectGraceJob?.isActive == true) {
+      if (immediateRestart) {
+        triggerIceRestart(reason)
+      }
+      return
+    }
+
+    disconnectGraceJob = scope.launch {
+      if (!immediateRestart) {
+        delay(MioConstants.CALL_ICE_RESTART_DEBOUNCE_MS)
+      }
+      while (isActive && !isEndingCall && currentCallId == callId) {
+        val iceState = lastIceConnectionState
+        if (iceState == PeerConnection.IceConnectionState.CONNECTED ||
+          iceState == PeerConnection.IceConnectionState.COMPLETED
+        ) {
+          recoveryStartMs = 0L
+          _activeCall.value = _activeCall.value?.copy(isReconnecting = false)
+          break
+        }
+        triggerIceRestart(reason)
+        delay(MioConstants.CALL_ICE_RESTART_COOLDOWN_MS)
+        val elapsed = System.currentTimeMillis() - recoveryStartMs
+        if (elapsed >= MioConstants.CALL_MAX_RECOVERY_WINDOW_MS) {
+          Log.w(TAG, "Call recovery window exhausted ($reason); ending call")
+          endCall(CallStatus.ENDED)
+          break
+        }
+      }
+    }
+  }
+
+  private fun triggerIceRestart(reason: String) {
+    val callId = currentCallId ?: return
+    val pc = peerConnection ?: return
+    val current = _activeCall.value ?: return
+    if (isEndingCall || isIceRestartInFlight) return
+    val now = System.currentTimeMillis()
+    if ((now - lastIceRestartAtMs) < MioConstants.CALL_ICE_RESTART_COOLDOWN_MS) return
+
+    lastIceRestartAtMs = now
+    isIceRestartInFlight = true
+    _activeCall.value = current.copy(isReconnecting = true)
+
+    scope.launch {
+      try {
+        Log.i(TAG, "Triggering ICE restart ($reason)")
+        signaling.ensureOnline()
+        val freshServers = iceServerProvider.buildIceServers()
+        if (isEndingCall || currentCallId != callId || peerConnection !== pc) return@launch
+        runCatching { pc.setConfiguration(buildRtcConfiguration(freshServers)) }
+        runCatching { pc.restartIce() }
+
+        if (isCurrentCaller) {
+          val constraints = buildOfferConstraints(
+            isVideo = current.type == CallType.VIDEO,
+            iceRestart = true,
+          )
+          val offerSdp = pc.createOfferAwait(constraints)
+          pc.setLocalDescriptionAwait(offerSdp)
+          signaling.publishOffer(
+            callId = callId,
+            offer = SessionDescriptionSignal(
+              type = offerSdp.type.canonicalForm(),
+              sdp = offerSdp.description,
+            ),
+          )
+        } else {
+          // Signal caller via call status so caller creates a fresh ICE-restart offer
+          signaling.updateCallStatus(callId, currentReceiverIdForCleanup, CallStatus.CONNECTING)
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "ICE restart attempt ($reason) failed: ${e.javaClass.simpleName}")
+      } finally {
+        isIceRestartInFlight = false
+      }
+    }
+  }
+
   private fun createCameraCapturer(): CameraVideoCapturer? {
     val enumerator = Camera2Enumerator(appContext)
     val names = enumerator.deviceNames
@@ -919,25 +1183,31 @@ class WebRtcCallManager(
     ringTimeoutJob?.cancel()
     connectTimeoutJob?.cancel()
     disconnectGraceJob?.cancel()
+    recoveryStartMs = 0L
+
     val current = _activeCall.value ?: return
-    val wasAlreadyConnected = current.status == CallStatus.CONNECTED
-    val desiredSpeaker = if (current.type == CallType.VIDEO) true else current.isSpeakerOn
+    val wasAlreadyConnected = wasEverConnected
+    wasEverConnected = true
+
     val updated = current.copy(
       status = CallStatus.CONNECTED,
-      isSpeakerOn = desiredSpeaker,
+      isReconnecting = false,
       connectedAtMs = if (current.connectedAtMs == 0L) System.currentTimeMillis() else current.connectedAtMs,
     )
     _activeCall.value = updated
-    audioController.setSpeakerphone(desiredSpeaker)
+    audioController.reapplyCurrentRoute()
     MioCallForegroundService.startOrUpdate(
       context = appContext,
       peerName = updated.peerName,
       isVideo = updated.type == CallType.VIDEO && updated.isCameraEnabled,
     )
     TelecomCallBridge.markCallActive(callId, updated.type == CallType.VIDEO)
-    TelecomCallBridge.setSpeakerphone(callId, desiredSpeaker)
+    TelecomCallBridge.setAudioRoute(callId, updated.audioRoute)
+    updateProximitySensorState(updated)
+
     if (pc != null) {
       startConnectionStatsPolling(callId, pc)
+      startKeepaliveLoop(callId, pc)
     }
     if (!wasAlreadyConnected) {
       scope.launch {
@@ -945,6 +1215,27 @@ class WebRtcCallManager(
         // during overnight calls never falsely terminate the active WebRTC call.
         signaling.disarmDisconnectCleanup(callId, currentReceiverIdForCleanup)
         signaling.updateCallStatus(callId, currentReceiverIdForCleanup, CallStatus.CONNECTED)
+      }
+    } else {
+      // Restore CONNECTED signaling status after an ICE restart
+      scope.launch {
+        signaling.updateCallStatus(callId, currentReceiverIdForCleanup, CallStatus.CONNECTED)
+      }
+    }
+  }
+
+  private fun startKeepaliveLoop(callId: String, pc: PeerConnection) {
+    if (keepaliveJob?.isActive == true) return
+    keepaliveJob = scope.launch {
+      while (isActive && !isEndingCall && peerConnection === pc && currentCallId == callId) {
+        delay(MioConstants.CALL_KEEPALIVE_INTERVAL_MS)
+        val dc = keepaliveDataChannel
+        if (dc != null && dc.state() == DataChannel.State.OPEN) {
+          runCatching {
+            val payload = ByteBuffer.wrap("ping".toByteArray(StandardCharsets.UTF_8))
+            dc.send(DataChannel.Buffer(payload, false))
+          }
+        }
       }
     }
   }
@@ -966,7 +1257,7 @@ class WebRtcCallManager(
     connectTimeoutJob = scope.launch {
       delay(MioConstants.CALL_CONNECT_TIMEOUT_MS)
       val current = _activeCall.value
-      if (!isEndingCall && current != null && current.callId == callId && current.status != CallStatus.CONNECTED) {
+      if (!isEndingCall && current != null && current.callId == callId && !wasEverConnected) {
         Log.w(TAG, "Call ICE connect timeout reached")
         _callErrorNotice.value = MioCopy.CALL_CONNECTION_FAILED
         endCall(CallStatus.ENDED)
@@ -975,7 +1266,7 @@ class WebRtcCallManager(
   }
 
   private fun startConnectionStatsPolling(callId: String, pc: PeerConnection) {
-    statsPollJob?.cancel()
+    if (statsPollJob?.isActive == true) return
     statsPollJob = scope.launch {
       var lastTrafficSignature = -1L
       var stalledPolls = 0
@@ -1009,21 +1300,30 @@ class WebRtcCallManager(
             }
 
             if (_activeCall.value?.status == CallStatus.CONNECTED) {
+              val iceHealthy = lastIceConnectionState == PeerConnection.IceConnectionState.CONNECTED ||
+                lastIceConnectionState == PeerConnection.IceConnectionState.COMPLETED
               if (trafficSignature > 0L) {
                 if (!sawTraffic || trafficSignature > lastTrafficSignature) {
                   sawTraffic = true
                   lastTrafficSignature = trafficSignature
                   stalledPolls = 0
-                } else {
+                } else if (!iceHealthy) {
                   stalledPolls++
-                  if (stalledPolls >= MioConstants.CALL_MEDIA_STALL_POLLS) {
-                    Log.w(TAG, "Call RTP & ICE checks stalled; ending ghost call")
+                  if (stalledPolls == STALL_RESTART_POLL_THRESHOLD) {
+                    triggerIceRestart("media_stall")
+                  } else if (stalledPolls >= MioConstants.CALL_MEDIA_STALL_POLLS) {
+                    Log.w(TAG, "Call RTP & ICE checks stalled after recovery attempts; ending ghost call")
                     endCall(CallStatus.ENDED)
                   }
+                } else {
+                  // ICE is healthy (e.g. quiet/muted night call); do not kill active call
+                  stalledPolls = 0
                 }
-              } else if (activePair == null && sawTraffic) {
+              } else if (activePair == null && sawTraffic && !iceHealthy) {
                 stalledPolls++
-                if (stalledPolls >= MioConstants.CALL_MEDIA_STALL_POLLS) {
+                if (stalledPolls == STALL_RESTART_POLL_THRESHOLD) {
+                  triggerIceRestart("candidate_pair_lost")
+                } else if (stalledPolls >= MioConstants.CALL_MEDIA_STALL_POLLS) {
                   Log.w(TAG, "Active candidate pair lost; ending ghost call")
                   endCall(CallStatus.ENDED)
                 }
@@ -1082,6 +1382,10 @@ class WebRtcCallManager(
   }
 
   private fun releaseWebRtcResources() {
+    runCatching { keepaliveDataChannel?.close() }
+    runCatching { keepaliveDataChannel?.dispose() }
+    keepaliveDataChannel = null
+
     runCatching { videoCapturer?.stopCapture() }
     runCatching { videoCapturer?.dispose() }
     videoCapturer = null
@@ -1114,6 +1418,7 @@ class WebRtcCallManager(
     watchedIncomingUid = null
     incomingWatchJob?.cancel()
     endCall(CallStatus.ENDED)
+    proximityController.release()
     runCatching { peerConnectionFactory?.dispose() }
     peerConnectionFactory = null
     runCatching { eglBase?.release() }
@@ -1193,11 +1498,15 @@ class WebRtcCallManager(
   private companion object {
     const val TAG = "MioWebRtc"
     const val STREAM_ID = "mio_stream"
+    const val KEEPALIVE_CHANNEL_LABEL = "mio_keepalive"
     const val LOCAL_AUDIO_TRACK_ID = "mio_audio_0"
     const val LOCAL_VIDEO_TRACK_ID = "mio_video_0"
     const val VIDEO_WIDTH = 720
     const val VIDEO_HEIGHT = 1280
     const val VIDEO_FPS = 30
     const val CLEANUP_DELAY_MS = 1_200L
+    const val ICE_BACKUP_PING_INTERVAL_MS = 5_000
+    const val ICE_RECEIVING_TIMEOUT_MS = 15_000
+    const val STALL_RESTART_POLL_THRESHOLD = 10
   }
 }

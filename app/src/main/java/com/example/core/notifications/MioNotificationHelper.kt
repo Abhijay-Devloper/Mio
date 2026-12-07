@@ -317,6 +317,14 @@ object MioNotificationHelper {
     }
   }
 
+  fun cancelMessageNotification(context: Context, chatId: String) {
+    if (!MioConstants.SAFE_ID_REGEX.matches(chatId)) return
+    val notificationId = MESSAGE_NOTIFICATION_ID_BASE + (chatId.hashCode() and 0x0FFF)
+    runCatching {
+      NotificationManagerCompat.from(context.applicationContext).cancel(notificationId)
+    }
+  }
+
   @SuppressLint("MissingPermission")
   fun showTestPushNotification(context: Context) {
     val appCtx = context.applicationContext

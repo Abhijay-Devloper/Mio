@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
@@ -51,12 +52,16 @@ data class MioUserSettings(
   val notificationsEnabled: Boolean = true,
   val callNotificationsEnabled: Boolean = true,
   val pendingFcmToken: String = "",
+  // Stories
+  val saveToGalleryDefault: Boolean = true,
 )
 
 interface UserSettingsStore {
   val settings: Flow<MioUserSettings>
   fun observeClearedChatTimestamps(uid: String): Flow<Map<String, Long>> = flowOf(emptyMap())
+  suspend fun getChatClearedAt(uid: String, chatId: String): Long = 0L
   suspend fun setChatClearedAt(uid: String, chatId: String, timestampMs: Long) {}
+  suspend fun advanceChatClearedAt(uid: String, chatId: String, minTimestampMs: Long) {}
 }
 
 class MioPreferences(private val context: Context) : UserSettingsStore {
@@ -94,6 +99,7 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
   private val notificationsEnabledKey = booleanPreferencesKey("notif_enabled")
   private val callNotificationsEnabledKey = booleanPreferencesKey("notif_calls_enabled")
   private val pendingFcmTokenKey = stringPreferencesKey("notif_pending_fcm_token")
+  private val saveToGalleryDefaultKey = booleanPreferencesKey("stories_save_to_gallery_default")
 
   private fun clearedChatsKey(uid: String) = stringPreferencesKey("chat_cleared_map_$uid")
 
@@ -127,6 +133,7 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
       notificationsEnabled = prefs[notificationsEnabledKey] ?: true,
       callNotificationsEnabled = prefs[callNotificationsEnabledKey] ?: true,
       pendingFcmToken = prefs[pendingFcmTokenKey] ?: "",
+      saveToGalleryDefault = prefs[saveToGalleryDefaultKey] ?: true,
     )
   }
 
@@ -151,6 +158,11 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
     }
   }
 
+  override suspend fun getChatClearedAt(uid: String, chatId: String): Long {
+    if (uid.isBlank() || chatId.isBlank()) return 0L
+    return observeClearedChatTimestamps(uid).first()[chatId] ?: 0L
+  }
+
   override suspend fun setChatClearedAt(uid: String, chatId: String, timestampMs: Long) {
     if (uid.isBlank() || chatId.isBlank()) return
     val key = clearedChatsKey(uid)
@@ -170,6 +182,22 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
       } else {
         prefs[key] = obj.toString()
       }
+    }
+  }
+
+  override suspend fun advanceChatClearedAt(uid: String, chatId: String, minTimestampMs: Long) {
+    if (uid.isBlank() || chatId.isBlank()) return
+    val key = clearedChatsKey(uid)
+    context.settingsDataStore.edit { prefs ->
+      val obj = try {
+        prefs[key]?.let { JSONObject(it) } ?: JSONObject()
+      } catch (_: Exception) {
+        JSONObject()
+      }
+      val existing = obj.optLong(chatId, 0L)
+      val next = maxOf(existing, minTimestampMs, 1L)
+      obj.put(chatId, next)
+      prefs[key] = obj.toString()
     }
   }
 
@@ -302,5 +330,9 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
       val clean = token.trim()
       if (clean.isEmpty()) prefs.remove(pendingFcmTokenKey) else prefs[pendingFcmTokenKey] = clean
     }
+  }
+
+  suspend fun setSaveToGalleryDefault(enabled: Boolean) {
+    context.settingsDataStore.edit { it[saveToGalleryDefaultKey] = enabled }
   }
 }

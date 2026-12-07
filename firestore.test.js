@@ -1,10 +1,13 @@
+import { createRequire } from "node:module";
+import { test, before, after, beforeEach } from "node:test";
+import fs from "node:fs";
+
+const require = createRequire(import.meta.url);
 const {
   initializeTestEnvironment,
   assertFails,
   assertSucceeds,
 } = require("@firebase/rules-unit-testing");
-const { test, before, after, beforeEach } = require("node:test");
-const fs = require("node:fs");
 
 let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
@@ -144,6 +147,18 @@ test("Private user profile: owner-only access, 18+ required, no cross-user read"
   );
 
   await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).get());
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      avatarUrl: "https://res.cloudinary.com/mmx0gyph/image/upload/v1/avatar_alice.jpg",
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      avatarUrl: "http://insecure.example.com/avatar.jpg",
+      updatedAt: pastDate(),
+    })
+  );
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
       fcmToken: "sample_fcm_token_value_12345",
@@ -537,3 +552,331 @@ test("Abuse report: participant can create once, non-participant denied, immutab
   await assertFails(aliceDb.collection("reports").doc("rep_1").update({ reason: "spam" }));
   await assertFails(aliceDb.collection("reports").doc("rep_1").delete());
 });
+
+test("Public profiles: exact get by UID allowed when unblocked, no list, owner-only write", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = pastDate();
+
+  await assertSucceeds(
+    aliceDb.collection("publicProfiles").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      username: "alice_m",
+      displayName: "Alice",
+      bio: "Soft evening light",
+      avatarUrl: "https://res.cloudinary.com/mmx0gyph/image/upload/v1/avatar_alice.jpg",
+      publicKey: "alice_pub_key_base64_1234567890",
+      connectionsCount: 2,
+      mipActive: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Ghost field must fail
+  await assertFails(
+    bobDb.collection("publicProfiles").doc(BOB_UID).set({
+      uid: BOB_UID,
+      username: "bob_m",
+      displayName: "Bob",
+      publicKey: "bob_pub_key_base64_1234567890",
+      isAdmin: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Exact single-doc get works for signed-in Bob; unauthenticated or list fails
+  await assertSucceeds(bobDb.collection("publicProfiles").doc(ALICE_UID).get());
+  await assertFails(unauthDb.collection("publicProfiles").doc(ALICE_UID).get());
+  await assertFails(bobDb.collection("publicProfiles").get());
+
+  // Non-owner cannot overwrite or delete
+  await assertFails(
+    bobDb.collection("publicProfiles").doc(ALICE_UID).update({
+      displayName: "Hijacked",
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(bobDb.collection("publicProfiles").doc(ALICE_UID).delete());
+
+  // If Alice blocks Bob, Bob can no longer get Alice's public profile
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("blocks").doc(BOB_UID).set({
+      blockedUid: BOB_UID,
+      blockedUsername: "bob_m",
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(bobDb.collection("publicProfiles").doc(ALICE_UID).get());
+});
+
+test("Moments: owner create/delete with Cloudinary URL, scoped query read for others, unfiltered list denied", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = pastDate();
+
+  await assertSucceeds(
+    aliceDb.collection("moments").doc("mom_1").set({
+      authorUid: ALICE_UID,
+      authorUsername: "alice_m",
+      authorDisplayName: "Alice",
+      authorAvatarUrl: "https://res.cloudinary.com/mmx0gyph/image/upload/v1/avatar_alice.jpg",
+      imageUrl: "https://res.cloudinary.com/mmx0gyph/image/upload/v1/mom_1.jpg",
+      caption: "Coffee on the balcony",
+      visibility: "public",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Non-HTTPS imageUrl fails
+  await assertFails(
+    aliceDb.collection("moments").doc("mom_http").set({
+      authorUid: ALICE_UID,
+      authorUsername: "alice_m",
+      authorDisplayName: "Alice",
+      imageUrl: "http://res.cloudinary.com/mmx0gyph/image/upload/v1/mom_http.jpg",
+      caption: "Insecure",
+      visibility: "public",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Spoofed authorUid fails
+  await assertFails(
+    bobDb.collection("moments").doc("mom_spoof").set({
+      authorUid: ALICE_UID,
+      authorUsername: "alice_m",
+      authorDisplayName: "Alice",
+      imageUrl: "https://res.cloudinary.com/mmx0gyph/image/upload/v1/spoof.jpg",
+      visibility: "public",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Unauthenticated or unfiltered list fails; private profile hides moments from non-friends
+  await assertFails(unauthDb.collection("moments").where("authorUid", "==", ALICE_UID).where("visibility", "==", "public").get());
+  await assertFails(bobDb.collection("moments").get());
+  await assertSucceeds(
+    aliceDb.collection("publicProfiles").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      username: "alice_m",
+      displayName: "Alice",
+      publicKey: "alice_pub_key_base64_1234567890",
+      isPrivate: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(bobDb.collection("moments").where("authorUid", "==", ALICE_UID).get());
+  await assertSucceeds(
+    aliceDb.collection("publicProfiles").doc(ALICE_UID).update({
+      isPrivate: false,
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Properly scoped query for public moments succeeds
+  const bobView = await assertSucceeds(
+    bobDb.collection("moments").where("authorUid", "==", ALICE_UID).where("visibility", "==", "public").get()
+  );
+  if (bobView.size !== 1) {
+    throw new Error("Expected Bob to see Alice's public moment");
+  }
+
+  // Owner query by authorUid alone also succeeds
+  const aliceView = await assertSucceeds(
+    aliceDb.collection("moments").where("authorUid", "==", ALICE_UID).get()
+  );
+  if (aliceView.size !== 1) {
+    throw new Error("Expected Alice to see her own moment");
+  }
+
+  // Non-owner cannot delete or edit
+  await assertFails(bobDb.collection("moments").doc("mom_1").delete());
+  await assertFails(bobDb.collection("moments").doc("mom_1").update({ caption: "Edited", updatedAt: pastDate() }));
+
+  // Owner can delete
+  await assertSucceeds(aliceDb.collection("moments").doc("mom_1").delete());
+});
+
+test("Stories: public/private visibility, block enforcement, single-UID like toggles, owner delete", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const now = pastDate(5000);
+  const exp = futureDate(86400000);
+
+  // Set Alice's profile to Private and Bob as an accepted friend
+  await seedAcceptedChat();
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      username: "alice_m",
+      displayName: "Alice",
+      publicKey: "alice_pub_key_base64_1234567890",
+      ageConfirmed: true,
+      ageConfirmedAt: now,
+      isPrivate: true,
+      saveToGalleryDefault: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("publicProfiles").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      username: "alice_m",
+      displayName: "Alice",
+      publicKey: "alice_pub_key_base64_1234567890",
+      isPrivate: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Creating a story with pre-populated likes or http URL must fail
+  await assertFails(
+    aliceDb.collection("stories").doc("story_bad_likes").set({
+      ownerUid: ALICE_UID,
+      ownerUsername: "alice_m",
+      ownerDisplayName: "Alice",
+      imageUrl: "https://res.cloudinary.com/mmx0gyph/image/upload/v1/story1.webp",
+      cloudinaryPublicId: "mio/story_bad_likes",
+      likes: [ALICE_UID],
+      createdAt: now,
+      expiresAt: exp,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("stories").doc("story_http").set({
+      ownerUid: ALICE_UID,
+      ownerUsername: "alice_m",
+      ownerDisplayName: "Alice",
+      imageUrl: "http://res.cloudinary.com/mmx0gyph/image/upload/v1/story1.webp",
+      cloudinaryPublicId: "mio/story_http",
+      likes: [],
+      createdAt: now,
+      expiresAt: exp,
+      updatedAt: now,
+    })
+  );
+
+  // Valid story create succeeds
+  await assertSucceeds(
+    aliceDb.collection("stories").doc("story_1").set({
+      ownerUid: ALICE_UID,
+      ownerUsername: "alice_m",
+      ownerDisplayName: "Alice",
+      imageUrl: "https://res.cloudinary.com/mmx0gyph/image/upload/v1/story1.webp",
+      cloudinaryPublicId: "mio/story_1",
+      likes: [],
+      createdAt: now,
+      expiresAt: exp,
+      updatedAt: now,
+    })
+  );
+
+  // Unauthenticated or non-friend Eve cannot read private account's story
+  await assertFails(unauthDb.collection("stories").doc("story_1").get());
+  await assertFails(eveDb.collection("stories").doc("story_1").get());
+  await assertFails(eveDb.collection("stories").where("ownerUid", "==", ALICE_UID).get());
+  // Unfiltered list is also denied
+  await assertFails(bobDb.collection("stories").get());
+
+  // Accepted friend Bob CAN read Alice's private-account story
+  const bobStorySnap = await assertSucceeds(
+    bobDb.collection("stories").where("ownerUid", "==", ALICE_UID).get()
+  );
+  if (bobStorySnap.size !== 1) {
+    throw new Error("Expected accepted friend Bob to read Alice's private story");
+  }
+
+  // Bob likes Alice's story once; duplicate like or spoofing another UID fails
+  await assertSucceeds(
+    bobDb.collection("stories").doc("story_1").update({
+      likes: [BOB_UID],
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertFails(
+    bobDb.collection("stories").doc("story_1").update({
+      likes: [BOB_UID, BOB_UID],
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertFails(
+    eveDb.collection("stories").doc("story_1").update({
+      likes: [BOB_UID, EVE_UID],
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Bob unlikes Alice's story cleanly
+  await assertSucceeds(
+    bobDb.collection("stories").doc("story_1").update({
+      likes: [],
+      updatedAt: pastDate(400),
+    })
+  );
+
+  // If Alice blocks Bob, Bob immediately loses story read & like access
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("blocks").doc(BOB_UID).set({
+      blockedUid: BOB_UID,
+      blockedUsername: "bob_m",
+      createdAt: pastDate(300),
+    })
+  );
+  await assertFails(bobDb.collection("stories").doc("story_1").get());
+  await assertFails(bobDb.collection("stories").where("ownerUid", "==", ALICE_UID).get());
+  await assertFails(
+    bobDb.collection("stories").doc("story_1").update({
+      likes: [BOB_UID],
+      updatedAt: pastDate(200),
+    })
+  );
+
+  // Non-owner cannot delete; owner can delete
+  await assertFails(bobDb.collection("stories").doc("story_1").delete());
+  await assertFails(eveDb.collection("stories").doc("story_1").delete());
+  await assertSucceeds(aliceDb.collection("stories").doc("story_1").delete());
+
+  // Public account story: unblocked non-friend Eve can read & like, blocked Eve cannot
+  await assertSucceeds(
+    aliceDb.collection("publicProfiles").doc(ALICE_UID).update({
+      isPrivate: false,
+      updatedAt: pastDate(150),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("stories").doc("story_public").set({
+      ownerUid: ALICE_UID,
+      ownerUsername: "alice_m",
+      ownerDisplayName: "Alice",
+      imageUrl: "https://res.cloudinary.com/mmx0gyph/image/upload/v1/story_pub.webp",
+      cloudinaryPublicId: "mio/story_pub",
+      likes: [],
+      createdAt: now,
+      expiresAt: exp,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(eveDb.collection("stories").where("ownerUid", "==", ALICE_UID).get());
+  await assertSucceeds(
+    eveDb.collection("stories").doc("story_public").update({
+      likes: [EVE_UID],
+      updatedAt: pastDate(100),
+    })
+  );
+  await assertSucceeds(aliceDb.collection("stories").doc("story_public").delete());
+});
+
+

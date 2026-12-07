@@ -13,6 +13,7 @@ module.exports = async function handler(req, res) {
     endpoints: {
       notify: "/api/notify",
       turn: "/api/turn",
+      deleteStory: "/api/delete-story",
     },
     ...status,
   });

@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.ui.theme.MioColors
 import java.io.File
@@ -513,6 +514,13 @@ fun MomentExpansionOverlay(
                   contentScale = ContentScale.Crop,
                   modifier = Modifier.size(32.dp).clip(CircleShape),
                 )
+              } else if (!card.avatarUrl.isNullOrBlank()) {
+                AsyncImage(
+                  model = card.avatarUrl,
+                  contentDescription = null,
+                  contentScale = ContentScale.Crop,
+                  modifier = Modifier.size(32.dp).clip(CircleShape),
+                )
               } else {
                 Box(
                   modifier =
@@ -576,6 +584,13 @@ fun MomentExpansionOverlay(
             if (imageBitmap != null) {
               Image(
                 bitmap = imageBitmap.asImageBitmap(),
+                contentDescription = card.contentDescription,
+                contentScale = imageScale,
+                modifier = Modifier.fillMaxSize(),
+              )
+            } else if (!card.imageUrl.isNullOrBlank()) {
+              AsyncImage(
+                model = card.imageUrl,
                 contentDescription = card.contentDescription,
                 contentScale = imageScale,
                 modifier = Modifier.fillMaxSize(),

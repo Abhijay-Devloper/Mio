@@ -62,3 +62,48 @@ object MioGradients {
     )
   )
 }
+
+object MioLiquidPhysics {
+  // Damped spring parameters tuned for fluid yet controlled iOS-style lens motion
+  const val lensTranslateStiffness = 400f
+  const val lensTranslateDamping = 0.72f
+
+  const val lensMagStiffness = 440f
+  const val lensMagDamping = 0.70f
+
+  const val lensPressStiffness = 520f
+  const val lensPressDamping = 0.66f
+
+  // Strictly clamped magnification bounds: visible optical lens effect without text clipping
+  const val minMagnification = 1.0f
+  const val searchBarFocusMaxMag = 1.035f
+  const val searchLensMaxMag = 1.18f
+  const val navLensRestMag = 1.0f
+  const val navLensMaxMag = 1.14f
+  const val navBackdropMaxMag = 1.16f
+  const val pillRowPressScale = 0.985f
+
+  // Area-preserving droplet stretch/squash bounds during rapid slides
+  const val maxStretchFraction = 0.085f
+  const val squashCoupling = 0.36f
+  const val velocityReferencePx = 2400f
+
+  // Backdrop blur (<= 4dp per LiquidLens spec) & Snell-refraction optical parameters
+  const val barBackdropBlurDp = 4.0f
+  const val barSaturation = 1.45f
+  const val barBezelDp = 16f
+  const val barRefractionDp = 8f
+  const val barDispersionDp = 2.0f
+
+  const val lensRestBlurDp = 2.0f
+  const val lensActiveBlurDp = 0.4f
+  const val lensSaturation = 1.65f
+  const val lensBezelDp = 20f
+  const val tirActiveDispersionDp = 5.5f
+  const val tirRestDispersionDp = 0f
+  const val meniscusRefractionDp = 14f
+  const val tabsBezelDp = 14f
+  const val tabsRimRefractionDp = 4.5f
+  const val tabsRimDispersionDp = 3.8f
+}
+

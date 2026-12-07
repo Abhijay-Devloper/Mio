@@ -7,6 +7,9 @@ In your **Vercel Project → Settings → Environment Variables**, add:
 
 - `FIREBASE_SERVICE_ACCOUNT_JSON`: The full JSON contents downloaded from **Firebase Console → Project Settings → Service Accounts → Generate new private key**.
 - `FIRESTORE_DATABASE_ID`: `ai-studio-android-mio-5e3fa961-277f-49f2-a353-460e76153863`
+- `CLOUDINARY_CLOUD_NAME`: `mmx0gyph` *(used by `/api/delete-story` to erase expired/deleted story images)*
+- `CLOUDINARY_API_KEY`: Your Cloudinary API Key *(server-side only)*
+- `CLOUDINARY_API_SECRET`: Your Cloudinary API Secret *(server-side only; never placed in Android)*
 - `METERED_API_KEY` *(optional, for TURN relay calls)*: Your Metered API key.
 - `METERED_APP_DOMAIN` *(optional)*: Your Metered domain (e.g. `mio.metered.live`).
 

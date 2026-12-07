@@ -31,6 +31,7 @@ interface AuthService {
   ): Result<UserProfile>
   suspend fun updateDisplayName(uid: String, username: String, displayName: String): Result<Unit>
   suspend fun updateProfile(uid: String, displayName: String, bio: String, photoUrl: String): Result<Unit>
+  suspend fun updatePrivacy(uid: String, isPrivate: Boolean): Result<Unit>
   suspend fun checkUsernameAvailable(rawUsername: String): Result<Boolean>
   suspend fun changeUsername(uid: String, oldUsername: String, newUsername: String): Result<Unit>
   suspend fun syncPublicKeyIfNeeded(profile: UserProfile)
@@ -40,6 +41,7 @@ interface AuthService {
     notificationsEnabled: Boolean,
     callNotificationsEnabled: Boolean,
   ) {}
+  suspend fun updateSaveToGalleryDefault(uid: String, enabled: Boolean) {}
   suspend fun deleteAccount(uid: String, username: String): Result<Unit>
 }
 
@@ -49,6 +51,7 @@ class FirebaseAuthRepository(
   private val localMessageDao: LocalMessageDao,
   private val auth: FirebaseAuth = Firebase.auth,
   private val presenceService: PresenceService? = null,
+  private val storyCleanupHelper: StoryCleanupHelper? = null,
 ) : AuthService {
 
   private fun requireUserId(): String {
@@ -106,6 +109,7 @@ class FirebaseAuthRepository(
       val publicKey = cryptoService.ensureKeyPair(uid)
       val userRef = db.collection("users").document(uid)
       val usernameRef = db.collection("usernames").document(normalized)
+      val publicProfileRef = db.collection("publicProfiles").document(uid)
 
       db.runTransaction { tx ->
         val existingUsername = tx.get(usernameRef)
@@ -135,8 +139,20 @@ class FirebaseAuthRepository(
           put("createdAt", FieldValue.serverTimestamp())
           put("updatedAt", FieldValue.serverTimestamp())
         }
+        val publicProfilePayload = mapOf(
+          "uid" to uid,
+          "username" to normalized,
+          "displayName" to cleanDisplay,
+          "bio" to "",
+          "publicKey" to publicKey,
+          "connectionsCount" to 0,
+          "mipActive" to false,
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
         tx.set(usernameRef, usernamePayload)
         tx.set(userRef, userPayload)
+        tx.set(publicProfileRef, publicProfilePayload)
       }.await()
 
       val created = userRef.get().await()
@@ -171,7 +187,7 @@ class FirebaseAuthRepository(
         "Display name must be 1–${MioConstants.MAX_DISPLAY_NAME_LENGTH} characters."
       }
 
-      // /usernames is create-only per security rules; update private profile + participant display names
+      // /usernames is create-only per security rules; update private + public profile & participant display names
       db.collection("users").document(uid)
         .update(
           mapOf(
@@ -179,6 +195,16 @@ class FirebaseAuthRepository(
             "updatedAt" to FieldValue.serverTimestamp(),
           )
         ).await()
+
+      runCatching {
+        db.collection("publicProfiles").document(uid)
+          .update(
+            mapOf(
+              "displayName" to cleanDisplay,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          ).await()
+      }
 
       val chatsSnap = db.collection("chats")
         .whereArrayContains("participantUids", uid)
@@ -225,11 +251,16 @@ class FirebaseAuthRepository(
         "bio" to cleanBio,
         "updatedAt" to FieldValue.serverTimestamp(),
       )
-      if (photoUrl.isNotBlank()) {
-        updates["photoUrl"] = photoUrl.take(512)
+      val cleanAvatar = photoUrl.trim().take(1024)
+      if (cleanAvatar.isNotBlank()) {
+        updates["avatarUrl"] = cleanAvatar
       }
 
       db.collection("users").document(uid).update(updates).await()
+
+      runCatching {
+        db.collection("publicProfiles").document(uid).update(updates).await()
+      }
 
       // Sync participantDisplayNames in chats
       val chatsSnap = db.collection("chats")
@@ -246,6 +277,28 @@ class FirebaseAuthRepository(
             )
           ).await()
         }
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun updatePrivacy(uid: String, isPrivate: Boolean): Result<Unit> {
+    val path = "users/$uid"
+    return try {
+      val signedInUid = requireUserId()
+      check(signedInUid == uid) { "Signed-in user mismatch." }
+      val updates = mapOf<String, Any>(
+        "isPrivate" to isPrivate,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      db.collection("users").document(uid).update(updates).await()
+      runCatching {
+        db.collection("publicProfiles").document(uid).update(updates).await()
       }
       Result.success(Unit)
     } catch (e: CancellationException) {
@@ -324,6 +377,16 @@ class FirebaseAuthRepository(
         )
       }.await()
 
+      runCatching {
+        db.collection("publicProfiles").document(uid)
+          .update(
+            mapOf(
+              "username" to normalizedNew,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          ).await()
+      }
+
       // Update participantUsernames in active chats
       val chatsSnap = db.collection("chats")
         .whereArrayContains("participantUids", uid)
@@ -363,6 +426,16 @@ class FirebaseAuthRepository(
               "updatedAt" to FieldValue.serverTimestamp(),
             )
           ).await()
+
+        runCatching {
+          db.collection("publicProfiles").document(uid)
+            .update(
+              mapOf(
+                "publicKey" to localPubKey,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            ).await()
+        }
 
         val chatsSnap = db.collection("chats")
           .whereArrayContains("participantUids", uid)
@@ -430,6 +503,24 @@ class FirebaseAuthRepository(
     }
   }
 
+  override suspend fun updateSaveToGalleryDefault(uid: String, enabled: Boolean) {
+    try {
+      if (auth.currentUser?.uid != uid) return
+      db.collection("users").document(uid)
+        .update(
+          mapOf(
+            "saveToGalleryDefault" to enabled,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+        .await()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "Story gallery preference sync skipped: ${e.javaClass.simpleName}")
+    }
+  }
+
   override suspend fun deleteAccount(uid: String, username: String): Result<Unit> {
     val path = "users/$uid"
     return try {
@@ -477,7 +568,42 @@ class FirebaseAuthRepository(
         chatDoc.reference.delete().await()
       }
 
-      // 3. Delete username claim and private profile
+      // 3. Delete cloud moments, 24h stories (+ Cloudinary), public profile, username claim, and private profile
+      while (true) {
+        val storyBatch = db.collection("stories")
+          .whereEqualTo("ownerUid", uid)
+          .limit(DELETE_BATCH_SIZE)
+          .get()
+          .await()
+        if (storyBatch.isEmpty) break
+        for (storyDoc in storyBatch.documents) {
+          val publicId = storyDoc.getString("cloudinaryPublicId").orEmpty()
+          if (storyCleanupHelper != null && publicId.isNotBlank()) {
+            storyCleanupHelper.eraseStoryCompletely(
+              storyId = storyDoc.id,
+              cloudinaryPublicId = publicId,
+              isOwner = true,
+            )
+          } else {
+            storyDoc.reference.delete().await()
+          }
+        }
+      }
+      while (true) {
+        val momentBatch = db.collection("moments")
+          .whereEqualTo("authorUid", uid)
+          .limit(DELETE_BATCH_SIZE)
+          .get()
+          .await()
+        if (momentBatch.isEmpty) break
+        val batch = db.batch()
+        for (momentDoc in momentBatch.documents) {
+          batch.delete(momentDoc.reference)
+        }
+        batch.commit().await()
+      }
+      runCatching { db.collection("publicProfiles").document(uid).delete().await() }
+
       if (username.isNotBlank()) {
         db.collection("usernames").document(username).delete().await()
       }

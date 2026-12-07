@@ -57,6 +57,8 @@ data class ReplyQuote(
   val messageId: String,
   val senderName: String,
   val snippet: String,
+  val storyId: String? = null,
+  val storyImageUrl: String? = null,
 )
 
 /**
@@ -113,4 +115,57 @@ data class ChatThreadPreview(
 ) {
   val isBlockedAny: Boolean get() = blockedByMe || blockedByPartner
   val isMipActive: Boolean get() = mipStatus == MipStatus.ACCEPTED
+}
+
+enum class FriendConnectionStatus {
+  NONE,
+  REQUEST_SENT,
+  REQUEST_RECEIVED,
+  FRIENDS,
+  BLOCKED,
+}
+
+data class MomentItem(
+  val id: String,
+  val authorUid: String,
+  val authorUsername: String,
+  val authorDisplayName: String,
+  val authorAvatarUrl: String = "",
+  val authorPhotoUrl: String = "",
+  val imageUrl: String = "",
+  val localImagePath: String = "",
+  val storagePath: String = "",
+  val caption: String = "",
+  val createdAtMs: Long,
+) {
+  fun resolvedAuthorAvatarUrl(): String = authorAvatarUrl.ifBlank { authorPhotoUrl }
+}
+
+data class StoryItem(
+  val id: String,
+  val ownerUid: String,
+  val ownerUsername: String,
+  val ownerDisplayName: String,
+  val ownerAvatarUrl: String = "",
+  val imageUrl: String,
+  val cloudinaryPublicId: String,
+  val likes: List<String> = emptyList(),
+  val createdAtMs: Long,
+  val expiresAtMs: Long,
+) {
+  val likeCount: Int get() = likes.size
+  fun hasLiked(uid: String): Boolean = uid.isNotBlank() && uid in likes
+  fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
+    expiresAtMs <= 0L || nowMs >= expiresAtMs
+}
+
+data class OwnerStoryGroup(
+  val ownerUid: String,
+  val ownerUsername: String,
+  val ownerDisplayName: String,
+  val ownerAvatarUrl: String = "",
+  val stories: List<StoryItem>,
+) {
+  val latestStory: StoryItem get() = stories.last()
+  val isOwn: Boolean get() = false
 }

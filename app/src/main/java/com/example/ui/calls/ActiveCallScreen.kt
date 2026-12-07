@@ -1,20 +1,31 @@
 package com.example.ui.calls
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,14 +35,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BluetoothAudio
 import androidx.compose.material.icons.outlined.CallEnd
 import androidx.compose.material.icons.outlined.FlipCameraAndroid
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
+import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.VideocamOff
 import androidx.compose.material.icons.outlined.VolumeDown
@@ -47,16 +61,21 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -64,13 +83,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.core.config.MioCopy
 import com.example.data.model.ActiveCallUiState
+import com.example.data.model.CallAudioRoute
 import com.example.data.model.CallConnectionMode
 import com.example.data.model.CallStatus
 import com.example.data.model.CallType
 import com.example.ui.theme.MioColors
+import com.example.ui.theme.MioMotion
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -83,12 +105,15 @@ fun ActiveCallScreen(
   onToggleMic: () -> Unit,
   onToggleCamera: () -> Unit,
   onFlipCamera: () -> Unit,
-  onToggleSpeaker: () -> Unit,
+  onSelectAudioRoute: (CallAudioRoute) -> Unit,
   onMinimize: () -> Unit,
   onEndCall: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   BackHandler { onMinimize() }
+
+  val uiScope = rememberCoroutineScope()
+  var isAudioRouteExpanded by remember(callState.callId) { mutableStateOf(false) }
 
   var elapsedSec by remember(callState.callId, callState.connectedAtMs) {
     mutableLongStateOf(0L)
@@ -105,17 +130,19 @@ fun ActiveCallScreen(
     }
   }
 
-  val statusLabel = when (callState.status) {
-    CallStatus.CONNECTING -> MioCopy.CALL_STATUS_CONNECTING
-    CallStatus.RINGING -> if (callState.isOutgoing) MioCopy.CALL_STATUS_RINGING else MioCopy.CALL_STATUS_CONNECTING
-    CallStatus.CONNECTED -> when (callState.connectionMode) {
+  val statusLabel = when {
+    callState.status == CallStatus.CONNECTED && callState.isReconnecting -> MioCopy.CALL_STATUS_RECONNECTING
+    callState.status == CallStatus.CONNECTING -> MioCopy.CALL_STATUS_CONNECTING
+    callState.status == CallStatus.RINGING -> if (callState.isOutgoing) MioCopy.CALL_STATUS_RINGING else MioCopy.CALL_STATUS_CONNECTING
+    callState.status == CallStatus.CONNECTED -> when (callState.connectionMode) {
       CallConnectionMode.RELAY -> MioCopy.CALL_STATUS_CONNECTED_RELAY
       CallConnectionMode.P2P -> MioCopy.CALL_STATUS_CONNECTED_P2P
       CallConnectionMode.UNKNOWN -> MioCopy.CALL_STATUS_CONNECTED
     }
-    CallStatus.ENDED -> MioCopy.CALL_STATUS_ENDED
-    CallStatus.DECLINED -> MioCopy.CALL_STATUS_DECLINED
-    CallStatus.MISSED -> MioCopy.CALL_STATUS_MISSED
+    callState.status == CallStatus.ENDED -> MioCopy.CALL_STATUS_ENDED
+    callState.status == CallStatus.DECLINED -> MioCopy.CALL_STATUS_DECLINED
+    callState.status == CallStatus.MISSED -> MioCopy.CALL_STATUS_MISSED
+    else -> MioCopy.CALL_STATUS_CONNECTING
   }
 
   val isVideoCall = callState.type == CallType.VIDEO
@@ -125,6 +152,13 @@ fun ActiveCallScreen(
     modifier = modifier
       .fillMaxSize()
       .background(MioColors.PureBlack)
+      .clickable(
+        interactionSource = remember { MutableInteractionSource() },
+        indication = null,
+        enabled = isAudioRouteExpanded,
+      ) {
+        isAudioRouteExpanded = false
+      }
       .testTag("active_call_screen"),
   ) {
     val density = LocalDensity.current
@@ -280,7 +314,7 @@ fun ActiveCallScreen(
       }
     }
 
-    // Bottom Call Controls Bar
+    // Bottom Call Controls Bar + Smoothly Expanding Audio Route Slider
     Column(
       modifier = Modifier
         .align(Alignment.BottomCenter)
@@ -289,6 +323,34 @@ fun ActiveCallScreen(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(MioSpacing.sm),
     ) {
+      AnimatedVisibility(
+        visible = isAudioRouteExpanded,
+        enter = fadeIn(animationSpec = tween(durationMillis = MioMotion.fastMs)) +
+          expandVertically(
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+            expandFrom = Alignment.Bottom,
+          ),
+        exit = fadeOut(animationSpec = tween(durationMillis = MioMotion.fastMs)) +
+          shrinkVertically(
+            animationSpec = tween(durationMillis = MioMotion.fastMs),
+            shrinkTowards = Alignment.Bottom,
+          ),
+      ) {
+        AudioRouteSliderPanel(
+          activeRoute = callState.audioRoute,
+          isBluetoothAvailable = callState.isBluetoothAvailable,
+          bluetoothDeviceName = callState.bluetoothDeviceName,
+          isVideoCall = isVideoCall,
+          onSelectRoute = { route ->
+            onSelectAudioRoute(route)
+            uiScope.launch {
+              delay(220L)
+              isAudioRouteExpanded = false
+            }
+          },
+        )
+      }
+
       Surface(
         shape = RoundedCornerShape(MioRadii.pill),
         color = MioColors.CardSurface.copy(alpha = 0.92f),
@@ -326,16 +388,22 @@ fun ActiveCallScreen(
             )
           }
 
+          val speakerButtonIcon = when (callState.audioRoute) {
+            CallAudioRoute.BLUETOOTH -> Icons.Outlined.BluetoothAudio
+            CallAudioRoute.SPEAKER -> Icons.Outlined.VolumeUp
+            CallAudioRoute.EARPIECE -> Icons.Outlined.VolumeDown
+          }
+          val speakerButtonDesc = when (callState.audioRoute) {
+            CallAudioRoute.BLUETOOTH -> "${MioCopy.CALL_AUDIO_BLUETOOTH}: ${MioCopy.CALL_AUDIO_OPTIONS_DESC}"
+            CallAudioRoute.SPEAKER -> "${MioCopy.CALL_AUDIO_SPEAKER}: ${MioCopy.CALL_AUDIO_OPTIONS_DESC}"
+            CallAudioRoute.EARPIECE -> "${MioCopy.CALL_AUDIO_EARPIECE}: ${MioCopy.CALL_AUDIO_OPTIONS_DESC}"
+          }
           CallControlCircleButton(
-            icon = if (callState.isSpeakerOn || isVideoCall) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeDown,
-            contentDescription = when {
-              isVideoCall -> MioCopy.CALL_SPEAKER_LOCKED_VIDEO
-              callState.isSpeakerOn -> "Switch to earpiece"
-              else -> "Switch to speaker"
-            },
-            active = if (isVideoCall) true else callState.isSpeakerOn,
-            enabled = !isVideoCall,
-            onClick = onToggleSpeaker,
+            icon = speakerButtonIcon,
+            contentDescription = speakerButtonDesc,
+            active = isAudioRouteExpanded || callState.audioRoute != CallAudioRoute.EARPIECE,
+            enabled = true,
+            onClick = { isAudioRouteExpanded = !isAudioRouteExpanded },
             tag = "call_speaker_button",
           )
 
@@ -359,6 +427,202 @@ fun ActiveCallScreen(
         }
       }
     }
+
+    // Fallback software touch-shield if device lacks hardware PROXIMITY_SCREEN_OFF_WAKE_LOCK
+    if (!callState.isHardwareProximitySupported &&
+      callState.isNearEar &&
+      callState.type == CallType.AUDIO &&
+      callState.audioRoute == CallAudioRoute.EARPIECE
+    ) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(MioColors.PureBlack)
+          .pointerInput(Unit) {
+            awaitPointerEventScope {
+              while (true) {
+                val event = awaitPointerEvent()
+                event.changes.forEach { it.consume() }
+              }
+            }
+          }
+          .testTag("proximity_screen_off_shield"),
+      )
+    }
+  }
+}
+
+@Composable
+private fun AudioRouteSliderPanel(
+  activeRoute: CallAudioRoute,
+  isBluetoothAvailable: Boolean,
+  bluetoothDeviceName: String?,
+  isVideoCall: Boolean,
+  onSelectRoute: (CallAudioRoute) -> Unit,
+) {
+  val routes = remember {
+    listOf(
+      CallAudioRoute.BLUETOOTH,
+      CallAudioRoute.EARPIECE,
+      CallAudioRoute.SPEAKER,
+    )
+  }
+  val selectedIndex = routes.indexOf(activeRoute).coerceAtLeast(0)
+
+  Column(
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(MioSpacing.xs),
+  ) {
+    if (isBluetoothAvailable && !bluetoothDeviceName.isNullOrBlank()) {
+      Surface(
+        shape = RoundedCornerShape(MioRadii.pill),
+        color = MioColors.CardSurface.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      ) {
+        Text(
+          text = bluetoothDeviceName,
+          style = MaterialTheme.typography.labelSmall,
+          color = MioColors.RoseAccent,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.padding(horizontal = MioSpacing.sm, vertical = MioSpacing.xxs),
+        )
+      }
+    }
+
+    Surface(
+      shape = RoundedCornerShape(MioRadii.pill),
+      color = MioColors.CardSurface.copy(alpha = 0.96f),
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      tonalElevation = 12.dp,
+      shadowElevation = 16.dp,
+      modifier = Modifier
+        .widthIn(max = 336.dp)
+        .fillMaxWidth()
+        .testTag("call_audio_route_slider"),
+    ) {
+      BoxWithConstraints(
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(56.dp)
+          .padding(MioSpacing.xxs),
+      ) {
+        val segmentWidth = maxWidth / routes.size
+        val indicatorOffset by animateDpAsState(
+          targetValue = segmentWidth * selectedIndex,
+          animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f),
+          label = "audio_route_thumb_offset",
+        )
+
+        Box(
+          modifier = Modifier
+            .offset(x = indicatorOffset)
+            .width(segmentWidth)
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(MioRadii.pill))
+            .background(MioColors.RoseAccent),
+        )
+
+        Row(
+          modifier = Modifier.fillMaxSize(),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          AudioRouteSliderOption(
+            icon = Icons.Outlined.BluetoothAudio,
+            label = MioCopy.CALL_AUDIO_BLUETOOTH,
+            contentDescription = if (isBluetoothAvailable) {
+              MioCopy.CALL_AUDIO_SWITCH_BLUETOOTH
+            } else {
+              MioCopy.CALL_AUDIO_BLUETOOTH_UNAVAILABLE
+            },
+            selected = activeRoute == CallAudioRoute.BLUETOOTH,
+            enabled = isBluetoothAvailable,
+            tag = "audio_route_bluetooth",
+            onClick = { onSelectRoute(CallAudioRoute.BLUETOOTH) },
+            modifier = Modifier.weight(1f),
+          )
+          AudioRouteSliderOption(
+            icon = Icons.Outlined.PhoneInTalk,
+            label = MioCopy.CALL_AUDIO_EARPIECE,
+            contentDescription = if (isVideoCall) {
+              MioCopy.CALL_SPEAKER_LOCKED_VIDEO
+            } else {
+              MioCopy.CALL_AUDIO_SWITCH_EARPIECE
+            },
+            selected = activeRoute == CallAudioRoute.EARPIECE,
+            enabled = !isVideoCall,
+            tag = "audio_route_earpiece",
+            onClick = { onSelectRoute(CallAudioRoute.EARPIECE) },
+            modifier = Modifier.weight(1f),
+          )
+          AudioRouteSliderOption(
+            icon = Icons.Outlined.VolumeUp,
+            label = MioCopy.CALL_AUDIO_SPEAKER,
+            contentDescription = MioCopy.CALL_AUDIO_SWITCH_SPEAKER,
+            selected = activeRoute == CallAudioRoute.SPEAKER,
+            enabled = true,
+            tag = "audio_route_speaker",
+            onClick = { onSelectRoute(CallAudioRoute.SPEAKER) },
+            modifier = Modifier.weight(1f),
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AudioRouteSliderOption(
+  icon: ImageVector,
+  label: String,
+  contentDescription: String,
+  selected: Boolean,
+  enabled: Boolean,
+  tag: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val contentColor by animateColorAsState(
+    targetValue = when {
+      selected -> MioColors.PureBlack
+      !enabled -> MioColors.MutedText.copy(alpha = 0.4f)
+      else -> MioColors.PrimaryText
+    },
+    animationSpec = tween(durationMillis = MioMotion.fastMs),
+    label = "audio_route_option_tint",
+  )
+
+  Row(
+    modifier = modifier
+      .fillMaxHeight()
+      .clip(RoundedCornerShape(MioRadii.pill))
+      .clickable(
+        enabled = enabled,
+        role = Role.RadioButton,
+        onClickLabel = contentDescription,
+        onClick = onClick,
+      )
+      .alpha(if (enabled || selected) 1f else 0.5f)
+      .padding(horizontal = MioSpacing.xs)
+      .testTag(tag),
+    horizontalArrangement = Arrangement.Center,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = contentDescription,
+      tint = contentColor,
+      modifier = Modifier.size(18.dp),
+    )
+    Spacer(Modifier.width(MioSpacing.xxs))
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelMedium,
+      fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+      color = contentColor,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
   }
 }
 

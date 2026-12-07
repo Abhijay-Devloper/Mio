@@ -55,4 +55,30 @@ object MioColors {
   val ComposerSendIdle = Color(0xFF34343A)
   val BubbleTimestamp = Color(0xB3FFFFFF)
   val HeaderSubtitleMuted = Color(0xCCFFFFFF)
+
+  // Apple-style Liquid Glass Optical Tokens
+  val GlassBarFill = Color(0x3814141C)
+  val GlassBarDeep = Color(0x4D0C0C12)
+  val GlassBarFallbackFill = Color(0xCC121218)
+  val GlassSurfaceFill = Color(0x4214141B)
+  val GlassSurfaceElevated = Color(0x521C1C24)
+  val GlassLensFill = Color(0x1CFFFFFF)
+  val GlassLensTint = Color(0x18FE8492)
+  val GlassRimBright = Color(0x8CEEEFF7)
+  val GlassRimMid = Color(0x33FFFFFF)
+  val GlassRimSubtle = Color(0x1FFFFFFF)
+  val GlassInnerShadow = Color(0x4D000000)
+  val GlassCausticRose = Color(0x38FE8492)
+  val GlassCausticCool = Color(0x3893C5FD)
+  val GlassTirCyan = Color(0x9938BDF8)
+  val GlassTirWarm = Color(0x99FF8C42)
+
+  // Chat Header Call Action Icon Tints
+  val CallIconGreen = Color(0xFF2DC653)
+  val VideoCallIconIce = Color(0xFFCAF0F8)
+  val NavChatBlue = Color(0xFF38BDF8)
+
+  // Chat List Row Divider (~15% pure white hairline, ~10% more visible than previous subtle tint)
+  val ChatListDivider = Color(0x26FFFFFF)
 }
+

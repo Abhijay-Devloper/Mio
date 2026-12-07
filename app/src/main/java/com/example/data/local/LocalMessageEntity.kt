@@ -24,6 +24,8 @@ data class LocalMessageEntity(
   val replyToMessageId: String?,
   val replyToSenderName: String?,
   val replyToSnippet: String?,
+  val replyStoryId: String? = null,
+  val replyStoryImageUrl: String? = null,
   val status: String,
   val deletedForMe: Boolean,
   val deletedForEveryone: Boolean,

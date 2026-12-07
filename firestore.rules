@@ -33,6 +33,10 @@ service cloud.firestore {
       return ts is timestamp && ts <= request.time;
     }
 
+    function isValidOptionalHttpsUrl(url) {
+      return url == null || (url is string && url.size() <= 1024 && (url == '' || url.matches('^https://.+')));
+    }
+
     function otherParticipant(uids) {
       return uids[0] == request.auth.uid ? uids[1] : uids[0];
     }
@@ -44,6 +48,18 @@ service cloud.firestore {
     function isNotBlockedPair(uidA, uidB) {
       return !exists(/databases/$(database)/documents/users/$(uidA)/blocks/$(uidB)) &&
              !exists(/databases/$(database)/documents/users/$(uidB)/blocks/$(uidA));
+    }
+
+    function isPublicProfilePrivate(uid) {
+      return exists(/databases/$(database)/documents/publicProfiles/$(uid)) &&
+             get(/databases/$(database)/documents/publicProfiles/$(uid)).data.get('isPrivate', false) == true;
+    }
+
+    function isAcceptedFriend(uidA, uidB) {
+      let chatId = uidA < uidB ? uidA + '_' + uidB : uidB + '_' + uidA;
+      return exists(/databases/$(database)/documents/chats/$(chatId)) &&
+             get(/databases/$(database)/documents/chats/$(chatId)).data.status == 'accepted' &&
+             get(/databases/$(database)/documents/chats/$(chatId)).data.blockedBy.size() == 0;
     }
 
     // --- Entity Validation Helpers ---
@@ -64,7 +80,8 @@ service cloud.firestore {
              data.ageConfirmed is bool && data.ageConfirmed == true &&
              isValidTimestamp(data.ageConfirmedAt) &&
              (!('bio' in data) || (data.bio is string && data.bio.size() <= 200)) &&
-             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 512)) &&
+             (!('avatarUrl' in data) || isValidOptionalHttpsUrl(data.avatarUrl)) &&
+             (!('photoUrl' in data) || isValidOptionalHttpsUrl(data.photoUrl)) &&
              (!('mipPartnerUid' in data) || (data.mipPartnerUid is string && data.mipPartnerUid.size() <= 128)) &&
              (!('mipChatId' in data) || (data.mipChatId is string && data.mipChatId.size() <= 128)) &&
              (!('mipCooldownUntil' in data) || data.mipCooldownUntil is timestamp) &&
@@ -72,8 +89,70 @@ service cloud.firestore {
              (!('notificationsEnabled' in data) || data.notificationsEnabled is bool) &&
              (!('callNotificationsEnabled' in data) || data.callNotificationsEnabled is bool) &&
              (!('muteAllUntilMs' in data) || (data.muteAllUntilMs is int && data.muteAllUntilMs >= 0)) &&
+             (!('isPrivate' in data) || data.isPrivate is bool) &&
+             (!('saveToGalleryDefault' in data) || data.saveToGalleryDefault is bool) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPublicProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             isValidUsername(data.username) &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40 &&
+             data.publicKey is string && data.publicKey.size() >= 20 && data.publicKey.size() <= 512 &&
+             (!('bio' in data) || data.bio == null || (data.bio is string && data.bio.size() <= 200)) &&
+             (!('avatarUrl' in data) || isValidOptionalHttpsUrl(data.avatarUrl)) &&
+             (!('photoUrl' in data) || isValidOptionalHttpsUrl(data.photoUrl)) &&
+             (!('connectionsCount' in data) || (data.connectionsCount is int && data.connectionsCount >= 0 && data.connectionsCount <= 10000)) &&
+             (!('mipActive' in data) || data.mipActive is bool) &&
+             (!('mipPartnerName' in data) || data.mipPartnerName == null || (data.mipPartnerName is string && data.mipPartnerName.size() <= 40)) &&
+             (!('isPrivate' in data) || data.isPrivate is bool) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+
+    function isValidMoment(data) {
+      return data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+             isValidUsername(data.authorUsername) &&
+             data.authorDisplayName is string && data.authorDisplayName.size() >= 1 && data.authorDisplayName.size() <= 40 &&
+             (!('authorAvatarUrl' in data) || isValidOptionalHttpsUrl(data.authorAvatarUrl)) &&
+             (!('authorPhotoUrl' in data) || isValidOptionalHttpsUrl(data.authorPhotoUrl)) &&
+             data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 1024 && data.imageUrl.matches('^https://.+') &&
+             (!('storagePath' in data) || data.storagePath == null || (data.storagePath is string && data.storagePath.size() <= 512)) &&
+             (!('caption' in data) || data.caption == null || (data.caption is string && data.caption.size() <= 140)) &&
+             data.visibility in ['public', 'friends'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStory(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             isValidUsername(data.ownerUsername) &&
+             data.ownerDisplayName is string && data.ownerDisplayName.size() >= 1 && data.ownerDisplayName.size() <= 40 &&
+             (!('ownerAvatarUrl' in data) || isValidOptionalHttpsUrl(data.ownerAvatarUrl)) &&
+             data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 1024 && data.imageUrl.matches('^https://.+') &&
+             data.cloudinaryPublicId is string && data.cloudinaryPublicId.size() >= 1 && data.cloudinaryPublicId.size() <= 256 &&
+             data.likes is list && data.likes.size() <= 500 &&
+             isValidTimestamp(data.createdAt) &&
+             data.expiresAt is timestamp && data.expiresAt > data.createdAt &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function canReadStory(ownerUid) {
+      return ownerUid == request.auth.uid || (
+        isNotBlockedPair(request.auth.uid, ownerUid) && (
+          !isPublicProfilePrivate(ownerUid) ||
+          isAcceptedFriend(request.auth.uid, ownerUid)
+        )
+      );
+    }
+
+    function isSingleUidLikeToggle(prevLikes, nextLikes, uid) {
+      return (
+        (!(uid in prevLikes) && (uid in nextLikes) && nextLikes.size() == prevLikes.size() + 1 && nextLikes.hasAll(prevLikes)) ||
+        ((uid in prevLikes) && !(uid in nextLikes) && prevLikes.size() == nextLikes.size() + 1 && prevLikes.hasAll(nextLikes))
+      );
     }
 
     function isValidBlockRecord(data) {
@@ -213,7 +292,7 @@ service cloud.firestore {
                        request.auth.uid == userId &&
                        incoming().uid == request.auth.uid &&
                        incoming().keys().hasAll(['uid', 'username', 'displayName', 'publicKey', 'ageConfirmed', 'ageConfirmedAt', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'username', 'displayName', 'publicKey', 'bio', 'photoUrl', 'ageConfirmed', 'ageConfirmedAt', 'mipPartnerUid', 'mipChatId', 'mipCooldownUntil', 'fcmToken', 'notificationsEnabled', 'callNotificationsEnabled', 'muteAllUntilMs', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'username', 'displayName', 'publicKey', 'bio', 'avatarUrl', 'photoUrl', 'ageConfirmed', 'ageConfirmedAt', 'mipPartnerUid', 'mipChatId', 'mipCooldownUntil', 'fcmToken', 'notificationsEnabled', 'callNotificationsEnabled', 'muteAllUntilMs', 'isPrivate', 'saveToGalleryDefault', 'createdAt', 'updatedAt']) &&
                        isValidUserProfile(incoming());
       allow update: if isSignedIn() &&
                        isValidId(userId) &&
@@ -225,7 +304,8 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        isValidUserProfile(incoming()) &&
                        (!('mipCooldownUntil' in existing()) || existing().mipCooldownUntil <= request.time || !('mipPartnerUid' in incoming()) || incoming().mipPartnerUid == '') &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'photoUrl', 'publicKey', 'mipPartnerUid', 'mipChatId', 'mipCooldownUntil', 'fcmToken', 'notificationsEnabled', 'callNotificationsEnabled', 'muteAllUntilMs', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'avatarUrl', 'photoUrl', 'publicKey', 'mipPartnerUid', 'mipChatId', 'mipCooldownUntil', 'fcmToken', 'notificationsEnabled', 'callNotificationsEnabled', 'muteAllUntilMs', 'isPrivate', 'saveToGalleryDefault', 'updatedAt']);
+
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
 
       // --- 3. User Blocklist ---
@@ -493,6 +573,10 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt && (
                            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedAt', 'updatedAt']) ||
                            (
+                             request.auth.uid == existing().callerId &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['offer', 'status', 'updatedAt'])
+                           ) ||
+                           (
                              request.auth.uid == existing().receiverId &&
                              incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'status', 'updatedAt'])
                            )
@@ -544,6 +628,101 @@ service cloud.firestore {
                        request.auth.uid in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids &&
                        incoming().reportedUid in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids;
       allow update, delete: if false;
+    }
+
+    // --- 7. Public Profile Projections (exact UID get only; no list/browsing) ---
+    match /publicProfiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (
+        request.auth.uid == userId || isNotBlockedPair(request.auth.uid, userId)
+      );
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().keys().hasAll(['uid', 'username', 'displayName', 'publicKey', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'username', 'displayName', 'bio', 'avatarUrl', 'photoUrl', 'publicKey', 'connectionsCount', 'mipActive', 'mipPartnerName', 'isPrivate', 'createdAt', 'updatedAt']) &&
+                       isValidPublicProfile(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidPublicProfile(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarUrl', 'photoUrl', 'publicKey', 'connectionsCount', 'mipActive', 'mipPartnerName', 'isPrivate', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // --- 8. Cloud Moments (Cloudinary imageUrl + Firestore metadata) ---
+    match /moments/{momentId} {
+      allow get: if isSignedIn() && isValidId(momentId) && (
+        existing().authorUid == request.auth.uid ||
+        (
+          isNotBlockedPair(request.auth.uid, existing().authorUid) &&
+          (
+            !isPublicProfilePrivate(existing().authorUid) ||
+            isAcceptedFriend(request.auth.uid, existing().authorUid)
+          )
+        )
+      );
+      allow list: if isSignedIn() && (
+        existing().authorUid == request.auth.uid ||
+        (
+          isNotBlockedPair(request.auth.uid, existing().authorUid) &&
+          (
+            !isPublicProfilePrivate(existing().authorUid) ||
+            isAcceptedFriend(request.auth.uid, existing().authorUid)
+          )
+        )
+      );
+
+      allow create: if isSignedIn() &&
+                       isValidId(momentId) &&
+                       incoming().authorUid == request.auth.uid &&
+                       incoming().keys().hasAll(['authorUid', 'authorUsername', 'authorDisplayName', 'imageUrl', 'visibility', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['authorUid', 'authorUsername', 'authorDisplayName', 'authorAvatarUrl', 'authorPhotoUrl', 'imageUrl', 'storagePath', 'caption', 'visibility', 'createdAt', 'updatedAt']) &&
+                       isValidMoment(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(momentId) &&
+                       existing().authorUid == request.auth.uid &&
+                       incoming().authorUid == existing().authorUid &&
+                       incoming().imageUrl == existing().imageUrl &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidMoment(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'visibility', 'authorDisplayName', 'authorAvatarUrl', 'authorPhotoUrl', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(momentId) && existing().authorUid == request.auth.uid;
+    }
+
+    // --- 9. 24-Hour Stories (Cloudinary imageUrl + publicId + real likes + privacy) ---
+    match /stories/{storyId} {
+      allow get: if isSignedIn() && isValidId(storyId) && canReadStory(existing().ownerUid);
+      allow list: if isSignedIn() && canReadStory(existing().ownerUid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(storyId) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().likes.size() == 0 &&
+                       incoming().keys().hasAll(['ownerUid', 'ownerUsername', 'ownerDisplayName', 'imageUrl', 'cloudinaryPublicId', 'likes', 'createdAt', 'expiresAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerUid', 'ownerUsername', 'ownerDisplayName', 'ownerAvatarUrl', 'imageUrl', 'cloudinaryPublicId', 'likes', 'createdAt', 'expiresAt', 'updatedAt']) &&
+                       isValidStory(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(storyId) &&
+                       canReadStory(existing().ownerUid) &&
+                       request.time < existing().expiresAt &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().ownerUsername == existing().ownerUsername &&
+                       incoming().ownerDisplayName == existing().ownerDisplayName &&
+                       ((!('ownerAvatarUrl' in incoming()) && !('ownerAvatarUrl' in existing())) || ('ownerAvatarUrl' in incoming() && 'ownerAvatarUrl' in existing() && incoming().ownerAvatarUrl == existing().ownerAvatarUrl)) &&
+                       incoming().imageUrl == existing().imageUrl &&
+                       incoming().cloudinaryPublicId == existing().cloudinaryPublicId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().expiresAt == existing().expiresAt &&
+                       isValidStory(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'updatedAt']) &&
+                       isSingleUidLikeToggle(existing().likes, incoming().likes, request.auth.uid);
+
+      allow delete: if isSignedIn() && isValidId(storyId) && existing().ownerUid == request.auth.uid;
     }
   }
 }

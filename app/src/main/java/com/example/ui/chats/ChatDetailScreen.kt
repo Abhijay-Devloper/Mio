@@ -46,12 +46,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AccountBox
 import androidx.compose.material.icons.outlined.Block
-import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -59,7 +61,6 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Mood
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,6 +68,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.ui.res.painterResource
+import com.example.R
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -170,6 +173,7 @@ fun ChatDetailScreen(
   onRespondToMip: (ChatThreadPreview, Boolean) -> Unit,
   onStartAudioCall: (ChatThreadPreview) -> Unit = {},
   onStartVideoCall: (ChatThreadPreview) -> Unit = {},
+  onOpenUserProfile: (uid: String, username: String, displayName: String) -> Unit = { _, _, _ -> },
   onDismissBanner: () -> Unit,
   onRetry: () -> Unit,
 ) {
@@ -181,6 +185,7 @@ fun ChatDetailScreen(
   var showMoodPicker by rememberSaveable { mutableStateOf(false) }
   var showOverflowMenu by remember { mutableStateOf(false) }
   var selectedMessageIdForSheet by rememberSaveable { mutableStateOf<String?>(null) }
+   var showCustomEmojiDialogForMessageId by rememberSaveable { mutableStateOf<String?>(null) }
   var showReportDialog by rememberSaveable { mutableStateOf(false) }
   var showClearChatDialog by rememberSaveable { mutableStateOf(false) }
   var reportExcerpt by rememberSaveable { mutableStateOf("") }
@@ -419,6 +424,11 @@ fun ChatDetailScreen(
             },
             onOpenMipCompose = { showComposeMipDialog = true },
             onStartVideoCall = { chat?.let(onStartVideoCall) },
+            onOpenPartnerProfile = {
+              if (chat != null) {
+                onOpenUserProfile(chat.partnerUid, chat.partnerUsername, chat.partnerDisplayName)
+              }
+            },
           )
 
           if (bannerNotice != null) {
@@ -530,10 +540,7 @@ fun ChatDetailScreen(
                     is UiState.Error -> MioErrorState(messagesState.message, onRetry = onRetry)
                     is UiState.Success -> {
                       if (messages.isEmpty()) {
-                        MioEmptyState(
-                          title = "Your private thread",
-                          body = MioCopy.DEVICE_HISTORY_NOTICE,
-                        )
+                        Box(modifier = Modifier.fillMaxSize())
                       } else {
                         val lastSentMessageId = messages.lastOrNull { it.senderUid == myProfile.uid }?.id
                         LazyColumn(
@@ -698,6 +705,30 @@ fun ChatDetailScreen(
                 }
               }
             }
+            item {
+              Surface(
+                shape = CircleShape,
+                color = MioColors.PureBlack,
+                border = BorderStroke(1.dp, MioColors.SubtleBorder),
+                modifier = Modifier
+                  .size(48.dp)
+                  .clip(CircleShape)
+                  .clickable {
+                    selectedMessageIdForSheet = null
+                    showCustomEmojiDialogForMessageId = targetMsg.id
+                  }
+                  .testTag("reaction_pick_custom_plus"),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = "Choose custom emoji",
+                    tint = MioColors.PrimaryText,
+                    modifier = Modifier.size(24.dp),
+                  )
+                }
+              }
+            }
           }
         }
 
@@ -759,6 +790,62 @@ fun ChatDetailScreen(
         }
       }
     }
+  }
+
+  // Custom Emoji Dialog for reacting with OS emoji tray
+  showCustomEmojiDialogForMessageId?.let { msgId ->
+    var customEmojiText by rememberSaveable { mutableStateOf("") }
+    AlertDialog(
+      onDismissRequest = { showCustomEmojiDialogForMessageId = null },
+      containerColor = MioColors.CardSurface,
+      title = {
+        Text("React with custom emoji", color = MioColors.PrimaryText)
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
+          Text(
+            text = "Type or pick an emoji from your phone's keyboard emoji tray:",
+            color = MioColors.MutedText,
+            style = MaterialTheme.typography.bodyMedium,
+          )
+          OutlinedTextField(
+            value = customEmojiText,
+            onValueChange = { customEmojiText = it },
+            placeholder = { Text("Tap emoji on keyboard", color = MioColors.MutedText) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("custom_emoji_input"),
+            colors = OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = MioColors.RoseAccent,
+              unfocusedBorderColor = MioColors.SubtleBorder,
+              focusedTextColor = MioColors.PrimaryText,
+              unfocusedTextColor = MioColors.PrimaryText,
+            ),
+          )
+        }
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            val trimmed = customEmojiText.trim()
+            if (trimmed.isNotEmpty()) {
+              onToggleReaction(msgId, trimmed.take(16))
+            }
+            showCustomEmojiDialogForMessageId = null
+          },
+          modifier = Modifier.testTag("custom_emoji_confirm"),
+        ) {
+          Text("React", color = MioColors.RoseAccent)
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = { showCustomEmojiDialogForMessageId = null },
+          modifier = Modifier.testTag("custom_emoji_cancel"),
+        ) {
+          Text("Cancel", color = MioColors.MutedText)
+        }
+      }
+    )
   }
 
   // Compose Sealed MIP Letter Dialog
@@ -982,6 +1069,7 @@ private fun ChatTopHeaderBar(
   onReport: () -> Unit,
   onOpenMipCompose: () -> Unit,
   onStartVideoCall: () -> Unit,
+  onOpenPartnerProfile: () -> Unit = {},
 ) {
   Row(
     modifier = Modifier
@@ -1007,33 +1095,37 @@ private fun ChatTopHeaderBar(
 
     Spacer(Modifier.width(4.dp))
 
-    // Circular Avatar
+    // Circular Avatar (tappable to view partner profile)
     Box(
       modifier = Modifier
         .size(42.dp)
         .clip(CircleShape)
-        .background(MioColors.RoseAccent),
+        .background(MioColors.PureBlack)
+        .clickable(enabled = chat != null, onClick = onOpenPartnerProfile)
+        .testTag("chat_header_avatar"),
       contentAlignment = Alignment.Center,
     ) {
       if (chat != null && chat.isMipActive) {
         WaxSealEmblem(size = 32.dp)
       } else {
-        Text(
-          text = chat?.partnerDisplayName?.take(1)?.uppercase() ?: "?",
-          style = MaterialTheme.typography.titleMedium.copy(
-            fontWeight = FontWeight.Bold,
-            fontSize = 17.sp,
-          ),
-          color = MioColors.PureBlack,
+        Icon(
+          painter = painterResource(id = R.drawable.ic_chat_avatar),
+          contentDescription = chat?.partnerDisplayName ?: "Profile",
+          tint = Color.White,
+          modifier = Modifier.size(24.dp),
         )
       }
     }
 
     Spacer(Modifier.width(12.dp))
 
-    // Name (Bold 2 lines like "James\nVetrovs" in Image 1) & Status
+    // Name (Bold 2 lines like "James\nVetrovs" in Image 1) & Status (tappable to view partner profile)
     Column(
-      modifier = Modifier.weight(1f),
+      modifier = Modifier
+        .weight(1f)
+        .clip(RoundedCornerShape(10.dp))
+        .clickable(enabled = chat != null, onClick = onOpenPartnerProfile)
+        .testTag("chat_header_profile_target"),
       verticalArrangement = Arrangement.Center,
     ) {
       if (chat != null) {
@@ -1121,32 +1213,43 @@ private fun ChatTopHeaderBar(
 
     Spacer(Modifier.width(8.dp))
 
-    // Right Action Buttons (Two rounded squircles matching Image 1)
+    // Right Action Buttons (Borderless Call, Video Call, and Profile/Actions)
     if (chat != null && chat.status == ChatRequestStatus.ACCEPTED && !chat.isBlockedAny) {
-      // 1. Call Button squircle
-      Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = if (useWallpaperMode) MioColors.WallpaperHeaderPill else MioColors.PureBlackHeaderPill,
-        border = BorderStroke(1.dp, if (useWallpaperMode) Color(0x33FFFFFF) else MioColors.SubtleBorder),
+      // 1. Borderless Voice Call Icon Button (#2DC653)
+      IconButton(
+        onClick = onStartAudioCall,
         modifier = Modifier
-          .size(42.dp)
-          .clip(RoundedCornerShape(14.dp))
-          .clickable(onClick = onStartAudioCall)
+          .size(44.dp)
           .testTag("chat_voice_call_button"),
       ) {
-        Box(contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = Icons.Filled.Call,
+          contentDescription = MioCopy.CALL_TYPE_VOICE,
+          tint = MioColors.CallIconGreen,
+          modifier = Modifier.size(22.dp),
+        )
+      }
+
+      // 2. Borderless Video Call Icon Button (#CAF0F8)
+      if (FeatureFlags.AUDIO_VIDEO_CALLS) {
+        IconButton(
+          onClick = onStartVideoCall,
+          modifier = Modifier
+            .size(44.dp)
+            .testTag("chat_video_call_button"),
+        ) {
           Icon(
-            imageVector = Icons.Outlined.Call,
-            contentDescription = MioCopy.CALL_TYPE_VOICE,
-            tint = Color.White,
-            modifier = Modifier.size(19.dp),
+            imageVector = Icons.Filled.Videocam,
+            contentDescription = MioCopy.CALL_TYPE_VIDEO,
+            tint = MioColors.VideoCallIconIce,
+            modifier = Modifier.size(24.dp),
           )
         }
       }
 
-      Spacer(Modifier.width(8.dp))
+      Spacer(Modifier.width(4.dp))
 
-      // 2. Profile / Action Button squircle
+      // 3. Profile / Action Button squircle
       Box {
         Surface(
           shape = RoundedCornerShape(14.dp),
@@ -1177,7 +1280,7 @@ private fun ChatTopHeaderBar(
             DropdownMenuItem(
               text = { Text(MioCopy.CALL_TYPE_VIDEO, color = MioColors.PrimaryText) },
               leadingIcon = {
-                Icon(Icons.Outlined.Videocam, contentDescription = null, tint = MioColors.PrimaryText)
+                Icon(Icons.Filled.Videocam, contentDescription = null, tint = MioColors.VideoCallIconIce)
               },
               onClick = {
                 onDismissOverflowMenu()
@@ -1368,19 +1471,36 @@ private fun SwipeableMessageRow(
                   .padding(top = 8.dp, start = 8.dp, end = 8.dp)
                   .clickable { onReplyQuoteClicked(quote.messageId) },
               ) {
-                Column(modifier = Modifier.padding(horizontal = MioSpacing.xs, vertical = 6.dp)) {
-                  Text(
-                    text = quote.senderName,
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = MioColors.RoseAccent,
-                  )
-                  Text(
-                    text = quote.snippet,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MioColors.PrimaryText.copy(alpha = 0.85f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                  )
+                Row(
+                  modifier = Modifier.padding(horizontal = MioSpacing.xs, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(MioSpacing.xs),
+                ) {
+                  if (!quote.storyImageUrl.isNullOrBlank()) {
+                    coil.compose.AsyncImage(
+                      model = quote.storyImageUrl,
+                      contentDescription = MioCopy.STORY_REPLY_PREFIX,
+                      contentScale = ContentScale.Crop,
+                      modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(MioColors.PureBlack),
+                    )
+                  }
+                  Column(modifier = Modifier.weight(1f, fill = false)) {
+                    Text(
+                      text = quote.senderName,
+                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                      color = MioColors.RoseAccent,
+                    )
+                    Text(
+                      text = quote.snippet,
+                      style = MaterialTheme.typography.labelMedium,
+                      color = MioColors.PrimaryText.copy(alpha = 0.85f),
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
                 }
               }
             }
@@ -1688,6 +1808,18 @@ private fun ReplyPreviewBar(
         modifier = Modifier.size(18.dp),
       )
       Spacer(Modifier.width(MioSpacing.xs))
+      if (!quote.storyImageUrl.isNullOrBlank()) {
+        coil.compose.AsyncImage(
+          model = quote.storyImageUrl,
+          contentDescription = MioCopy.STORY_REPLY_PREFIX,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier
+            .size(32.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(MioColors.PureBlack),
+        )
+        Spacer(Modifier.width(MioSpacing.xs))
+      }
       Column(modifier = Modifier.weight(1f)) {
         Text(
           text = "Replying to ${quote.senderName}",

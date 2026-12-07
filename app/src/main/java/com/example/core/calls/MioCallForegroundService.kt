@@ -339,9 +339,17 @@ class MioCallForegroundService : Service() {
   private fun registerNetworkRecoveryCallback() {
     if (networkCallback != null) return
     val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+    var hadLostNetwork = false
     val callback = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
+        if (hadLostNetwork) {
+          hadLostNetwork = false
+        }
         CallSessionHolder.activeManager?.onNetworkRestored()
+      }
+
+      override fun onLost(network: Network) {
+        hadLostNetwork = true
       }
     }
     val registered = runCatching {
@@ -375,8 +383,8 @@ class MioCallForegroundService : Service() {
     private const val TAG = "MioCallFgs"
     private const val WAKE_LOCK_TAG = "Mio:ActiveCallWakeLock"
     private const val WIFI_LOCK_TAG = "Mio:ActiveCallWifiLock"
-    private const val WAKELOCK_LEASE_MS = 60 * 60 * 1000L
-    private const val LOCK_RENEWAL_INTERVAL_MS = 10 * 60 * 1000L
+    private const val WAKELOCK_LEASE_MS = 12 * 60 * 60 * 1000L
+    private const val LOCK_RENEWAL_INTERVAL_MS = 5 * 60 * 1000L
 
     fun startOrUpdate(context: Context, peerName: String, isVideo: Boolean) {
       val appCtx = context.applicationContext

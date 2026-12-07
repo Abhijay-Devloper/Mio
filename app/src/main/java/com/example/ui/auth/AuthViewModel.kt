@@ -223,6 +223,17 @@ class ProfileViewModel(
     }
   }
 
+  fun updatePrivacy(isPrivate: Boolean, onSuccess: () -> Unit = {}) {
+    viewModelScope.launch {
+      _isSubmitting.value = true
+      _actionError.value = null
+      val result = authService.updatePrivacy(currentUserId, isPrivate)
+      result.onSuccess { onSuccess() }
+        .onFailure { err -> _actionError.value = toHumanMessage(err, "Could not update privacy setting.") }
+      _isSubmitting.value = false
+    }
+  }
+
   fun checkUsernameAvailability(username: String, onResult: (Boolean) -> Unit) {
     viewModelScope.launch {
       val result = authService.checkUsernameAvailable(username)
@@ -260,6 +271,12 @@ class ProfileViewModel(
         notificationsEnabled = notificationsEnabled,
         callNotificationsEnabled = callNotificationsEnabled,
       )
+    }
+  }
+
+  fun updateSaveToGalleryDefault(enabled: Boolean) {
+    viewModelScope.launch {
+      authService.updateSaveToGalleryDefault(currentUserId, enabled)
     }
   }
 

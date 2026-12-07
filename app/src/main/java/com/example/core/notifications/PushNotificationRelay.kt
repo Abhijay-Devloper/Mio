@@ -232,20 +232,39 @@ class OkHttpPushNotificationRelay(
     /**
      * Resolves the HTTPS /api/notify endpoint cleanly from BACKEND_PUSH_URL or,
      * if unset, automatically derives it when BACKEND_TURN_FUNCTION_URL points to /api/turn.
+     * Supports bare Vercel root URLs (automatically appending /api/notify) and ignores placeholders.
      */
     fun resolveEndpointUrl(
       explicitPushUrl: String = BuildConfig.BACKEND_PUSH_URL,
       turnFunctionUrl: String = BuildConfig.BACKEND_TURN_FUNCTION_URL,
     ): String? {
-      val explicit = explicitPushUrl.trim().trimEnd('/')
-      if (explicit.startsWith("https://")) {
-        return explicit
+      normalizeHttpsUrl(explicitPushUrl)?.let { normalized ->
+        val uri = runCatching { java.net.URI(normalized) }.getOrNull() ?: return@let null
+        val path = uri.path.orEmpty().trimEnd('/')
+        return when {
+          path.isEmpty() -> "$normalized/api/notify"
+          path == "/api" -> "$normalized/notify"
+          else -> normalized
+        }
       }
-      val turnUrl = turnFunctionUrl.trim().trimEnd('/')
-      if (turnUrl.startsWith("https://") && turnUrl.endsWith("/api/turn")) {
-        return turnUrl.removeSuffix("/api/turn") + "/api/notify"
+
+      normalizeHttpsUrl(turnFunctionUrl)?.let { turnUrl ->
+        if (turnUrl.endsWith("/api/turn")) {
+          return turnUrl.removeSuffix("/api/turn") + "/api/notify"
+        }
       }
       return null
     }
+
+    private fun normalizeHttpsUrl(rawValue: String): String? {
+      val cleaned = rawValue.trim().trim('"', '\'').trim().trimEnd('/')
+      if (cleaned.isBlank() || !cleaned.startsWith("https://")) return null
+      val uri = runCatching { java.net.URI(cleaned) }.getOrNull() ?: return null
+      val host = uri.host?.lowercase().orEmpty()
+      if (host.isBlank() || host == PLACEHOLDER_HOST || host == "example.com") return null
+      return cleaned
+    }
+
+    private const val PLACEHOLDER_HOST = "your-vercel-app.vercel.app"
   }
 }
