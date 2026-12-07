@@ -26,6 +26,7 @@ import com.example.data.remote.PresenceService
 import com.example.data.remote.StoriesService
 import com.example.data.remote.toHumanMessage
 import com.example.data.remote.unwrapFirestoreError
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -60,16 +62,24 @@ class ChatListViewModel(
 
   init {
     viewModelScope.launch {
-      chatService.cleanupExpiredRelayDocs(currentUserId)
+      try {
+        chatService.cleanupExpiredRelayDocs(currentUserId)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        // Best-effort relay cleanup must never crash startup
+      }
     }
     viewModelScope.launch {
-      baseChatsFlow
+      chatsState
+        .mapNotNull { (it as? UiState.Success)?.data }
         .map { chats ->
           (listOf(currentUserId) + chats.filter {
             it.status == ChatRequestStatus.ACCEPTED && !it.isBlockedAny
           }.map { it.partnerUid }).distinct().sorted()
         }
         .distinctUntilChanged()
+        .catch { /* Chat errors are surfaced via chatsState UiState.Error */ }
         .collect { ownerUids ->
           loadStoriesForOwners(ownerUids)
         }
@@ -218,10 +228,16 @@ class ChatListViewModel(
     val nowMs = System.currentTimeMillis()
     // Immediately prune locally expired items before fetching fresh ones
     _storyGroups.value = pruneExpiredGroups(_storyGroups.value, nowMs)
-    service.fetchActiveStoriesForOwners(ownerUids, currentUserId)
-      .onSuccess { freshGroups ->
-        _storyGroups.value = pruneExpiredGroups(freshGroups, System.currentTimeMillis())
-      }
+    try {
+      service.fetchActiveStoriesForOwners(ownerUids, currentUserId)
+        .onSuccess { freshGroups ->
+          _storyGroups.value = pruneExpiredGroups(freshGroups, System.currentTimeMillis())
+        }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      // Never crash main scope if stories query fails
+    }
   }
 
   private fun pruneExpiredGroups(

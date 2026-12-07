@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -186,7 +187,11 @@ class WebRtcCallManager(
     watchedIncomingUid = myUid
     incomingWatchJob?.cancel()
     incomingWatchJob = scope.launch {
-      signaling.observeIncomingCalls(myUid).collect { invite ->
+      signaling.observeIncomingCalls(myUid)
+        .catch { err ->
+          Log.w(TAG, "Incoming call listener error: ${err.javaClass.simpleName}")
+        }
+        .collect { invite ->
         val inActiveCall = _activeCall.value != null
         val filtered = if (inActiveCall) null else invite
         val previousId = _incomingInvite.value?.callId

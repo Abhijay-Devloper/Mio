@@ -647,4 +647,173 @@ class ExampleRobolectricTest {
       tempWebp.delete()
     }
   }
+
+  @Test
+  fun `chatListViewModel survives firestore errors in observeChats cleanup and stories without crashing`() {
+    val app = ApplicationProvider.getApplicationContext<Context>()
+    val throwingChatService = object : com.example.data.remote.ChatService {
+      override fun observeChats(myUid: String) = kotlinx.coroutines.flow.flow<List<com.example.data.model.ChatThreadPreview>> {
+        throw com.google.firebase.firestore.FirebaseFirestoreException(
+          "Simulated startup permission race",
+          com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED,
+        )
+      }
+
+      override suspend fun cleanupExpiredRelayDocs(myUid: String) {
+        throw IllegalStateException("Simulated cleanup error")
+      }
+
+      override fun observeChat(chatId: String, myUid: String) = kotlinx.coroutines.flow.flowOf<com.example.data.model.ChatThreadPreview?>(null)
+      override fun observeMessages(chatId: String, myUid: String, partnerDisplayName: String, partnerPublicKey: String) =
+        kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.ChatMessage>())
+      override suspend fun findUserByExactUsername(rawUsername: String, myUid: String) =
+        Result.success<com.example.data.model.UsernameClaim?>(null)
+      override suspend fun sendChatRequest(myProfile: com.example.data.model.UserProfile, target: com.example.data.model.UsernameClaim) =
+        Result.success("chat_1")
+      override suspend fun respondToChatRequest(chatId: String, accept: Boolean) = Result.success(Unit)
+      override suspend fun sendMessage(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, content: com.example.data.model.MessageContent, replyQuote: com.example.data.model.ReplyQuote?) =
+        Result.success(Unit)
+      override suspend fun retryFailedMessage(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, messageId: String) =
+        Result.success(Unit)
+      override suspend fun markChatAsRead(chatId: String, myUid: String, unreadMessageIds: List<String>, updateLastMessagePreviewStatus: Boolean) = Unit
+      override suspend fun syncOutgoingReceiptStatus(chatId: String, myUid: String, lastMessageStatus: com.example.data.model.MessageStatus?, lastMessageTimeMs: Long) = Unit
+      override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
+      override suspend fun acknowledgeIncomingDelivery(chatId: String, myUid: String, partnerPublicKey: String) = Unit
+      override suspend fun toggleReaction(chatId: String, messageId: String, myUid: String, emoji: String) = Result.success(Unit)
+      override suspend fun deleteMessageForMe(chatId: String, messageId: String, myUid: String) = Result.success(Unit)
+      override suspend fun deleteMessageForEveryone(chatId: String, messageId: String, myUid: String) = Result.success(Unit)
+      override suspend fun clearChatMessages(chatId: String, myUid: String) = Result.success(Unit)
+      override suspend fun blockUser(chatId: String, myUid: String, partnerUid: String, partnerUsername: String) = Result.success(Unit)
+      override suspend fun unblockUser(chatId: String, myUid: String, partnerUid: String) = Result.success(Unit)
+      override fun observeBlockedUsers(myUid: String) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.BlockRecord>())
+      override suspend fun unblockUserRecord(myUid: String, blockedUid: String) = Result.success(Unit)
+      override suspend fun submitReport(myUid: String, reportedUid: String, chatId: String, reason: com.example.data.model.ReportReason, excerpt: String?) = Result.success(Unit)
+    }
+
+    val noopPresenceService = object : com.example.data.remote.PresenceService {
+      override fun bindPresence(myUid: String, enabled: Boolean) = Unit
+      override suspend fun goOfflineAndClear(myUid: String, removeNode: Boolean) = Unit
+      override fun observeUserStatus(uid: String) = kotlinx.coroutines.flow.flowOf<com.example.data.model.PresenceStatus?>(null)
+      override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
+      override fun observeTyping(chatId: String, partnerUid: String) = kotlinx.coroutines.flow.flowOf(false)
+    }
+
+    val throwingStoriesService = object : com.example.data.remote.StoriesService {
+      override suspend fun fetchActiveStoriesForOwners(ownerUids: List<String>, myUid: String): Result<List<com.example.data.model.OwnerStoryGroup>> {
+        throw IllegalStateException("Simulated story query crash")
+      }
+      override suspend fun createStoryFromFile(profile: com.example.data.model.UserProfile, storyId: String, file: File, fileName: String, mimeType: String) =
+        Result.failure<com.example.data.model.StoryItem>(IllegalStateException("Unused"))
+      override suspend fun toggleLike(storyId: String, myUid: String) = Result.success(emptyList<String>())
+      override suspend fun deleteStory(story: com.example.data.model.StoryItem, myUid: String) = Result.success(Unit)
+    }
+
+    val vm = com.example.ui.chats.ChatListViewModel(
+      chatService = throwingChatService,
+      presenceService = noopPresenceService,
+      preferences = com.example.data.local.MioPreferences(app),
+      currentUserId = "uid_crash_test",
+      storiesService = throwingStoriesService,
+    )
+
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertTrue(vm.chatsState.value is com.example.data.model.UiState.Error)
+    vm.refreshStories()
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+  }
+
+  @Test
+  fun `room database migrates cleanly from v1 to v3 without losing messages`() = runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Context>()
+    val dbFile = app.getDatabasePath("test_migration_v1_to_v3.db")
+    dbFile.parentFile?.mkdirs()
+    dbFile.delete()
+
+    val openHelper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+      androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(app)
+        .name(dbFile.absolutePath)
+        .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(1) {
+          override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+            db.execSQL(
+              """
+              CREATE TABLE IF NOT EXISTS `local_messages` (
+                `id` TEXT NOT NULL,
+                `chatId` TEXT NOT NULL,
+                `ownerUid` TEXT NOT NULL,
+                `senderUid` TEXT NOT NULL,
+                `recipientUid` TEXT NOT NULL,
+                `type` TEXT NOT NULL,
+                `textBody` TEXT NOT NULL,
+                `moodId` TEXT,
+                `replyToMessageId` TEXT,
+                `replyToSenderName` TEXT,
+                `replyToSnippet` TEXT,
+                `status` TEXT NOT NULL,
+                `deletedForMe` INTEGER NOT NULL,
+                `deletedForEveryone` INTEGER NOT NULL,
+                `reactionsJson` TEXT NOT NULL,
+                `timestampMs` INTEGER NOT NULL,
+                PRIMARY KEY(`id`)
+              )
+              """.trimIndent()
+            )
+            db.execSQL(
+              "CREATE INDEX IF NOT EXISTS `index_local_messages_chatId_timestampMs` ON `local_messages` (`chatId`, `timestampMs`)"
+            )
+            db.execSQL(
+              """
+              INSERT INTO `local_messages` VALUES (
+                'legacy_1', 'c1', 'u1', 'u1', 'u2', 'text', 'Hello from v1',
+                NULL, NULL, NULL, NULL, 'sent', 0, 0, '{}', 1000
+              )
+              """.trimIndent()
+            )
+          }
+
+          override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        })
+        .build()
+    )
+    openHelper.writableDatabase.close()
+
+    val migratedDb = androidx.room.Room.databaseBuilder(
+      app,
+      com.example.data.local.MioDatabase::class.java,
+      dbFile.absolutePath,
+    )
+      .addMigrations(
+        com.example.data.local.MioDatabase.MIGRATION_1_2,
+        com.example.data.local.MioDatabase.MIGRATION_2_3,
+      )
+      .allowMainThreadQueries()
+      .build()
+
+    try {
+      val existing = migratedDb.localMessageDao().getById("legacy_1", "u1")
+      assertEquals("Hello from v1", existing?.textBody)
+      assertEquals(null, existing?.replyStoryId)
+      assertEquals(null, existing?.replyStoryImageUrl)
+    } finally {
+      migratedDb.close()
+      dbFile.delete()
+    }
+  }
+
+  @Test
+  fun `mainActivity launches and resumes without crashing`() {
+    val app = ApplicationProvider.getApplicationContext<Context>()
+    if (com.google.firebase.FirebaseApp.getApps(app).isEmpty()) {
+      val options = com.google.firebase.FirebaseOptions.Builder()
+        .setApplicationId("1:123456789012:android:abcdef123456")
+        .setApiKey("AIzaSyTestKeyForRobolectric1234567890")
+        .setProjectId("mio-test-project")
+        .build()
+      com.google.firebase.FirebaseApp.initializeApp(app, options)
+    }
+    val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup()
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    val activity = controller.get()
+    assertFalse(activity.isFinishing)
+    controller.pause().stop().destroy()
+  }
 }

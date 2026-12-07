@@ -24,6 +24,7 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Co
 import com.google.firebase.Firebase
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -151,7 +152,15 @@ class ProfileViewModel(
   val profileState: StateFlow<UiState<UserProfile?>> = authService.observeUserProfile(currentUserId)
     .map<UserProfile?, UiState<UserProfile?>> { profile ->
       if (profile != null) {
-        viewModelScope.launch { authService.syncPublicKeyIfNeeded(profile) }
+        viewModelScope.launch {
+          try {
+            authService.syncPublicKeyIfNeeded(profile)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            // Non-fatal background key sync
+          }
+        }
       }
       UiState.Success(profile)
     }

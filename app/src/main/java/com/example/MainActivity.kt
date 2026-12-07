@@ -601,7 +601,8 @@ private fun MioMainScaffold(
   val settings by preferences.settings.collectAsStateWithLifecycle(initialValue = MioUserSettings())
   val cryptoService: CryptoService = remember(context) { EcdhAesCryptoService(context.applicationContext) }
   val keyFingerprint by produceState(initialValue = "Loading...", key1 = currentUserId) {
-    value = cryptoService.getKeyFingerprint(currentUserId)
+    value = runCatching { cryptoService.getKeyFingerprint(currentUserId) }
+      .getOrDefault("Pending key setup")
   }
 
   val localMomentDao = remember(context) {
@@ -620,7 +621,10 @@ private fun MioMainScaffold(
     val db = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
     FirebaseMomentsRepository(db)
   }
-  val blockedUsers by chatRepo.observeBlockedUsers(currentUserId).collectAsStateWithLifecycle(initialValue = emptyList())
+  val blockedUsers by remember(chatRepo, currentUserId) {
+    chatRepo.observeBlockedUsers(currentUserId)
+      .catch { emit(emptyList()) }
+  }.collectAsStateWithLifecycle(initialValue = emptyList())
   val localMoments by localMomentDao.observeMoments(currentUserId).collectAsStateWithLifecycle(initialValue = emptyList())
   val cloudOwnMoments by remember(momentsRepo, currentUserId) {
     momentsRepo.observeUserMoments(currentUserId, isOwner = true)

@@ -80,7 +80,31 @@ class CloudinaryImageUploader(
     file: File,
     fileName: String,
     mimeType: String,
-  ): Result<String> = uploadImageFileWithMetadata(file, fileName, mimeType).map { it.secureUrl }
+  ): Result<String> = withContext(Dispatchers.IO) {
+    try {
+      require(file.exists() && file.isFile) {
+        "Could not process this photo. Please try another image."
+      }
+      val fileSize = file.length()
+      require(fileSize in 1L..MAX_UPLOAD_BYTES.toLong()) {
+        "Image size must be under 8 MB."
+      }
+      val safeFileName = fileName.trim().ifBlank { "mio_upload.webp" }
+      val mediaType = runCatching { mimeType.toMediaType() }.getOrElse { WEBP_MEDIA_TYPE }
+      executeUpload(
+        fileName = safeFileName,
+        body = file.asRequestBody(mediaType),
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: IOException) {
+      Log.w(TAG, "Cloudinary network error: ${e.javaClass.simpleName}")
+      Result.failure(IllegalStateException("Network error while uploading photo. Check your connection and retry."))
+    } catch (e: Exception) {
+      Log.w(TAG, "Cloudinary upload failure: ${e.javaClass.simpleName}")
+      Result.failure(e)
+    }
+  }
 
   override suspend fun uploadImageFileWithMetadata(
     file: File,
@@ -115,12 +139,29 @@ class CloudinaryImageUploader(
   private fun executeUpload(
     fileName: String,
     body: RequestBody,
-  ): Result<String> = executeUploadWithMetadata(fileName, body).map { it.secureUrl }
+  ): Result<String> {
+    val rawBodyResult = postUploadRequest(fileName, body)
+    return rawBodyResult.mapCatching { rawBody ->
+      parseCloudinarySecureUrl(rawBody)
+        ?: throw IllegalStateException("Image upload did not return a valid URL. Please try again.")
+    }
+  }
 
   private fun executeUploadWithMetadata(
     fileName: String,
     body: RequestBody,
   ): Result<CloudinaryUploadResult> {
+    val rawBodyResult = postUploadRequest(fileName, body)
+    return rawBodyResult.mapCatching { rawBody ->
+      parseCloudinaryUploadResult(rawBody)
+        ?: throw IllegalStateException("Image upload did not return a valid URL. Please try again.")
+    }
+  }
+
+  private fun postUploadRequest(
+    fileName: String,
+    body: RequestBody,
+  ): Result<String> {
     val requestBody = MultipartBody.Builder()
       .setType(MultipartBody.FORM)
       .addFormDataPart("upload_preset", uploadPreset)
@@ -144,15 +185,7 @@ class CloudinaryImageUploader(
           IllegalStateException("Unable to upload photo right now. Please try again.")
         )
       }
-
-      val parsed = parseCloudinaryUploadResult(rawBody)
-      if (parsed == null) {
-        Log.w(TAG, "Cloudinary upload succeeded but secure_url/public_id was missing or invalid")
-        return Result.failure(
-          IllegalStateException("Image upload did not return a valid URL. Please try again.")
-        )
-      }
-      Result.success(parsed)
+      Result.success(rawBody)
     }
   }
 
@@ -172,8 +205,14 @@ class CloudinaryImageUploader(
         .build()
     }
 
-    internal fun parseCloudinarySecureUrl(jsonBody: String): String? =
-      parseCloudinaryUploadResult(jsonBody)?.secureUrl
+    internal fun parseCloudinarySecureUrl(jsonBody: String): String? {
+      if (jsonBody.isBlank()) return null
+      return runCatching {
+        val obj = JSONObject(jsonBody)
+        val url = obj.optString("secure_url", "").trim()
+        url.takeIf { it.startsWith("https://") && it.length <= MAX_URL_LENGTH }
+      }.getOrNull()
+    }
 
     internal fun parseCloudinaryUploadResult(jsonBody: String): CloudinaryUploadResult? {
       if (jsonBody.isBlank()) return null
