@@ -12,6 +12,7 @@ In your **Vercel Project → Settings → Environment Variables**, add:
 - `CLOUDINARY_API_SECRET`: Your Cloudinary API Secret *(server-side only; never placed in Android)*
 - `METERED_API_KEY` *(optional, for TURN relay calls)*: Your Metered API key.
 - `METERED_APP_DOMAIN` *(optional)*: Your Metered domain (e.g. `mio.metered.live`).
+- `CRON_SECRET` *(optional, recommended)*: Secret token automatically sent by Vercel Cron when running the daily `/api/cleanup-messages` job (purges undelivered relay messages older than 7 days).
 
 ## 2. Deploy in Vercel (No Terminal Needed)
 1. Push/sync this repo to GitHub.

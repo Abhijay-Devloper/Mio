@@ -1,0 +1,656 @@
+package com.mio.app.ui.voice
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.RenderEffect
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import java.io.File
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sin
+
+/**
+ * Locked animation settings exported directly from Mio's preview (DO NOT CHANGE).
+ */
+object MioWaveConfig {
+    const val WAVE_STRENGTH_PX = 10f           // Wave strength: 10px
+    const val UNDERWATER_BLUR_PX = 5.0f        // Underwater Blur: 5.0px
+    const val FREQ_X = 0.0024f                 // Broad Lens X
+    const val FREQ_Y = 0.0105f                 // Broad Lens Y
+    const val SPEED = 1.0f                     // Speed: 1.0x
+    const val RISE_SECONDS = 0.65f             // Rapid rise to 75% (lower-quarter / below keyboard)
+    const val SLOWDOWN_SECONDS = 7.0f          // Smooth easeOutCubic rest at 69% (NO recording cutoff)
+    const val TOP_START_PCT = 1.02f
+    const val TOP_QUARTER_PCT = 0.75f
+    const val TOP_SETTLED_PCT = 0.69f
+    const val SURGE_DURATION_MS = 950f         // Primary curved dome wave upward surge on release
+    const val RIPPLE_DURATION_MS = 1250f       // Invisible follow-up wave ripple settle
+}
+
+/**
+ * Seamless AGSL water-refraction shader (Android 13+ / API 33+).
+ * Zero image boundaries = zero seam lines or duplicate glitches.
+ */
+private const val MIO_WATER_AGSL = """
+uniform shader content;
+uniform float2 resolution;
+uniform float time;
+uniform float scale;
+uniform float freqX;
+uniform float freqY;
+
+half4 main(float2 fragCoord) {
+    float2 p = fragCoord;
+    // Broad Lens smooth dual-sine wave field scrolling upward
+    float waveX = sin(p.y * freqY * 14.0 - time * 3.8) * 0.62
+                + cos((p.x * freqX + p.y * freqY) * 8.5 - time * 2.4) * 0.38;
+    float waveY = cos(p.x * freqX * 14.0 + time * 2.2) * 0.55
+                + sin(p.y * freqY * 11.0 - time * 3.1) * 0.45;
+
+    float2 offset = float2(waveX, waveY) * scale;
+    float2 samplePos = clamp(p + offset, float2(0.0), resolution - float2(1.0));
+    return content.eval(samplePos);
+}
+"""
+
+private enum class MioVoicePhase { IDLE, RECORDING, SENDING_SURGE, SENDING_RIPPLE }
+
+private fun clamp01(v: Float): Float = v.coerceIn(0f, 1f)
+private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+private fun smoothstep(t: Float): Float {
+    val x = clamp01(t)
+    return x * x * (3f - 2f * x)
+}
+private fun easeOutCubic(t: Float): Float = 1f - (1f - clamp01(t)).pow(3)
+private fun easeInOutCubic(t: Float): Float {
+    val x = clamp01(t)
+    return if (x < 0.5f) 4f * x * x * x else 1f - (-2f * x + 2f).pow(3) / 2f
+}
+
+/**
+ * Native Kotlin MediaRecorder helper that streams real microphone amplitude (0f..1f).
+ * Requires <uses-permission android:name="android.permission.RECORD_AUDIO" /> in AndroidManifest.xml.
+ */
+class MioVoiceRecorder(private val context: Context) {
+    private var recorder: MediaRecorder? = null
+    private var outputFile: File? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var active = false
+
+    fun start(onAmplitude: (Float) -> Unit): Boolean {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted || active) return false
+
+        return try {
+            val file = File(context.cacheDir, "mio_voice_${System.currentTimeMillis()}.m4a")
+            outputFile = file
+            val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(context)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+            mr.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(96_000)
+                setAudioSamplingRate(44_100)
+                setOutputFile(file.absolutePath)
+                prepare()
+                start()
+            }
+            recorder = mr
+            active = true
+
+            val poll = object : Runnable {
+                override fun run() {
+                    if (!active) return
+                    val raw = try {
+                        recorder?.maxAmplitude ?: 0 // 0..32767
+                    } catch (_: Exception) {
+                        0
+                    }
+                    // Silence dead-zone so |I||Il bars stay flat in silence and move strictly with voice
+                    val normalized = if (raw < 900) 0f else min(1f, (raw - 900f) / 14_000f)
+                    onAmplitude(normalized)
+                    handler.postDelayed(this, 33L)
+                }
+            }
+            handler.post(poll)
+            true
+        } catch (_: Exception) {
+            stop(discard = true)
+            false
+        }
+    }
+
+    fun stop(discard: Boolean): File? {
+        active = false
+        handler.removeCallbacksAndMessages(null)
+        val file = outputFile
+        try {
+            recorder?.stop()
+        } catch (_: Exception) {
+            if (discard) file?.delete()
+        } finally {
+            try { recorder?.release() } catch (_: Exception) {}
+            recorder = null
+        }
+        if (discard) {
+            file?.delete()
+            outputFile = null
+            return null
+        }
+        return file
+    }
+}
+
+/**
+ * Drop-in wrapper for Mio's chat screen.
+ *
+ * Usage:
+ * MioVoiceWaveScreen(
+ *     onSendVoiceNote = { file -> viewModel.sendVoiceMessage(file) }
+ * ) {
+ *     // Your existing LazyColumn / chat messages go here
+ * }
+ */
+@Composable
+fun MioVoiceWaveScreen(
+    modifier: Modifier = Modifier,
+    onSendVoiceNote: (File) -> Unit,
+    chatContent: @Composable () -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val recorder = remember { MioVoiceRecorder(context) }
+
+    var phase by remember { mutableStateOf(MioVoicePhase.IDLE) }
+    var elapsedSec by remember { mutableFloatStateOf(0f) }
+    var releaseStartTopPct by remember { mutableFloatStateOf(MioWaveConfig.TOP_START_PCT) }
+    var domeTopPct by remember { mutableFloatStateOf(MioWaveConfig.TOP_START_PCT) }
+    var domeOpacity by remember { mutableFloatStateOf(0f) }
+    var rippleScalePx by remember { mutableFloatStateOf(0f) }
+    var blurPx by remember { mutableFloatStateOf(0f) }
+    var veilOpacity by remember { mutableFloatStateOf(0f) }
+    var causticOpacity by remember { mutableFloatStateOf(0f) }
+    var statusOpacity by remember { mutableFloatStateOf(0f) }
+    var shaderTime by remember { mutableFloatStateOf(0f) }
+    var voiceLevel by remember { mutableFloatStateOf(0f) }
+
+    val runtimeShader = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            RuntimeShader(MIO_WATER_AGSL)
+        } else {
+            null
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { recorder.stop(discard = true) }
+    }
+
+    // 60fps frame-accurate animation driver matching preview physics exactly
+    LaunchedEffect(phase) {
+        if (phase == MioVoicePhase.IDLE) {
+            domeTopPct = MioWaveConfig.TOP_START_PCT
+            domeOpacity = 0f
+            rippleScalePx = 0f
+            blurPx = 0f
+            veilOpacity = 0f
+            causticOpacity = 0f
+            statusOpacity = 0f
+            voiceLevel = 0f
+            return@LaunchedEffect
+        }
+
+        val startNanos = withFrameNanos { it }
+        while (true) {
+            val nowNanos = withFrameNanos { it }
+            val elapsed = (nowNanos - startNanos) / 1_000_000_000f
+            elapsedSec = elapsed
+            shaderTime += (1f / 60f) * MioWaveConfig.SPEED
+
+            when (phase) {
+                MioVoicePhase.RECORDING -> {
+                    // Rise rapidly to 75%, smoothly decelerate (easeOutCubic) to a gentle rest at 69% by 7.0s (no cutoff)
+                    val riseT = easeOutCubic(clamp01(elapsed / MioWaveConfig.RISE_SECONDS))
+                    val crawlT = easeOutCubic(
+                        clamp01((elapsed - MioWaveConfig.RISE_SECONDS) / (MioWaveConfig.SLOWDOWN_SECONDS - MioWaveConfig.RISE_SECONDS))
+                    )
+                    val breath = sin(elapsed * 2.0f)
+                    val bobAmp = if (elapsed < MioWaveConfig.SLOWDOWN_SECONDS) lerp(0.85f, 0.25f, crawlT) else 0.25f
+
+                    val pct = if (elapsed < MioWaveConfig.RISE_SECONDS) {
+                        lerp(MioWaveConfig.TOP_START_PCT, MioWaveConfig.TOP_QUARTER_PCT, riseT)
+                    } else {
+                        lerp(MioWaveConfig.TOP_QUARTER_PCT, MioWaveConfig.TOP_SETTLED_PCT, crawlT) + (breath * bobAmp / 100f)
+                    }
+                    domeTopPct = pct
+
+                    val env = smoothstep(elapsed / 0.35f)
+                    domeOpacity = env * 0.94f
+                    rippleScalePx = MioWaveConfig.WAVE_STRENGTH_PX * (0.68f + 0.24f * breath) * env
+                    blurPx = MioWaveConfig.UNDERWATER_BLUR_PX * (0.22f + 0.08f * breath) * env
+                    veilOpacity = env * (0.28f + 0.08f * breath)
+                    causticOpacity = env * (0.35f + 0.18f * breath)
+                    statusOpacity = env
+                }
+
+                MioVoicePhase.SENDING_SURGE -> {
+                    val durSec = (MioWaveConfig.SURGE_DURATION_MS / 1000f) / MioWaveConfig.SPEED
+                    val t = clamp01(elapsed / durSec)
+                    val eased = easeInOutCubic(t)
+
+                    domeTopPct = lerp(releaseStartTopPct, -0.18f, eased)
+                    domeOpacity = lerp(0.95f, 0.25f, t * t)
+
+                    val waveArc = sin(clamp01(t * 0.85f + 0.15f) * PI.toFloat())
+                    rippleScalePx = MioWaveConfig.WAVE_STRENGTH_PX * 1.22f * waveArc
+                    blurPx = MioWaveConfig.UNDERWATER_BLUR_PX * 0.58f * (1f - t * 0.3f)
+                    veilOpacity = 0.45f * (1f - t * 0.4f)
+                    causticOpacity = 0.65f * sin(t * PI.toFloat())
+                    statusOpacity = 1f
+
+                    if (t >= 1f) {
+                        phase = MioVoicePhase.SENDING_RIPPLE
+                        break
+                    }
+                }
+
+                MioVoicePhase.SENDING_RIPPLE -> {
+                    // Follow-up visible wave bands stay completely hidden; only the water ripple distortion settles
+                    val durSec = (MioWaveConfig.RIPPLE_DURATION_MS / 1000f) / MioWaveConfig.SPEED
+                    val rt = clamp01(elapsed / durSec)
+                    val rippleEnv = sin(rt * PI.toFloat())
+
+                    domeOpacity = 0f
+                    rippleScalePx = MioWaveConfig.WAVE_STRENGTH_PX * 0.92f * rippleEnv
+                    blurPx = MioWaveConfig.UNDERWATER_BLUR_PX * 0.45f * rippleEnv
+                    veilOpacity = rippleEnv * 0.32f
+                    causticOpacity = rippleEnv * 0.65f
+                    statusOpacity = 1f - smoothstep((rt - 0.65f) / 0.35f)
+
+                    if (rt >= 1f) {
+                        phase = MioVoicePhase.IDLE
+                        break
+                    }
+                }
+
+                MioVoicePhase.IDLE -> break
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(0.dp))
+    ) {
+        // 1. Chat messages layer with seamless AGSL water refraction + underwater blur
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val hasEffect = rippleScalePx > 0.35f || blurPx > 0.2f
+                    if (hasEffect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val blurEffect = if (blurPx > 0.2f) {
+                            RenderEffect.createBlurEffect(
+                                max(0.5f, blurPx),
+                                max(0.5f, blurPx),
+                                Shader.TileMode.CLAMP
+                            )
+                        } else null
+
+                        val finalEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null && rippleScalePx > 0.35f) {
+                            runtimeShader.setFloatUniform("resolution", size.width, size.height)
+                            runtimeShader.setFloatUniform("time", shaderTime)
+                            runtimeShader.setFloatUniform("scale", rippleScalePx)
+                            runtimeShader.setFloatUniform("freqX", MioWaveConfig.FREQ_X)
+                            runtimeShader.setFloatUniform("freqY", MioWaveConfig.FREQ_Y)
+                            val shaderEffect = RenderEffect.createRuntimeShaderEffect(runtimeShader, "content")
+                            if (blurEffect != null) {
+                                RenderEffect.createChainEffect(blurEffect, shaderEffect)
+                            } else shaderEffect
+                        } else {
+                            blurEffect
+                        }
+                        renderEffect = finalEffect?.asComposeRenderEffect()
+                    } else {
+                        renderEffect = null
+                    }
+                }
+        ) {
+            chatContent()
+        }
+
+        // 2. Soft underwater veil
+        if (veilOpacity > 0.01f) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(veilOpacity)
+            ) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xDBFFFFFF),
+                            Color(0x9EF8F8FC),
+                            Color(0x24EBECEF),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.5f, size.height * 0.82f),
+                        radius = size.height * 0.72f
+                    )
+                )
+            }
+        }
+
+        // 3. Soft caustic light shimmer
+        if (causticOpacity > 0.01f) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(causticOpacity)
+            ) {
+                val shiftY = domeTopPct * size.height * 0.06f
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0x8CFFFFFF), Color.Transparent),
+                        center = Offset(size.width * 0.32f, size.height * 0.62f + shiftY),
+                        radius = size.width * 0.45f
+                    )
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0x6BDAE0F5), Color.Transparent),
+                        center = Offset(size.width * 0.72f, size.height * 0.48f + shiftY),
+                        radius = size.width * 0.42f
+                    )
+                )
+            }
+        }
+
+        // 4. Primary single smooth glassy curved dome wave (follow-up visible waves intentionally hidden)
+        if (domeOpacity > 0.01f) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(domeOpacity)
+            ) {
+                val topY = domeTopPct * size.height
+                val archHeight = with(density) { 54.dp.toPx() }
+                val overshoot = size.width * 0.26f
+
+                val domePath = Path().apply {
+                    moveTo(-overshoot, topY + archHeight)
+                    quadraticBezierTo(
+                        size.width * 0.5f, topY - archHeight,
+                        size.width + overshoot, topY + archHeight
+                    )
+                    lineTo(size.width + overshoot, size.height * 1.2f)
+                    lineTo(-overshoot, size.height * 1.2f)
+                    close()
+                }
+
+                // Translucent glassy water body
+                drawPath(
+                    path = domePath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0x52FFFFFF),
+                            Color(0x14EBF5FF),
+                            Color(0x28FFFFFF),
+                            Color(0x5EFFFFFF)
+                        ),
+                        startY = topY - archHeight,
+                        endY = size.height
+                    )
+                )
+
+                // Soft glowing wet crest rim
+                val crestPath = Path().apply {
+                    moveTo(-overshoot, topY + archHeight)
+                    quadraticBezierTo(
+                        size.width * 0.5f, topY - archHeight,
+                        size.width + overshoot, topY + archHeight
+                    )
+                }
+                drawPath(
+                    path = crestPath,
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color(0x0DFFFFFF),
+                            Color(0xCCC8E8FF),
+                            Color.White,
+                            Color(0xCCC8E8FF),
+                            Color(0x0DFFFFFF)
+                        )
+                    ),
+                    style = Stroke(width = with(density) { 4.dp.toPx() }, cap = StrokeCap.Round)
+                )
+            }
+        }
+
+        // 5. Floating status pill: "Listening..." while held, "Sending..." with blinking dots on release
+        if (statusOpacity > 0.01f) {
+            MioStatusPill(
+                label = if (phase == MioVoicePhase.RECORDING) "Listening" else "Sending",
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 96.dp)
+                    .graphicsLayer {
+                        alpha = statusOpacity
+                        translationY = lerp(14f, 0f, statusOpacity) * density.density
+                    }
+            )
+        }
+
+        // 6. Hold-to-record mic pill with real-voice-driven |I||Il equalizer bars
+        MioMicHoldPill(
+            isRecording = phase == MioVoicePhase.RECORDING,
+            voiceLevel = voiceLevel,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 26.dp)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        releaseStartTopPct = MioWaveConfig.TOP_START_PCT
+                        voiceLevel = 0f
+                        phase = MioVoicePhase.RECORDING
+                        recorder.start { amp -> voiceLevel = amp }
+
+                        val up = waitForUpOrCancellation()
+                        val audioFile = recorder.stop(discard = up == null)
+                        if (up != null) {
+                            releaseStartTopPct = domeTopPct
+                            phase = MioVoicePhase.SENDING_SURGE
+                            if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
+                                onSendVoiceNote(audioFile)
+                            }
+                        } else {
+                            phase = MioVoicePhase.IDLE
+                        }
+                    }
+                }
+        )
+    }
+}
+
+@Composable
+private fun MioStatusPill(label: String, modifier: Modifier = Modifier) {
+    val infinite = rememberInfiniteTransition(label = "mio_dots")
+    val dot1 by infinite.animateFloat(
+        initialValue = 0.25f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(600, easing = LinearEasing), RepeatMode.Reverse),
+        label = "d1"
+    )
+    val dot2 by infinite.animateFloat(
+        initialValue = 0.25f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(600, delayMillis = 180, easing = LinearEasing), RepeatMode.Reverse),
+        label = "d2"
+    )
+    val dot3 by infinite.animateFloat(
+        initialValue = 0.25f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(600, delayMillis = 360, easing = LinearEasing), RepeatMode.Reverse),
+        label = "d3"
+    )
+
+    Row(
+        modifier = modifier
+            .shadow(10.dp, RoundedCornerShape(999.dp), ambientColor = Color(0x24111318))
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xC2FFFFFF))
+            .border(1.dp, Color(0xEBFFFFFF), RoundedCornerShape(999.dp))
+            .padding(horizontal = 18.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = Color(0xFF14171F),
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Text(".", color = Color(0xFF14171F).copy(alpha = dot1), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        Text(".", color = Color(0xFF14171F).copy(alpha = dot2), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        Text(".", color = Color(0xFF14171F).copy(alpha = dot3), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun MioMicHoldPill(
+    isRecording: Boolean,
+    voiceLevel: Float,
+    modifier: Modifier = Modifier
+) {
+    val pulseInfinite = rememberInfiniteTransition(label = "mic_pulse")
+    val pulse by pulseInfinite.animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(675), RepeatMode.Reverse),
+        label = "pulse"
+    )
+    val phaseTick by pulseInfinite.animateFloat(
+        initialValue = 0f, targetValue = (2f * PI).toFloat(),
+        animationSpec = infiniteRepeatable(tween(460, easing = LinearEasing), RepeatMode.Restart),
+        label = "bar_phase"
+    )
+
+    // Symmetric |I||Il shape driven strictly by live microphone voiceLevel
+    val barWeights = remember { listOf(0.68f, 0.85f, 1.0f, 0.92f, 1.0f, 0.84f, 0.66f) }
+
+    Box(
+        modifier = modifier
+            .height(46.dp)
+            .width(if (isRecording) 98.dp else 82.dp)
+            .shadow(
+                elevation = if (isRecording) (12 + 6 * pulse).dp else 8.dp,
+                shape = RoundedCornerShape(999.dp),
+                ambientColor = Color(0x66111318)
+            )
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xFF14161B))
+            .border(1.5.dp, Color(0xD9FFFFFF), RoundedCornerShape(999.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (!isRecording) {
+            Icon(
+                imageVector = Icons.Rounded.Mic,
+                contentDescription = "Hold to record voice message",
+                tint = Color.White,
+                modifier = Modifier.size(20.dp)
+            )
+        } else {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                barWeights.forEachIndexed { i, weight ->
+                    val barHeight = if (voiceLevel <= 0.01f) {
+                        4.dp
+                    } else {
+                        val spread = 0.72f + 0.28f * sin(phaseTick + i * 1.15f)
+                        val px = 4f + voiceLevel.pow(0.85f) * 16f * weight * spread
+                        max(4f, px).dp
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(2.8.dp)
+                            .height(barHeight)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White)
+                    )
+                }
+            }
+        }
+    }
+}

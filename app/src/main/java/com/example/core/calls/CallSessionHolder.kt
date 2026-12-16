@@ -1,6 +1,7 @@
 package com.example.core.calls
 
 import android.content.Context
+import com.example.data.local.MioDatabase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,7 +36,15 @@ object CallSessionHolder {
       existing?.dispose()
       _isCallMinimized.value = false
       _remoteEndedCallId.value = null
-      val created = WebRtcCallManager(context.applicationContext)
+      val appCtx = context.applicationContext
+      val callLogDao = runCatching { MioDatabase.getInstance(appCtx).localCallLogDao() }.getOrNull()
+      val presenceService = com.example.data.remote.RtdbPresenceRepository()
+      val created = WebRtcCallManager(
+        context = appCtx,
+        callLogDao = callLogDao,
+        presenceService = presenceService,
+        ownerUid = uid,
+      )
       activeUid = uid
       activeManager = created
       return created

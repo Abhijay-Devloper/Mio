@@ -35,6 +35,8 @@ object MioColors {
   val SubtleBorder = Color(0xFF2C2C2E)
   val SlateBorder = Color(0xFF2C2C2E)
   val OnlineGreen = Color(0xFF22C55E)
+  val StoryUnseenDarkGreen = Color(0xFF14532D) // Dark green dot for unviewed partner stories
+  val StoryPeachDot = Color(0xFFFFB09C)        // Peach dot for Your Story indicator
   val BlushCrimsonSoft = RoseAccent
   val BlushCrimsonButton = RoseAccent
 
@@ -48,24 +50,27 @@ object MioColors {
   val WallpaperSentBubble = Color(0xBD2B2E38)
   val PureBlackReceivedBubble = Color(0xFF2E2E33)
   val PureBlackSentBubble = Color(0xFF1A1A1E)
+  val PureBlackSentBubbleFill = Color(0xFF1E1E24)
   val WallpaperHeaderPill = Color(0x992D2E35)
   val PureBlackHeaderPill = Color(0xFF1C1C20)
   val ComposerPillFill = Color(0xFF141416)
   val ComposerPillBorder = Color(0xFF28282C)
   val ComposerSendIdle = Color(0xFF34343A)
+  val ComposerHintText = Color(0xFF6E6E75)
+  val ComposerSendIconIdle = Color(0xFF8A8A92)
   val BubbleTimestamp = Color(0xB3FFFFFF)
   val HeaderSubtitleMuted = Color(0xCCFFFFFF)
 
-  // Apple-style Liquid Glass Optical Tokens
-  val GlassBarFill = Color(0x3814141C)
-  val GlassBarDeep = Color(0x4D0C0C12)
+  // Apple-style Liquid Glass Optical Tokens (uniform subtle neutral rim, zero colored edge lights)
+  val GlassBarFill = Color(0x2814141C)
+  val GlassBarDeep = Color(0x3D0C0C12)
   val GlassBarFallbackFill = Color(0xCC121218)
-  val GlassSurfaceFill = Color(0x4214141B)
-  val GlassSurfaceElevated = Color(0x521C1C24)
-  val GlassLensFill = Color(0x1CFFFFFF)
+  val GlassSurfaceFill = Color(0x3314141B)
+  val GlassSurfaceElevated = Color(0x421C1C24)
+  val GlassLensFill = Color(0x14FFFFFF)
   val GlassLensTint = Color(0x18FE8492)
-  val GlassRimBright = Color(0x8CEEEFF7)
-  val GlassRimMid = Color(0x33FFFFFF)
+  val GlassRimBright = Color(0x22FFFFFF)
+  val GlassRimMid = Color(0x20FFFFFF)
   val GlassRimSubtle = Color(0x1FFFFFFF)
   val GlassInnerShadow = Color(0x4D000000)
   val GlassCausticRose = Color(0x38FE8492)
@@ -75,10 +80,25 @@ object MioColors {
 
   // Chat Header Call Action Icon Tints
   val CallIconGreen = Color(0xFF2DC653)
+  val CallMissedRed = Color(0xFFEF5350)
   val VideoCallIconIce = Color(0xFFCAF0F8)
   val NavChatBlue = Color(0xFF38BDF8)
 
   // Chat List Row Divider (~15% pure white hairline, ~10% more visible than previous subtle tint)
   val ChatListDivider = Color(0x26FFFFFF)
+
+  // Voice Note Recording & Preview Pill Tokens (Pure Black dark theme)
+  val VoicePillIdleFill = Color(0xFF14161B)
+  val VoicePillIdleBorder = Color(0xD9FFFFFF)
+  val VoicePillIdleShadow = Color(0x66111318)
+  val VoiceRecordingRed = Color(0xFFE53935)
+  val VoiceRecordingRedSoft = Color(0x2EE53935)
+  val VoiceRecordingPillFill = Color(0xFF1E0D11)
+  val VoiceRecordingPillBorder = Color(0x8CE53935)
+  val VoicePreviewPillFill = Color(0xFF18141A)
+  val VoicePreviewPillBorder = Color(0x55FE8492)
+  val VoiceCancelHighlightFill = Color(0x33FF6B35)
+  val VoiceConfirmFill = RoseAccent
 }
+
 

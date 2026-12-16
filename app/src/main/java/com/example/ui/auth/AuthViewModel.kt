@@ -12,6 +12,7 @@ import androidx.credentials.exceptions.NoCredentialException
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.core.config.FirebaseAppGuard
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.remote.AuthService
@@ -40,13 +41,22 @@ import kotlinx.coroutines.withContext
 
 fun attemptAutoSignIn(
   context: Context,
-  credentialManager: CredentialManager,
+  credentialManager: CredentialManager?,
   onAuthSuccess: () -> Unit,
   onUnauthenticated: () -> Unit,
   scope: CoroutineScope,
 ) {
-  if (Firebase.auth.currentUser != null) {
+  val auth = FirebaseAppGuard.safeAuthOrNull(context)
+  if (auth == null) {
+    onUnauthenticated()
+    return
+  }
+  if (auth.currentUser != null) {
     onAuthSuccess()
+    return
+  }
+  if (credentialManager == null) {
+    onUnauthenticated()
     return
   }
   val clientId = try {
@@ -69,7 +79,7 @@ fun attemptAutoSignIn(
       val cred = credentialManager.getCredential(context, request).credential
       if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
         val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-        Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+        auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
         onAuthSuccess()
       } else {
         onUnauthenticated()
@@ -82,12 +92,21 @@ fun attemptAutoSignIn(
 
 fun onGoogleSignInClicked(
   context: Context,
-  credentialManager: CredentialManager,
+  credentialManager: CredentialManager?,
   onAuthSuccess: () -> Unit,
   onAuthError: (String) -> Unit,
   scope: CoroutineScope,
   onAuthCancelled: () -> Unit = {},
 ) {
+  val auth = FirebaseAppGuard.safeAuthOrNull(context)
+  if (auth == null) {
+    onAuthError("App services are still initializing. Please try again in a moment.")
+    return
+  }
+  if (credentialManager == null) {
+    onAuthError("Google Sign-In is not supported on this device/emulator.")
+    return
+  }
   val clientId = try {
     context.getString(R.string.default_web_client_id)
   } catch (_: Exception) {
@@ -105,7 +124,7 @@ fun onGoogleSignInClicked(
       val cred = credentialManager.getCredential(activityContext, request).credential
       if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
         val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-        Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+        auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
         onAuthSuccess()
       } else {
         onAuthError("Unexpected sign-in credential type.")
@@ -124,7 +143,7 @@ fun onGoogleSignInClicked(
 }
 
 fun performSignOut(
-  credentialManager: CredentialManager,
+  credentialManager: CredentialManager?,
   scope: CoroutineScope,
   onClearLocalArtifacts: suspend () -> Unit = {},
   onSignOutComplete: () -> Unit = {},
@@ -133,11 +152,11 @@ fun performSignOut(
     withContext(NonCancellable) {
       try {
         onClearLocalArtifacts()
-        credentialManager.clearCredentialState(ClearCredentialStateRequest())
+        credentialManager?.clearCredentialState(ClearCredentialStateRequest())
       } catch (e: Exception) {
         Log.w("Auth", "Failed to clear credential state: ${e.javaClass.simpleName}")
       } finally {
-        Firebase.auth.signOut()
+        runCatching { Firebase.auth.signOut() }
         onSignOutComplete()
       }
     }
@@ -232,6 +251,22 @@ class ProfileViewModel(
     }
   }
 
+  fun updateCategory(
+    category: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isSubmitting.value = true
+      _actionError.value = null
+      val result = authService.updateCategory(currentUserId, category)
+      result.onSuccess { onSuccess() }
+        .onFailure { err ->
+          _actionError.value = toHumanMessage(err, com.example.core.config.MioCopy.CATEGORY_SAVE_ERROR)
+        }
+      _isSubmitting.value = false
+    }
+  }
+
   fun updatePrivacy(isPrivate: Boolean, onSuccess: () -> Unit = {}) {
     viewModelScope.launch {
       _isSubmitting.value = true
@@ -286,6 +321,21 @@ class ProfileViewModel(
   fun updateSaveToGalleryDefault(enabled: Boolean) {
     viewModelScope.launch {
       authService.updateSaveToGalleryDefault(currentUserId, enabled)
+    }
+  }
+
+  fun updatePresenceAndReceiptSettings(
+    activeNowEnabled: Boolean,
+    lastActiveEnabled: Boolean,
+    readReceiptsEnabled: Boolean,
+  ) {
+    viewModelScope.launch {
+      authService.updatePresenceAndReceiptSettings(
+        uid = currentUserId,
+        activeNowEnabled = activeNowEnabled,
+        lastActiveEnabled = lastActiveEnabled,
+        readReceiptsEnabled = readReceiptsEnabled,
+      )
     }
   }
 

@@ -4,12 +4,20 @@ export interface PhoneFrameProps {
   children: React.ReactNode;
   showNotch?: boolean;
   notchTime?: string;
+  volume?: number;
+  showVolumeHud?: boolean;
+  onVolumeUp?: () => void;
+  onVolumeDown?: () => void;
 }
 
 export const PhoneFrame: React.FC<PhoneFrameProps> = ({
   children,
   showNotch = false,
   notchTime = "7:26",
+  volume = 75,
+  showVolumeHud = false,
+  onVolumeUp,
+  onVolumeDown,
 }) => {
   return (
     <div className="relative flex items-center justify-center p-4 sm:p-8">
@@ -21,13 +29,34 @@ export const PhoneFrame: React.FC<PhoneFrameProps> = ({
         }}
       >
         {/* Hardware side button accents */}
-        <div className="absolute -left-[13px] top-[140px] w-[3px] h-[32px] bg-[#3a3a3c] rounded-l-sm" />
-        <div className="absolute -left-[13px] top-[190px] w-[3px] h-[55px] bg-[#3a3a3c] rounded-l-sm" />
-        <div className="absolute -left-[13px] top-[255px] w-[3px] h-[55px] bg-[#3a3a3c] rounded-l-sm" />
-        <div className="absolute -right-[13px] top-[180px] w-[3px] h-[80px] bg-[#3a3a3c] rounded-r-sm" />
+        <div className="absolute -left-[13px] top-[140px] w-[3px] h-[32px] bg-[#3a3a3c] rounded-l-sm" title="Silent Switch" />
+        <div 
+          onClick={onVolumeUp}
+          className="absolute -left-[13px] top-[190px] w-[3px] h-[55px] bg-[#3a3a3c] rounded-l-sm cursor-pointer hover:bg-white/60 transition-colors"
+          title="Volume Up (Hardware Button)"
+        />
+        <div 
+          onClick={onVolumeDown}
+          className="absolute -left-[13px] top-[255px] w-[3px] h-[55px] bg-[#3a3a3c] rounded-l-sm cursor-pointer hover:bg-white/60 transition-colors"
+          title="Volume Down (Hardware Button)"
+        />
+        <div className="absolute -right-[13px] top-[180px] w-[3px] h-[80px] bg-[#3a3a3c] rounded-r-sm" title="Side Button" />
 
         {/* Screen Bezel & Display Viewport (Exact 390x844 active content area) */}
         <div className="relative w-full h-full rounded-[44px] overflow-hidden bg-black flex flex-col">
+          {/* Temporary Volume HUD Overlay */}
+          {showVolumeHud && (
+            <div className="absolute top-20 left-1/2 -translate-x-1/2 z-50 bg-[#1C1C1E]/95 backdrop-blur-xl border border-white/15 px-4 py-2.5 rounded-2xl shadow-2xl flex items-center space-x-3 text-white pointer-events-none animate-fade-in">
+              <svg className="w-5 h-5 fill-white" viewBox="0 0 24 24">
+                <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>
+              </svg>
+              <div className="w-28 h-1.5 bg-white/20 rounded-full overflow-hidden">
+                <div className="h-full bg-white rounded-full transition-all duration-150" style={{ width: `${volume}%` }} />
+              </div>
+              <span className="text-xs font-semibold w-8 text-right">{volume}%</span>
+            </div>
+          )}
+
           {/* Optional Classic Notch Header for Wallpaper view (Images 2 and 3) */}
           {showNotch && (
             <div className="absolute top-0 inset-x-0 z-40 pt-2 px-7 flex items-center justify-between text-white pointer-events-none">

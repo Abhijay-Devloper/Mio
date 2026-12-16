@@ -45,11 +45,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import com.example.core.config.MioConstants
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
@@ -76,6 +78,7 @@ fun SearchScreen(
   onOpenChat: (String) -> Unit,
   onOpenUserProfile: (uid: String, username: String, displayName: String) -> Unit = { _, _, _ -> },
   existingChats: List<ChatThreadPreview> = emptyList(),
+  partnerAvatarUrls: Map<String, String> = emptyMap(),
 ) {
   var query by rememberSaveable { mutableStateOf("") }
 
@@ -211,6 +214,7 @@ fun SearchScreen(
                     .padding(vertical = 2.dp)
                     .testTag("search_result_profile_target"),
                 ) {
+                  val resultAvatarUrl = partnerAvatarUrls[searchResult.uid].orEmpty()
                   Surface(
                     shape = CircleShape,
                     color = MioColors.RoseAccent.copy(alpha = 0.2f),
@@ -218,12 +222,32 @@ fun SearchScreen(
                     modifier = Modifier.size(46.dp),
                   ) {
                     Box(contentAlignment = Alignment.Center) {
-                      Text(
-                        text = searchResult.username.take(1).uppercase(),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MioColors.RoseAccent,
-                        fontWeight = FontWeight.Bold,
-                      )
+                      if (resultAvatarUrl.isNotBlank()) {
+                        var imageLoaded by remember(resultAvatarUrl) { mutableStateOf(false) }
+                        if (!imageLoaded) {
+                          Text(
+                            text = searchResult.username.take(1).uppercase(),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MioColors.RoseAccent,
+                            fontWeight = FontWeight.Bold,
+                          )
+                        }
+                        AsyncImage(
+                          model = resultAvatarUrl,
+                          contentDescription = searchResult.displayName.ifBlank { searchResult.username },
+                          contentScale = ContentScale.Crop,
+                          onSuccess = { imageLoaded = true },
+                          onError = { imageLoaded = false },
+                          modifier = Modifier.fillMaxSize().clip(CircleShape),
+                        )
+                      } else {
+                        Text(
+                          text = searchResult.username.take(1).uppercase(),
+                          style = MaterialTheme.typography.titleMedium,
+                          color = MioColors.RoseAccent,
+                          fontWeight = FontWeight.Bold,
+                        )
+                      }
                     }
                   }
                   Column {
@@ -343,6 +367,7 @@ fun SearchScreen(
             items(matchedExistingChats, key = { it.chatId }) { chat ->
               ConversationSearchPillRow(
                 chat = chat,
+                partnerAvatarUrl = partnerAvatarUrls[chat.partnerUid].orEmpty(),
                 onClick = { onOpenChat(chat.chatId) },
                 onAvatarClick = {
                   onOpenUserProfile(chat.partnerUid, chat.partnerUsername, chat.partnerDisplayName)
@@ -361,6 +386,7 @@ fun SearchScreen(
             MioEmptyState(
               title = "Search contacts",
               body = "Type a partner's name or exact @username to find conversations and add new connections.",
+              iconRes = R.drawable.ic_person_add,
             )
           }
         }
@@ -372,6 +398,7 @@ fun SearchScreen(
 @Composable
 private fun ConversationSearchPillRow(
   chat: ChatThreadPreview,
+  partnerAvatarUrl: String = "",
   onClick: () -> Unit,
   onAvatarClick: () -> Unit = {},
 ) {
@@ -402,7 +429,6 @@ private fun ConversationSearchPillRow(
         Box(
           modifier = Modifier
             .size(46.dp)
-            .clip(CircleShape)
             .clickable(onClick = onAvatarClick)
             .testTag("search_avatar_${chat.chatId}"),
         ) {
@@ -413,7 +439,25 @@ private fun ConversationSearchPillRow(
               .background(MioColors.PureBlack),
             contentAlignment = Alignment.Center,
           ) {
-            if (chat.isMipActive) {
+            if (partnerAvatarUrl.isNotBlank()) {
+              var imageLoaded by remember(partnerAvatarUrl) { mutableStateOf(false) }
+              if (!imageLoaded) {
+                Icon(
+                  painter = painterResource(id = R.drawable.ic_chat_avatar),
+                  contentDescription = null,
+                  tint = Color.White,
+                  modifier = Modifier.size(24.dp),
+                )
+              }
+              AsyncImage(
+                model = partnerAvatarUrl,
+                contentDescription = chat.partnerDisplayName,
+                contentScale = ContentScale.Crop,
+                onSuccess = { imageLoaded = true },
+                onError = { imageLoaded = false },
+                modifier = Modifier.fillMaxSize(),
+              )
+            } else if (chat.isMipActive) {
               WaxSealEmblem(size = 34.dp)
             } else {
               Icon(
@@ -422,6 +466,11 @@ private fun ConversationSearchPillRow(
                 tint = Color.White,
                 modifier = Modifier.size(24.dp),
               )
+            }
+          }
+          if (partnerAvatarUrl.isNotBlank() && chat.isMipActive) {
+            Box(modifier = Modifier.align(Alignment.TopEnd)) {
+              WaxSealEmblem(size = 15.dp)
             }
           }
           if (isOnline) {

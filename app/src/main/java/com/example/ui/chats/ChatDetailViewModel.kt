@@ -6,6 +6,8 @@ import com.example.core.config.CatMood
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
 import com.example.core.feedback.MoodFeedbackManager
+import com.example.core.media.formatVoiceDuration
+import com.example.core.media.resolveAudioDurationMs
 import com.example.data.local.UserSettingsStore
 import com.example.data.model.ChatMessage
 import com.example.data.model.ChatRequestStatus
@@ -43,6 +45,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatDetailViewModel(
@@ -59,10 +62,22 @@ class ChatDetailViewModel(
   private var lastTypingWriteMs: Long = 0L
   private var isTypingSent: Boolean = false
   private var lastSendAtMs: Long = 0L
+  private var lastSentBody: String? = null
+  private var lastSentMood: CatMood? = null
   private val lastMarkedReadIds = mutableSetOf<String>()
   private var lastMarkedUnreadCount: Int = -1
   private val seenMoodIds = mutableSetOf<String>()
   private var initialMessagesSynced = false
+
+  private data class OutgoingReceiptSyncKey(
+    val chatId: String,
+    val lastMessageStatus: MessageStatus?,
+    val lastMessageTimeMs: Long,
+    val partnerLastReadAtMs: Long,
+    val partnerLastDeliveredMessageId: String,
+    val partnerLastReadMessageId: String,
+    val partnerRepliedAtMs: Long,
+  )
 
   private val baseChatFlow: Flow<ChatThreadPreview?> = chatService.observeChat(chatId, currentUserId)
 
@@ -70,12 +85,32 @@ class ChatDetailViewModel(
     viewModelScope.launch {
       baseChatFlow
         .map { chat ->
-          if (
-            chat != null &&
-            chat.lastMessageSenderUid == currentUserId &&
-            (chat.lastMessageStatus == MessageStatus.DELIVERED || chat.lastMessageStatus == MessageStatus.READ)
-          ) {
-            Triple(chat.chatId, chat.lastMessageStatus, chat.lastMessageTimeMs)
+          if (chat != null && chat.status == ChatRequestStatus.ACCEPTED && !chat.isBlockedAny) {
+            val isMine = chat.lastMessageSenderUid == currentUserId
+            val effectiveStatus = if (isMine) chat.lastMessageStatus else null
+            val partnerRepliedAtMs = if (chat.lastMessageSenderUid.isNotBlank() && !isMine) {
+              chat.lastMessageTimeMs
+            } else {
+              0L
+            }
+            val shouldSync = (isMine && (effectiveStatus == MessageStatus.DELIVERED || effectiveStatus == MessageStatus.READ)) ||
+              chat.partnerLastReadAtMs > 0L ||
+              chat.partnerLastDeliveredMessageId.isNotBlank() ||
+              chat.partnerLastReadMessageId.isNotBlank() ||
+              partnerRepliedAtMs > 0L
+            if (shouldSync) {
+              OutgoingReceiptSyncKey(
+                chatId = chat.chatId,
+                lastMessageStatus = effectiveStatus,
+                lastMessageTimeMs = chat.lastMessageTimeMs,
+                partnerLastReadAtMs = chat.partnerLastReadAtMs,
+                partnerLastDeliveredMessageId = chat.partnerLastDeliveredMessageId,
+                partnerLastReadMessageId = chat.partnerLastReadMessageId,
+                partnerRepliedAtMs = partnerRepliedAtMs,
+              )
+            } else {
+              null
+            }
           } else {
             null
           }
@@ -85,10 +120,14 @@ class ChatDetailViewModel(
         .collect { receipt ->
           if (receipt != null) {
             chatService.syncOutgoingReceiptStatus(
-              chatId = receipt.first,
+              chatId = receipt.chatId,
               myUid = currentUserId,
-              lastMessageStatus = receipt.second,
-              lastMessageTimeMs = receipt.third,
+              lastMessageStatus = receipt.lastMessageStatus,
+              lastMessageTimeMs = receipt.lastMessageTimeMs,
+              partnerLastReadAtMs = receipt.partnerLastReadAtMs,
+              partnerRepliedAtMs = receipt.partnerRepliedAtMs,
+              partnerLastDeliveredMessageId = receipt.partnerLastDeliveredMessageId,
+              partnerLastReadMessageId = receipt.partnerLastReadMessageId,
             )
           }
         }
@@ -135,17 +174,29 @@ class ChatDetailViewModel(
       }
     }
 
+  val readReceiptsEnabled: StateFlow<Boolean> = preferences.settings
+    .map { it.readReceiptsEnabled }
+    .distinctUntilChanged()
+    .stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000L),
+      initialValue = true,
+    )
+
   val chatState: StateFlow<UiState<ChatThreadPreview?>> = combine(
     baseChatFlow,
     rtdbOverlayFlow,
     firestoreTypingFlow,
-  ) { chat, (presence, rtdbTyping), fsTyping ->
+    preferences.settings,
+  ) { chat, (presence, rtdbTyping), fsTyping, userSettings ->
+    val allowOnline = userSettings.activeNowEnabled && userSettings.showOnlineStatus
+    val allowLastActive = userSettings.lastActiveEnabled
     val enriched = chat?.let {
       if (it.status == ChatRequestStatus.ACCEPTED && !it.isBlockedAny) {
         it.copy(
           partnerTyping = fsTyping || rtdbTyping,
-          partnerOnline = presence?.isOnline == true,
-          partnerLastActiveMs = presence?.lastActiveMs ?: 0L,
+          partnerOnline = allowOnline && (presence?.isOnline == true),
+          partnerLastActiveMs = if (allowLastActive) (presence?.lastActiveMs ?: 0L) else 0L,
         )
       } else {
         it.copy(
@@ -220,6 +271,7 @@ class ChatDetailViewModel(
     val snippet = when (val c = message.content) {
       is MessageContent.Text -> c.body
       is MessageContent.Mood -> if (c.caption.isNotBlank()) "${c.mood.label} cat · ${c.caption}" else "${c.mood.label} mood cat"
+      is MessageContent.Voice -> "${MioCopy.VOICE_NOTE_LABEL} (${formatVoiceDuration(c.durationMs)})"
     }
     _replyQuote.value = ReplyQuote(
       messageId = message.id,
@@ -291,8 +343,13 @@ class ChatDetailViewModel(
     if (mood == null && trimmed.isEmpty()) return false
 
     val now = System.currentTimeMillis()
-    if (now - lastSendAtMs < MioConstants.SEND_DEBOUNCE_MS) return false
+    val isDuplicateTap = trimmed == lastSentBody &&
+      mood == lastSentMood &&
+      (now - lastSendAtMs) < MioConstants.SEND_DEBOUNCE_MS
+    if (isDuplicateTap) return false
     lastSendAtMs = now
+    lastSentBody = trimmed
+    lastSentMood = mood
 
     val content = if (mood != null) {
       MessageContent.Mood(mood, trimmed)
@@ -308,8 +365,10 @@ class ChatDetailViewModel(
 
     viewModelScope.launch {
       if (wasTyping) {
-        chatService.setTyping(chatId, currentUserId, false)
-        presenceService.setTyping(chatId, currentUserId, false)
+        launch {
+          chatService.setTyping(chatId, currentUserId, false)
+          presenceService.setTyping(chatId, currentUserId, false)
+        }
       }
       chatService.sendMessage(chat, myProfile, content, quote)
         .onSuccess {
@@ -320,6 +379,49 @@ class ChatDetailViewModel(
         }
     }
     return true
+  }
+
+  fun sendVoiceNote(chat: ChatThreadPreview, myProfile: UserProfile, audioFile: File) {
+    if (!audioFile.exists() || audioFile.length() <= 0L) {
+      runCatching { audioFile.delete() }
+      return
+    }
+    if (audioFile.length() > MioConstants.VOICE_NOTE_MAX_BYTES) {
+      runCatching { audioFile.delete() }
+      _bannerNotice.value = MioCopy.VOICE_TOO_LARGE_ERROR
+      return
+    }
+
+    val durationMs = resolveAudioDurationMs(audioFile)
+    val quote = _replyQuote.value
+    _replyQuote.value = null
+    typingJob?.cancel()
+    val wasTyping = isTypingSent
+    isTypingSent = false
+
+    viewModelScope.launch {
+      if (wasTyping) {
+        launch {
+          chatService.setTyping(chatId, currentUserId, false)
+          presenceService.setTyping(chatId, currentUserId, false)
+        }
+      }
+      chatService.sendMessage(
+        chat = chat,
+        myProfile = myProfile,
+        content = MessageContent.Voice(
+          filePath = audioFile.absolutePath,
+          durationMs = durationMs,
+        ),
+        replyQuote = quote,
+      )
+        .onSuccess {
+          preferences.setChatClearedAt(currentUserId, chat.chatId, 0L)
+        }
+        .onFailure { err ->
+          _bannerNotice.value = toHumanMessage(err, "Voice note could not be sent.")
+        }
+    }
   }
 
   fun retryFailedMessage(chat: ChatThreadPreview, myProfile: UserProfile, messageId: String) {
@@ -435,6 +537,9 @@ class ChatDetailViewModel(
   }
 
   private suspend fun handleIncomingEffects(chat: ChatThreadPreview, messages: List<ChatMessage>) {
+    val prefs = runCatching { preferences.settings.first() }
+      .getOrDefault(com.example.data.local.MioUserSettings())
+
     // 1. Mark unread incoming messages as read once per unread batch
     val unreadIds = messages
       .filter { it.recipientUid == currentUserId && it.status != MessageStatus.READ }
@@ -450,6 +555,7 @@ class ChatDetailViewModel(
         myUid = currentUserId,
         unreadMessageIds = newUnreadIds,
         updateLastMessagePreviewStatus = chat.lastMessageSenderUid != currentUserId,
+        sendReadReceipt = prefs.readReceiptsEnabled,
       )
     }
 
@@ -459,7 +565,6 @@ class ChatDetailViewModel(
       initialMessagesSynced = true
       return
     }
-    val prefs = preferences.settings.first()
     for (msg in messages) {
       if (msg.id !in seenMoodIds) {
         seenMoodIds.add(msg.id)
@@ -479,9 +584,10 @@ class ChatDetailViewModel(
     typingJob?.cancel()
     if (isTypingSent) {
       isTypingSent = false
-      CoroutineScope(Dispatchers.IO + NonCancellable).launch {
-        chatService.setTyping(chatId, currentUserId, false)
-        presenceService.setTyping(chatId, currentUserId, false)
+      val handler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+      CoroutineScope(Dispatchers.IO + NonCancellable + handler).launch {
+        runCatching { chatService.setTyping(chatId, currentUserId, false) }
+        runCatching { presenceService.setTyping(chatId, currentUserId, false) }
       }
     }
   }

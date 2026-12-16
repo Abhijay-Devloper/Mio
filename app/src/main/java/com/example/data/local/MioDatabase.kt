@@ -8,13 +8,14 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-  entities = [LocalMessageEntity::class, LocalMomentEntity::class],
-  version = 3,
+  entities = [LocalMessageEntity::class, LocalMomentEntity::class, LocalCallLogEntity::class],
+  version = 5,
   exportSchema = false,
 )
 abstract class MioDatabase : RoomDatabase() {
   abstract fun localMessageDao(): LocalMessageDao
   abstract fun localMomentDao(): LocalMomentDao
+  abstract fun localCallLogDao(): LocalCallLogDao
 
   companion object {
     @Volatile
@@ -50,6 +51,44 @@ abstract class MioDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_3_4 = object : Migration(3, 4) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `local_messages` ADD COLUMN `audioFilePath` TEXT")
+        db.execSQL("ALTER TABLE `local_messages` ADD COLUMN `audioDurationMs` INTEGER NOT NULL DEFAULT 0")
+      }
+    }
+
+    val MIGRATION_4_5 = object : Migration(4, 5) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `local_call_logs` (
+            `id` TEXT NOT NULL,
+            `ownerUid` TEXT NOT NULL,
+            `chatId` TEXT NOT NULL,
+            `peerUid` TEXT NOT NULL,
+            `peerName` TEXT NOT NULL,
+            `peerUsername` TEXT NOT NULL,
+            `peerAvatarUrl` TEXT NOT NULL DEFAULT '',
+            `isOutgoing` INTEGER NOT NULL,
+            `callType` TEXT NOT NULL,
+            `status` TEXT NOT NULL,
+            `wasConnected` INTEGER NOT NULL,
+            `timestampMs` INTEGER NOT NULL,
+            `durationSec` INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(`id`)
+          )
+          """.trimIndent()
+        )
+        db.execSQL(
+          """
+          CREATE INDEX IF NOT EXISTS `index_local_call_logs_ownerUid_timestampMs`
+          ON `local_call_logs` (`ownerUid`, `timestampMs`)
+          """.trimIndent()
+        )
+      }
+    }
+
     fun getInstance(context: Context): MioDatabase {
       return instance ?: synchronized(this) {
         instance ?: Room.databaseBuilder(
@@ -57,7 +96,7 @@ abstract class MioDatabase : RoomDatabase() {
           MioDatabase::class.java,
           "mio_local_history.db",
         )
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
           .fallbackToDestructiveMigration(dropAllTables = true)
           .build()
           .also { instance = it }

@@ -37,6 +37,12 @@ interface PublicProfileService {
     fileName: String,
     mimeType: String,
   ): Result<String> = Result.failure(UnsupportedOperationException("File upload not implemented"))
+  suspend fun uploadProfileBannerFile(
+    uid: String,
+    file: File,
+    fileName: String,
+    mimeType: String,
+  ): Result<String> = Result.failure(UnsupportedOperationException("File upload not implemented"))
 }
 
 interface MomentsService {
@@ -128,7 +134,9 @@ class FirebasePublicProfileRepository(
     val cleanDisplay = profile.displayName.trim().ifBlank { profile.username }
       .take(MioConstants.MAX_DISPLAY_NAME_LENGTH)
     val cleanBio = profile.bio.trim().take(MAX_BIO_LENGTH)
+    val cleanCategory = profile.category.trim().take(MioConstants.MAX_PROFILE_CATEGORY_LENGTH)
     val cleanAvatarUrl = profile.resolvedAvatarUrl().trim().take(MAX_AVATAR_URL_LENGTH)
+    val cleanBannerUrl = profile.bannerUrl.trim().take(MAX_AVATAR_URL_LENGTH)
     val cleanPartnerName = activeMipPartnerName?.trim()?.take(MioConstants.MAX_DISPLAY_NAME_LENGTH).orEmpty()
     val safeConnections = connectionsCount.coerceIn(0, MAX_CONNECTIONS_COUNT)
     val isMipActive = cleanPartnerName.isNotBlank()
@@ -143,8 +151,14 @@ class FirebasePublicProfileRepository(
           put("displayName", cleanDisplay)
           put("publicKey", profile.publicKey)
           put("bio", cleanBio)
+          if (cleanCategory.isNotBlank()) {
+            put("category", cleanCategory)
+          }
           if (cleanAvatarUrl.isNotBlank()) {
             put("avatarUrl", cleanAvatarUrl)
+          }
+          if (cleanBannerUrl.isNotBlank()) {
+            put("bannerUrl", cleanBannerUrl)
           }
           put("connectionsCount", safeConnections)
           put("mipActive", isMipActive)
@@ -162,7 +176,9 @@ class FirebasePublicProfileRepository(
           existing.username != profile.username.lowercase() ||
           existing.displayName != cleanDisplay ||
           existing.bio != cleanBio ||
+          existing.category != cleanCategory ||
           (cleanAvatarUrl.isNotBlank() && existing.resolvedAvatarUrl() != cleanAvatarUrl) ||
+          (cleanBannerUrl.isNotBlank() && existing.bannerUrl != cleanBannerUrl) ||
           existing.publicKey != profile.publicKey ||
           existing.connectionsCount != safeConnections ||
           existing.mipActive != isMipActive ||
@@ -175,8 +191,12 @@ class FirebasePublicProfileRepository(
             put("displayName", cleanDisplay)
             put("publicKey", profile.publicKey)
             put("bio", cleanBio)
+            put("category", cleanCategory)
             if (cleanAvatarUrl.isNotBlank()) {
               put("avatarUrl", cleanAvatarUrl)
+            }
+            if (cleanBannerUrl.isNotBlank()) {
+              put("bannerUrl", cleanBannerUrl)
             }
             put("connectionsCount", safeConnections)
             put("mipActive", isMipActive)
@@ -246,23 +266,97 @@ class FirebasePublicProfileRepository(
     }
   }
 
+  override suspend fun uploadProfileBannerFile(
+    uid: String,
+    file: File,
+    fileName: String,
+    mimeType: String,
+  ): Result<String> {
+    return try {
+      val signedInUid = requireUserId()
+      check(signedInUid == uid) { "Signed-in user mismatch." }
+      require(file.exists() && file.length() in 1L..MAX_UPLOAD_BYTES.toLong()) {
+        "Photo size must be under 8 MB."
+      }
+
+      val secureUrl = imageUploader.uploadImageFile(
+        file = file,
+        fileName = fileName,
+        mimeType = mimeType,
+      ).getOrThrow().take(MAX_AVATAR_URL_LENGTH)
+
+      persistBannerUrl(uid, secureUrl)
+      Result.success(secureUrl)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "Profile banner file upload failed: ${e.javaClass.simpleName}")
+      Result.failure(e)
+    }
+  }
+
   private suspend fun persistAvatarUrl(uid: String, secureUrl: String) {
+    persistProfileMediaField(uid = uid, field = "avatarUrl", secureUrl = secureUrl)
+  }
+
+  private suspend fun persistBannerUrl(uid: String, secureUrl: String) {
+    persistProfileMediaField(uid = uid, field = "bannerUrl", secureUrl = secureUrl)
+  }
+
+  private suspend fun persistProfileMediaField(
+    uid: String,
+    field: String,
+    secureUrl: String,
+  ) {
     db.collection("users").document(uid)
       .update(
         mapOf(
-          "avatarUrl" to secureUrl,
+          field to secureUrl,
           "updatedAt" to FieldValue.serverTimestamp(),
         )
       ).await()
 
-    runCatching {
-      db.collection("publicProfiles").document(uid)
-        .update(
-          mapOf(
-            "avatarUrl" to secureUrl,
-            "updatedAt" to FieldValue.serverTimestamp(),
-          )
-        ).await()
+    val pubRef = db.collection("publicProfiles").document(uid)
+    val pubSnap = pubRef.get().await()
+    if (pubSnap.exists()) {
+      pubRef.update(
+        mapOf(
+          field to secureUrl,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).await()
+    } else {
+      val userDoc = db.collection("users").document(uid).get().await()
+        .toObject(UserProfile::class.java)
+      if (userDoc != null && userDoc.username.isNotBlank() && userDoc.publicKey.isNotBlank()) {
+        val cleanDisplay = userDoc.displayName.trim().ifBlank { userDoc.username }
+          .take(MioConstants.MAX_DISPLAY_NAME_LENGTH)
+        val cleanAvatar = if (field == "avatarUrl") secureUrl else userDoc.resolvedAvatarUrl().trim().take(MAX_AVATAR_URL_LENGTH)
+        val cleanBanner = if (field == "bannerUrl") secureUrl else userDoc.bannerUrl.trim().take(MAX_AVATAR_URL_LENGTH)
+        val createPayload = buildMap<String, Any> {
+          put("uid", uid)
+          put("username", userDoc.username.lowercase())
+          put("displayName", cleanDisplay)
+          put("publicKey", userDoc.publicKey)
+          put("bio", userDoc.bio.trim().take(MAX_BIO_LENGTH))
+          val cleanCategory = userDoc.category.trim().take(MioConstants.MAX_PROFILE_CATEGORY_LENGTH)
+          if (cleanCategory.isNotBlank()) {
+            put("category", cleanCategory)
+          }
+          if (cleanAvatar.isNotBlank()) {
+            put("avatarUrl", cleanAvatar)
+          }
+          if (cleanBanner.isNotBlank()) {
+            put("bannerUrl", cleanBanner)
+          }
+          put("connectionsCount", 0)
+          put("mipActive", userDoc.mipPartnerUid.isNotBlank())
+          put("isPrivate", userDoc.isPrivate)
+          put("createdAt", FieldValue.serverTimestamp())
+          put("updatedAt", FieldValue.serverTimestamp())
+        }
+        pubRef.set(createPayload).await()
+      }
     }
   }
 

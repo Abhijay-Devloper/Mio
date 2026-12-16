@@ -18,7 +18,7 @@
 - `/users/{userId}` — Private owner-only profile storing `ageConfirmed`, `ageConfirmedAt`, `publicKey`, optional `fcmToken`, and MIP cooldown/partner state.
 - `/users/{userId}/blocks/{blockedUid}` — Per-user block records.
 - `/chats/{chatId}` — 1:1 thread metadata (`participantUids`, `status`, `blockedBy`, `unreadCounts`, encrypted `lastMessage*` preview + `lastMessageStatus`, and encrypted `mip*` letter state). No typing or presence fields are written here.
-- `/chats/{chatId}/messages/{messageId}` — Short-term E2EE message relay docs (`ciphertext`, `nonce`, `type`, optional `moodId`, `status`, `deletedFor`, `deletedForEveryone`, `reactions`, `expiresAt`), deleted right after the recipient persists the decrypted message locally and writes the `"delivered"` ack.
+- `/chats/{chatId}/messages/{messageId}` — Short-term E2EE message relay docs (`ciphertext`, `nonce`, `type`, optional `moodId`, `status`, `deletedFor`, `deletedForEveryone`, `reactions`, `expiresAt` capped at 7 days), batch-deleted immediately once the recipient decrypts and saves locally, or automatically purged after 7 days by client cleanup and daily Vercel cron (`/api/cleanup-messages`) if the recipient remains offline.
 - `/reports/{reportId}` — Write-once safety reports (`allow read, update, delete: if false`) validated for participant membership and reporter-chosen excerpt length.
 
 ## Firebase Realtime Database Data Model (Presence & Typing Only)

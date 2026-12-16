@@ -31,4 +31,6 @@ data class LocalMessageEntity(
   val deletedForEveryone: Boolean,
   val reactionsJson: String,
   val timestampMs: Long,
+  val audioFilePath: String? = null,
+  val audioDurationMs: Long = 0L,
 )

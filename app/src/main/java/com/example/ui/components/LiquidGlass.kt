@@ -154,21 +154,26 @@ private const val LIQUID_GLASS_CAPSULE_AGSL_SHADER = """
     float2 baseCoord = magCoord + refractDir * (bezelMag * uRefractionPx);
     baseCoord.x -= uStretch * (radius * 0.28) * bezelMag;
 
-    // Chromatic TIR dispersion along curved bezel
-    float endBoost = 0.45 + 0.55 * abs(normal.x);
-    float2 dispVec = refractDir * (bezelMag * endBoost * uDispersionPx);
-
-    float2 coordR = clamp(baseCoord + dispVec, float2(0.5), safeRes - float2(0.5));
-    float2 coordG = clamp(baseCoord, float2(0.5), safeRes - float2(0.5));
-    float2 coordB = clamp(baseCoord - dispVec, float2(0.5), safeRes - float2(0.5));
-
-    half4 sR = composable.eval(coordR);
-    half4 sG = composable.eval(coordG);
-    half4 sB = composable.eval(coordB);
-
-    // Maintain valid premultiplied alpha (rgb <= a)
-    half outA = clamp(max(sG.a, max(sR.a, sB.a)), 0.0, 1.0);
-    half3 rgb = half3(min(sR.r, outA), min(sG.g, outA), min(sB.b, outA));
+    // Single clean optical sample unless explicit dispersion is requested (zero red/blue color fringing)
+    half3 rgb;
+    half outA;
+    if (uDispersionPx > 0.01) {
+      float endBoost = 0.45 + 0.55 * abs(normal.x);
+      float2 dispVec = refractDir * (bezelMag * endBoost * uDispersionPx);
+      float2 coordR = clamp(baseCoord + dispVec, float2(0.5), safeRes - float2(0.5));
+      float2 coordG = clamp(baseCoord, float2(0.5), safeRes - float2(0.5));
+      float2 coordB = clamp(baseCoord - dispVec, float2(0.5), safeRes - float2(0.5));
+      half4 sR = composable.eval(coordR);
+      half4 sG = composable.eval(coordG);
+      half4 sB = composable.eval(coordB);
+      outA = clamp(max(sG.a, max(sR.a, sB.a)), 0.0, 1.0);
+      rgb = half3(min(sR.r, outA), min(sG.g, outA), min(sB.b, outA));
+    } else {
+      float2 coord = clamp(baseCoord, float2(0.5), safeRes - float2(0.5));
+      half4 s = composable.eval(coord);
+      outA = clamp(s.a, 0.0, 1.0);
+      rgb = clamp(s.rgb, half3(0.0), half3(outA));
+    }
 
     // Adaptive glass saturation boost (LiquidLens: saturate(1.4..1.8))
     if (abs(uSaturation - 1.0) > 0.01 && outA > 0.001) {
@@ -177,14 +182,6 @@ private const val LIQUID_GLASS_CAPSULE_AGSL_SHADER = """
       half3 satRgb = clamp(mix(half3(luma), unpremul, half(clamp(uSaturation, 0.8, 2.5))), half3(0.0), half3(1.0));
       rgb = satRgb * outA;
     }
-
-    // Subtle spectral TIR rim caustic along the outer glass edge when active
-    float rimGlow = inBezel * smoothstep(0.65, 0.0, x) * clamp(uTirGlow, 0.0, 1.0);
-    float sideBalance = clamp(normal.x * 0.5 + 0.5, 0.0, 1.0);
-    half3 coolTir = half3(0.22, 0.78, 1.0);
-    half3 warmTir = half3(1.0, 0.48, 0.24);
-    half3 tirColor = mix(coolTir, warmTir, half(sideBalance));
-    rgb = min(half3(outA), rgb + tirColor * half(rimGlow * 0.22) * outA);
 
     return half4(rgb.r, rgb.g, rgb.b, outA);
   }
@@ -307,9 +304,9 @@ fun Modifier.liquidGlassLensShader(
 }
 
 /**
- * Renders the Liquid Glass capsule optical perimeter:
- * crisp upper specular highlight, subtle inner meniscus edge,
- * and prismatic TIR edge glints along the curved left & right walls.
+ * Renders a clean, uniform iOS Liquid Glass capsule perimeter:
+ * subtle inner meniscus depth shadow and an even neutral hairline rim
+ * with zero white edge glare or colored rim lights.
  */
 fun DrawScope.drawLiquidGlassDropletRim(
   accentColor: Color,
@@ -322,64 +319,27 @@ fun DrawScope.drawLiquidGlassDropletRim(
 
   val g = activeGlow.coerceIn(0f, 1f)
 
-  // 1) Crisp top meniscus specular highlight (very subtle, crystal clear)
-  drawRoundRect(
-    brush = Brush.verticalGradient(
-      colors = listOf(
-        Color.White.copy(alpha = 0.08f + g * 0.14f),
-        Color.White.copy(alpha = 0.015f),
-        Color.Transparent,
-      ),
-      startY = 0f,
-      endY = h * 0.26f,
-    ),
-    cornerRadius = corner,
-  )
-
-  // 2) Subtle curved TIR rim glints at left & right capsule ends when sliding
-  if (g > 0.02f) {
-    drawRoundRect(
-      brush = Brush.horizontalGradient(
-        0.0f to MioColors.GlassTirCyan.copy(alpha = g * 0.24f),
-        0.06f to Color.Transparent,
-        0.94f to Color.Transparent,
-        1.0f to MioColors.GlassTirWarm.copy(alpha = g * 0.24f),
-      ),
-      cornerRadius = corner,
-    )
-  }
-
-  // 3) Thin inner glass thickness shadow lip (symmetric top & bottom)
+  // 1) Thin inner glass thickness shadow lip (symmetric top & bottom)
   val inset = 1.0.dp.toPx()
   drawRoundRect(
     brush = Brush.verticalGradient(
       colors = listOf(
-        Color.Black.copy(alpha = 0.12f + g * 0.10f),
+        Color.Black.copy(alpha = 0.12f + g * 0.06f),
         Color.Transparent,
-        Color.Black.copy(alpha = 0.12f + g * 0.10f),
+        Color.Black.copy(alpha = 0.12f + g * 0.06f),
       )
     ),
     topLeft = Offset(inset, inset),
     size = Size((w - inset * 2f).coerceAtLeast(0f), (h - inset * 2f).coerceAtLeast(0f)),
     cornerRadius = CornerRadius((h - inset * 2f) / 2f, (h - inset * 2f) / 2f),
-    style = Stroke(width = 0.9.dp.toPx()),
+    style = Stroke(width = 0.85.dp.toPx()),
   )
 
-  // 4) Crisp bright specular hairline border
+  // 2) Uniform, subtle neutral glass hairline border (matches clean right-side edge evenly)
   drawRoundRect(
-    brush = Brush.linearGradient(
-      colors = listOf(
-        Color.White.copy(alpha = 0.42f + g * 0.34f),
-        MioColors.VideoCallIconIce.copy(alpha = 0.16f + g * 0.22f),
-        Color.White.copy(alpha = 0.22f + g * 0.10f),
-        accentColor.copy(alpha = 0.12f + g * 0.22f),
-        Color.White.copy(alpha = 0.34f + g * 0.32f),
-      ),
-      start = Offset.Zero,
-      end = Offset(w, h),
-    ),
+    color = Color.White.copy(alpha = 0.13f + g * 0.07f),
     cornerRadius = corner,
-    style = Stroke(width = 0.9.dp.toPx()),
+    style = Stroke(width = 0.85.dp.toPx()),
   )
 }
 
@@ -421,15 +381,10 @@ fun LiquidGlassPillSurface(
   )
 
   val pillShape = RoundedCornerShape(MioRadii.pill)
-  val borderTopColor = if (accentHighlight) {
-    MioColors.RoseAccent.copy(alpha = 0.55f + specularBoost * 0.22f)
+  val uniformBorderColor = if (accentHighlight) {
+    MioColors.GlassRimBright.copy(alpha = 0.24f + specularBoost * 0.08f)
   } else {
-    MioColors.GlassRimBright.copy(alpha = 0.42f + specularBoost * 0.26f)
-  }
-  val borderBottomColor = if (accentHighlight) {
-    MioColors.GlassCausticRose.copy(alpha = 0.30f)
-  } else {
-    MioColors.GlassRimSubtle
+    MioColors.GlassRimSubtle.copy(alpha = 0.13f + specularBoost * 0.07f)
   }
 
   val clickModifier = when {
@@ -474,19 +429,6 @@ fun LiquidGlassPillSurface(
       )
       .drawBehind {
         val corner = CornerRadius(size.height / 2f, size.height / 2f)
-
-        drawRoundRect(
-          brush = Brush.verticalGradient(
-            colors = listOf(
-              Color.White.copy(alpha = 0.08f + specularBoost * 0.08f),
-              Color.Transparent,
-            ),
-            startY = 0f,
-            endY = size.height * 0.34f,
-          ),
-          cornerRadius = corner,
-        )
-
         drawRoundRect(
           color = MioColors.GlassInnerShadow,
           topLeft = Offset(1.dp.toPx(), 1.dp.toPx()),
@@ -499,12 +441,8 @@ fun LiquidGlassPillSurface(
         )
       }
       .border(
-        width = 1.dp,
-        brush = Brush.linearGradient(
-          colors = listOf(borderTopColor, MioColors.GlassRimMid, borderBottomColor),
-          start = Offset.Zero,
-          end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
-        ),
+        width = 0.85.dp,
+        color = uniformBorderColor,
         shape = pillShape,
       )
       .then(clickModifier),
@@ -690,31 +628,13 @@ fun LiquidGlassSearchPill(
               )
             )
           )
-          .drawBehind {
-            val corner = CornerRadius(size.height / 2f, size.height / 2f)
-            drawRoundRect(
-              brush = Brush.verticalGradient(
-                colors = listOf(
-                  Color.White.copy(alpha = 0.08f + focusProgress * 0.05f),
-                  Color.Transparent,
-                ),
-                startY = 0f,
-                endY = size.height * 0.35f,
-              ),
-              cornerRadius = corner,
-            )
-          }
           .border(
-            width = 1.dp,
-            brush = Brush.linearGradient(
-              colors = listOf(
-                if (isFocused || dropletActive) MioColors.RoseAccent.copy(alpha = 0.65f) else MioColors.GlassRimBright,
-                MioColors.GlassRimMid,
-                if (isFocused) MioColors.GlassCausticCool.copy(alpha = 0.45f) else MioColors.GlassRimSubtle,
-              ),
-              start = Offset.Zero,
-              end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
-            ),
+            width = 0.85.dp,
+            color = if (isFocused || dropletActive) {
+              Color.White.copy(alpha = 0.22f)
+            } else {
+              MioColors.GlassRimSubtle
+            },
             shape = pillShape,
           ),
       )
@@ -724,10 +644,18 @@ fun LiquidGlassSearchPill(
         modifier = Modifier
           .fillMaxWidth()
           .drawWithContent {
-            rowContentLayer.record {
-              this@drawWithContent.drawContent()
+            if (size.width >= 1f && size.height >= 1f) {
+              rowContentLayer.record {
+                this@drawWithContent.drawContent()
+              }
+              if (rowContentLayer.size.width > 0 && rowContentLayer.size.height > 0) {
+                drawLayer(rowContentLayer)
+              } else {
+                drawContent()
+              }
+            } else {
+              drawContent()
             }
-            drawLayer(rowContentLayer)
           },
       ) {
         SearchPillRowContent(
@@ -772,7 +700,10 @@ fun LiquidGlassSearchPill(
       val centerPx = (focalXAnim.value * barW)
         .coerceIn(dropletWidthPx * 0.5f, (barW - dropletWidthPx * 0.5f).coerceAtLeast(dropletWidthPx * 0.5f))
       val leftPx = centerPx - dropletWidthPx * 0.5f
-      val dropletSizeInt = IntSize(dropletWidthPx.roundToInt(), dropletHeightPx.roundToInt())
+      val dropletSizeInt = IntSize(
+        dropletWidthPx.roundToInt().coerceAtLeast(2),
+        dropletHeightPx.roundToInt().coerceAtLeast(2),
+      )
 
       Box(
         modifier = Modifier
@@ -808,9 +739,9 @@ fun LiquidGlassSearchPill(
                 magnification = 1f + (lensDropletMagnification - 1f) * dropletVisibility,
                 bezelDp = MioLiquidPhysics.tabsBezelDp.dp,
                 refractionDp = 5.dp * dropletVisibility,
-                dispersionDp = 3.8.dp * dropletVisibility,
+                dispersionDp = 0.dp,
                 stretch = stretchFactor,
-                tirGlow = dropletVisibility * 0.65f,
+                tirGlow = 0f,
                 saturation = 1f,
                 verticalRefractScale = 0f,
                 enabled = dropletVisibility > 0.04f,
@@ -818,8 +749,10 @@ fun LiquidGlassSearchPill(
           ) {
             drawRect(MioColors.PureBlack)
             drawRect(MioColors.GlassLensFill.copy(alpha = 0.08f))
-            translate(left = -leftPx, top = extraHeightPx * 0.5f) {
-              drawLayer(rowContentLayer)
+            if (rowContentLayer.size.width > 0 && rowContentLayer.size.height > 0) {
+              translate(left = -leftPx, top = extraHeightPx * 0.5f) {
+                drawLayer(rowContentLayer)
+              }
             }
           }
         }

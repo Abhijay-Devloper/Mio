@@ -13,6 +13,22 @@ object MioSpacing {
   val xxl = 48.dp
   val wallpaperHeaderTopOffset = 145.dp
   val minTouchTarget = 48.dp
+  val chatAtBottomThreshold = 24.dp
+  val scrollToBottomButtonSize = 44.dp
+  val scrollToBottomIconSize = 24.dp
+  val scrollToBottomBadgeMinSize = 18.dp
+  val scrollToBottomBadgeHorizontalPad = 5.dp
+  val messageItemGap = 6.dp
+  val voiceDockClearance = 104.dp
+  val voiceCircleActionSize = 52.dp
+  val voicePillHeight = 46.dp
+  val voicePillActiveHeight = 48.dp
+  val voicePillIdleWidth = 82.dp
+  val voicePillHoldWidth = 176.dp
+  val voicePillLockedWidth = 204.dp
+  val voiceSwipeDownCancelDp = 56.dp
+  val hairline = 1.dp
+  val badgeBorder = 1.5.dp
 }
 
 object MioRadii {
@@ -23,6 +39,7 @@ object MioRadii {
   val bubbleGrouped = 6.dp
   val wallpaperCardBottom = 32.dp
   val headerPill = 24.dp
+  val profileCard = 24.dp
   val pill = 999.dp
 }
 
@@ -30,7 +47,13 @@ object MioMotion {
   const val fastMs = 200
   const val standardMs = 280
   const val slowMs = 380
+  const val typingCharFadeMs = 200
+  const val waterDropMorphMs = 350
   const val sealRevealMs = 700
+  const val voiceStateCrossfadeMs = 220
+  const val voiceBlurTransitionMs = 200
+  const val voiceBlurRadiusDp = 6f
+  const val voiceBarPulseMs = 460
 }
 
 object MioGradients {
@@ -88,22 +111,27 @@ object MioLiquidPhysics {
   const val squashCoupling = 0.36f
   const val velocityReferencePx = 2400f
 
-  // Backdrop blur (<= 4dp per LiquidLens spec) & Snell-refraction optical parameters
-  const val barBackdropBlurDp = 4.0f
-  const val barSaturation = 1.45f
+  // Backdrop blur (crystal-clear glass) & Snell-refraction optical parameters (zero chromatic color fringing)
+  const val barBackdropBlurDp = 3.5f
+  const val barSaturation = 1.30f
   const val barBezelDp = 16f
   const val barRefractionDp = 8f
-  const val barDispersionDp = 2.0f
+  const val barDispersionDp = 0f
 
-  const val lensRestBlurDp = 2.0f
-  const val lensActiveBlurDp = 0.4f
-  const val lensSaturation = 1.65f
+  const val lensRestBlurDp = 0.6f
+  const val lensActiveBlurDp = 0f
+  const val lensSaturation = 1.40f
   const val lensBezelDp = 20f
-  const val tirActiveDispersionDp = 5.5f
+  const val tirActiveDispersionDp = 0f
   const val tirRestDispersionDp = 0f
   const val meniscusRefractionDp = 14f
   const val tabsBezelDp = 14f
   const val tabsRimRefractionDp = 4.5f
-  const val tabsRimDispersionDp = 3.8f
+  const val tabsRimDispersionDp = 0f
+
+  const val recorderRestMag = 1.12f
+  const val recorderActiveMag = 1.16f
+  const val recorderRestRefractionDp = 10f
+  const val recorderActiveRefractionDp = 14f
 }
 

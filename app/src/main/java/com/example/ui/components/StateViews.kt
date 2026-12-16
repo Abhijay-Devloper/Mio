@@ -26,7 +26,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.MioColors
@@ -66,6 +68,8 @@ fun MioEmptyState(
   title: String,
   body: String,
   icon: ImageVector = Icons.Outlined.FavoriteBorder,
+  iconRes: Int? = null,
+  iconTint: Color = Color.White,
   actionLabel: String? = null,
   onAction: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
@@ -89,12 +93,21 @@ fun MioEmptyState(
         modifier = Modifier.size(68.dp),
       ) {
         Box(contentAlignment = Alignment.Center) {
-          Icon(
-            imageVector = icon,
-            contentDescription = title,
-            tint = MioColors.BlushRose,
-            modifier = Modifier.size(30.dp),
-          )
+          if (iconRes != null) {
+            Icon(
+              painter = painterResource(id = iconRes),
+              contentDescription = title,
+              tint = iconTint,
+              modifier = Modifier.size(30.dp),
+            )
+          } else {
+            Icon(
+              imageVector = icon,
+              contentDescription = title,
+              tint = iconTint,
+              modifier = Modifier.size(30.dp),
+            )
+          }
         }
       }
       Spacer(Modifier.height(MioSpacing.md))

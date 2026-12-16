@@ -177,6 +177,20 @@ test("Private user profile: owner-only access, 18+ required, no cross-user read"
       updatedAt: pastDate(),
     })
   );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      activeNowEnabled: false,
+      lastActiveEnabled: true,
+      readReceiptsEnabled: false,
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      activeNowEnabled: "no",
+      updatedAt: pastDate(),
+    })
+  );
   await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
   await assertFails(aliceDb.collection("users").get());
 });
@@ -305,6 +319,69 @@ test("Chat lifecycle: lookup, pre-check missing chat, invite, receiver accept, b
     })
   );
 
+  // Own lastReadAtBy.<uid> updates succeed; tampering with partner's key fails
+  await assertSucceeds(
+    bobDb.collection("chats").doc(CHAT_ID).update({
+      [`lastReadAtBy.${BOB_UID}`]: pastDate(200),
+      [`unreadCounts.${BOB_UID}`]: 0,
+      updatedAt: pastDate(200),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("chats").doc(CHAT_ID).update({
+      [`lastReadAtBy.${BOB_UID}`]: pastDate(100),
+      updatedAt: pastDate(100),
+    })
+  );
+  await assertFails(
+    eveDb.collection("chats").doc(CHAT_ID).update({
+      [`lastReadAtBy.${EVE_UID}`]: pastDate(100),
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Own lastDeliveredMessageIdBy.<uid> and lastReadMessageIdBy.<uid> batch updates succeed;
+  // touching partner's key, writing an invalid ID, or non-participant updates fail
+  await assertSucceeds(
+    bobDb.collection("chats").doc(CHAT_ID).update({
+      [`lastDeliveredMessageIdBy.${BOB_UID}`]: "msg_batch_1",
+      updatedAt: pastDate(150),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("chats").doc(CHAT_ID).update({
+      [`lastDeliveredMessageIdBy.${BOB_UID}`]: "msg_batch_2",
+      [`lastReadMessageIdBy.${BOB_UID}`]: "msg_batch_2",
+      [`lastReadAtBy.${BOB_UID}`]: pastDate(140),
+      [`unreadCounts.${BOB_UID}`]: 0,
+      updatedAt: pastDate(140),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("chats").doc(CHAT_ID).update({
+      [`lastDeliveredMessageIdBy.${BOB_UID}`]: "msg_forged",
+      updatedAt: pastDate(130),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("chats").doc(CHAT_ID).update({
+      [`lastReadMessageIdBy.${BOB_UID}`]: "msg_forged",
+      updatedAt: pastDate(130),
+    })
+  );
+  await assertFails(
+    bobDb.collection("chats").doc(CHAT_ID).update({
+      [`lastDeliveredMessageIdBy.${BOB_UID}`]: "invalid/id",
+      updatedAt: pastDate(120),
+    })
+  );
+  await assertFails(
+    eveDb.collection("chats").doc(CHAT_ID).update({
+      [`lastReadMessageIdBy.${EVE_UID}`]: "msg_eve",
+      updatedAt: pastDate(120),
+    })
+  );
+
   // Alice sends an encrypted message
   const msgRef = aliceDb.collection("chats").doc(CHAT_ID).collection("messages").doc("msg_1");
   await assertSucceeds(
@@ -396,7 +473,27 @@ test("Chat lifecycle: lookup, pre-check missing chat, invite, receiver accept, b
       reactions: {},
       createdAt: now,
       updatedAt: now,
-      expiresAt: futureDate(),
+      expiresAt: futureDate(7 * 86400000),
+    })
+  );
+  // Messages with TTL > 7 days (e.g., 30 days) must be rejected by rules
+  const msgOverTtlRef = aliceDb.collection("chats").doc(CHAT_ID).collection("messages").doc("msg_over_ttl");
+  await assertFails(
+    msgOverTtlRef.set({
+      chatId: CHAT_ID,
+      senderUid: ALICE_UID,
+      recipientUid: BOB_UID,
+      participantUids: [ALICE_UID, BOB_UID],
+      type: "text",
+      ciphertext: "base64ciphertext3==",
+      nonce: "base64nonce3==",
+      status: "sent",
+      deletedFor: [],
+      deletedForEveryone: false,
+      reactions: {},
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: futureDate(30 * 86400000),
     })
   );
   await assertSucceeds(msg2Ref.delete());
@@ -451,6 +548,15 @@ test("Blocked user cannot request chat, send messages, or send MIP letters", asy
       mipCiphertext: "cipher==",
       mipNonce: "nonce==",
       mipUpdatedAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Blocked participant cannot write batch delivery/read receipt IDs
+  await assertFails(
+    aliceDb.collection("chats").doc(CHAT_ID).update({
+      [`lastDeliveredMessageIdBy.${ALICE_UID}`]: "msg_blocked_ack",
+      [`lastReadMessageIdBy.${ALICE_UID}`]: "msg_blocked_ack",
       updatedAt: pastDate(),
     })
   );
@@ -827,6 +933,34 @@ test("Stories: public/private visibility, block enforcement, single-UID like tog
     })
   );
 
+  // Accepted friend Bob can record his own view; Eve cannot; Bob cannot list Alice's story views; Alice can list them
+  await assertSucceeds(
+    bobDb.collection("stories").doc("story_1").collection("views").doc(BOB_UID).set({
+      viewerUid: BOB_UID,
+      viewerUsername: "bob_m",
+      viewerDisplayName: "Bob",
+      viewedAt: pastDate(350),
+    })
+  );
+  await assertFails(
+    eveDb.collection("stories").doc("story_1").collection("views").doc(EVE_UID).set({
+      viewerUid: EVE_UID,
+      viewerUsername: "eve_m",
+      viewerDisplayName: "Eve",
+      viewedAt: pastDate(350),
+    })
+  );
+  await assertFails(bobDb.collection("stories").doc("story_1").collection("views").get());
+  const aliceViewsSnap = await assertSucceeds(
+    aliceDb.collection("stories").doc("story_1").collection("views").get()
+  );
+  if (aliceViewsSnap.size !== 1) {
+    throw new Error("Expected story owner Alice to list Bob's view");
+  }
+  await assertSucceeds(
+    aliceDb.collection("stories").doc("story_1").collection("views").doc(BOB_UID).delete()
+  );
+
   // If Alice blocks Bob, Bob immediately loses story read & like access
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("blocks").doc(BOB_UID).set({
@@ -878,5 +1012,141 @@ test("Stories: public/private visibility, block enforcement, single-UID like tog
   );
   await assertSucceeds(aliceDb.collection("stories").doc("story_public").delete());
 });
+
+test("Stories: querying owner with 0 stories succeeds cleanly for self, accepted friend, and public user", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  // No publicProfiles doc and 0 stories
+  const emptySelf = await assertSucceeds(
+    aliceDb.collection("stories").where("ownerUid", "==", ALICE_UID).get()
+  );
+  if (emptySelf.size !== 0) {
+    throw new Error("Expected 0 stories for Alice self query");
+  }
+
+  const emptyPublicPartner = await assertSucceeds(
+    bobDb.collection("stories").where("ownerUid", "==", ALICE_UID).get()
+  );
+  if (emptyPublicPartner.size !== 0) {
+    throw new Error("Expected 0 stories for Bob query when Alice has no publicProfiles doc or stories");
+  }
+
+  // Private profile + accepted chat, still 0 stories
+  await seedAcceptedChat();
+  const now = pastDate(5000);
+  await assertSucceeds(
+    aliceDb.collection("publicProfiles").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      username: "alice_m",
+      displayName: "Alice",
+      publicKey: "alice_pub_key_base64_1234567890",
+      isPrivate: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  const emptyPrivateFriend = await assertSucceeds(
+    bobDb.collection("stories").where("ownerUid", "==", ALICE_UID).get()
+  );
+  if (emptyPrivateFriend.size !== 0) {
+    throw new Error("Expected 0 stories for accepted friend Bob when Alice has private profile and 0 stories");
+  }
+});
+
+test("Call sessions: participants can create, update resume/heartbeat fields, toggle camera; non-participants and spoofers fail", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const now = pastDate(5000);
+
+  await seedAcceptedChat();
+
+  const callRefAlice = aliceDb.collection("chats").doc(CHAT_ID).collection("calls").doc("call_001");
+  const callRefBob = bobDb.collection("chats").doc(CHAT_ID).collection("calls").doc("call_001");
+  const callRefEve = eveDb.collection("chats").doc(CHAT_ID).collection("calls").doc("call_001");
+
+  // Caller Alice creates call session with sessionId
+  await assertSucceeds(
+    callRefAlice.set({
+      callerId: ALICE_UID,
+      receiverId: BOB_UID,
+      callerName: "Alice",
+      callerUsername: "alice_m",
+      chatId: CHAT_ID,
+      sessionId: "sess_abc12345",
+      type: "video",
+      status: "connecting",
+      callerCamera: true,
+      receiverCamera: true,
+      offer: {
+        type: "offer",
+        sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n",
+      },
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Non-participant Eve cannot read or mutate the call doc
+  await assertFails(callRefEve.get());
+  await assertFails(
+    callRefEve.update({
+      status: "ended",
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Receiver Bob can send his own resume/heartbeat handshake and answer
+  await assertSucceeds(
+    callRefBob.update({
+      sessionId: "sess_abc12345",
+      receiverResumeSessionId: "sess_abc12345",
+      receiverResumeSeq: 1,
+      receiverHeartbeatAt: pastDate(400),
+      updatedAt: pastDate(400),
+    })
+  );
+
+  // Caller Alice can send her resume/heartbeat handshake
+  await assertSucceeds(
+    callRefAlice.update({
+      sessionId: "sess_abc12345",
+      callerResumeSessionId: "sess_abc12345",
+      callerResumeSeq: 3,
+      callerHeartbeatAt: pastDate(300),
+      updatedAt: pastDate(300),
+    })
+  );
+
+  // Bob cannot tamper with Alice's resume/heartbeat fields
+  await assertFails(
+    callRefBob.update({
+      callerResumeSessionId: "hijack_sess",
+      callerHeartbeatAt: pastDate(200),
+      updatedAt: pastDate(200),
+    })
+  );
+
+  // Camera state toggle preserves strict participant checks
+  await assertSucceeds(
+    callRefBob.update({
+      receiverCamera: false,
+      type: "video",
+      updatedAt: pastDate(150),
+    })
+  );
+  await assertFails(
+    callRefAlice.update({
+      receiverCamera: true,
+      type: "video",
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Cleanup succeeds by participant
+  await assertSucceeds(callRefAlice.delete());
+});
+
 
 

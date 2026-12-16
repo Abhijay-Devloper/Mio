@@ -131,6 +131,9 @@ fun MioDiscreteBottomBar(
   modifier: Modifier = Modifier,
   backdropLayer: GraphicsLayer? = null,
   backdropOriginInRoot: Offset = Offset.Zero,
+  pagerPosition: Float? = null,
+  isPagerScrolling: Boolean = false,
+  onScrubTabFraction: ((Float) -> Unit)? = null,
 ) {
   val tabs = MioDiscreteTab.entries
   val selectedIndex = remember(currentRoute) {
@@ -147,6 +150,7 @@ fun MioDiscreteBottomBar(
   val haptic = LocalHapticFeedback.current
   val scope = rememberCoroutineScope()
   val currentOnTabSelected by rememberUpdatedState(onTabSelected)
+  val currentOnScrubTabFraction by rememberUpdatedState(onScrubTabFraction)
   val currentSelectedIndex by rememberUpdatedState(selectedIndex)
 
   val tabsLayer = rememberGraphicsLayer()
@@ -169,8 +173,15 @@ fun MioDiscreteBottomBar(
   val lensCenterXAnim = remember { Animatable(0f) }
   val transitionPulseAnim = remember { Animatable(0f) }
 
-  LaunchedEffect(selectedIndex, slotWidthPx, isDragging) {
-    if (slotWidthPx <= 0f || isDragging) return@LaunchedEffect
+  LaunchedEffect(pagerPosition, isPagerScrolling, slotWidthPx, isDragging) {
+    if (slotWidthPx <= 0f || isDragging || !isPagerScrolling || pagerPosition == null) return@LaunchedEffect
+    val clampedPos = pagerPosition.coerceIn(0f, (tabCount - 1).toFloat())
+    val targetCenter = (clampedPos + 0.5f) * slotWidthPx
+    lensCenterXAnim.snapTo(targetCenter)
+  }
+
+  LaunchedEffect(selectedIndex, slotWidthPx, isDragging, isPagerScrolling) {
+    if (slotWidthPx <= 0f || isDragging || (isPagerScrolling && pagerPosition != null)) return@LaunchedEffect
     val targetCenter = (selectedIndex + 0.5f) * slotWidthPx
     if (lensCenterXAnim.value <= 0f) {
       lensCenterXAnim.snapTo(targetCenter)
@@ -202,6 +213,7 @@ fun MioDiscreteBottomBar(
     targetValue = when {
       isDragging -> 1f
       isPressed -> 0.90f
+      isPagerScrolling -> 0.72f
       else -> 0f
     },
     animationSpec = spring(
@@ -277,11 +289,17 @@ fun MioDiscreteBottomBar(
             elevation = 20.dp,
             shape = capsuleShape,
             ambientColor = Color.Black.copy(alpha = 0.68f),
-            spotColor = activeTab.activeColor.copy(alpha = 0.22f),
+            spotColor = Color.Black.copy(alpha = 0.50f),
           )
           .clip(capsuleShape),
       ) {
-        if (backdropLayer != null && barSize.width > 0 && barSize.height > 0) {
+        if (
+          backdropLayer != null &&
+          backdropLayer.size.width > 0 &&
+          backdropLayer.size.height > 0 &&
+          barSize.width > 0 &&
+          barSize.height > 0
+        ) {
           val barOffsetX = barOriginInRoot.x - backdropOriginInRoot.x
           val barOffsetY = barOriginInRoot.y - backdropOriginInRoot.y
           Canvas(
@@ -294,8 +312,8 @@ fun MioDiscreteBottomBar(
                 magnification = 1.0f,
                 bezelDp = MioLiquidPhysics.barBezelDp.dp,
                 refractionDp = MioLiquidPhysics.barRefractionDp.dp,
-                dispersionDp = MioLiquidPhysics.barDispersionDp.dp,
-                tirGlow = 0.22f,
+                dispersionDp = 0.dp,
+                tirGlow = 0f,
                 saturation = MioLiquidPhysics.barSaturation,
                 verticalRefractScale = 1f,
                 enabled = true,
@@ -303,13 +321,15 @@ fun MioDiscreteBottomBar(
               .liquidGlassBackdropBlur(MioLiquidPhysics.barBackdropBlurDp.dp),
           ) {
             drawRect(MioColors.PureBlack)
-            translate(left = -barOffsetX, top = -barOffsetY) {
-              drawLayer(backdropLayer)
+            if (backdropLayer.size.width > 0 && backdropLayer.size.height > 0) {
+              translate(left = -barOffsetX, top = -barOffsetY) {
+                drawLayer(backdropLayer)
+              }
             }
           }
         }
 
-        // Light translucent glass surface tint + crisp specular rim
+        // Clean dark translucent glass surface tint + uniform subtle hairline rim (matches clean right-side edge)
         Box(
           modifier = Modifier
             .fillMaxSize()
@@ -330,31 +350,9 @@ fun MioDiscreteBottomBar(
                 )
               }
             )
-            .drawBehind {
-              val corner = CornerRadius(size.height / 2f, size.height / 2f)
-              drawRoundRect(
-                brush = Brush.verticalGradient(
-                  colors = listOf(
-                    Color.White.copy(alpha = 0.10f),
-                    Color.Transparent,
-                  ),
-                  startY = 0f,
-                  endY = size.height * 0.34f,
-                ),
-                cornerRadius = corner,
-              )
-            }
             .border(
-              width = 1.dp,
-              brush = Brush.linearGradient(
-                colors = listOf(
-                  MioColors.GlassRimBright,
-                  MioColors.GlassRimMid,
-                  MioColors.GlassRimSubtle,
-                ),
-                start = Offset.Zero,
-                end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
-              ),
+              width = 0.85.dp,
+              color = MioColors.GlassRimSubtle,
               shape = capsuleShape,
             ),
         )
@@ -376,14 +374,19 @@ fun MioDiscreteBottomBar(
               lastHapticSlot = currentSelectedIndex
 
               var lastTimeMs = down.uptimeMillis
+              var latestDragX = down.position.x
 
               val dragStart = awaitHorizontalTouchSlopOrCancellation(down.id) { change, overSlop ->
                 isDragging = true
                 change.consume()
+                latestDragX = change.position.x
                 val w = size.width.toFloat().coerceAtLeast(1f)
                 val sw = w / tabCount
                 val nextCenter = change.position.x.coerceIn(sw * 0.5f, w - sw * 0.5f)
                 scope.launch { lensCenterXAnim.snapTo(nextCenter) }
+                currentOnScrubTabFraction?.invoke(
+                  ((nextCenter / sw) - 0.5f).coerceIn(0f, (tabCount - 1).toFloat())
+                )
                 dragVelocityX = (overSlop * 45f).coerceIn(
                   -MioLiquidPhysics.velocityReferencePx,
                   MioLiquidPhysics.velocityReferencePx,
@@ -401,6 +404,7 @@ fun MioDiscreteBottomBar(
                     MioLiquidPhysics.velocityReferencePx,
                   )
                   lastTimeMs = change.uptimeMillis
+                  latestDragX = change.position.x
                   change.consume()
 
                   val clampedCenter = change.position.x.coerceIn(sw * 0.5f, w - sw * 0.5f)
@@ -410,13 +414,25 @@ fun MioDiscreteBottomBar(
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                   }
                   scope.launch { lensCenterXAnim.snapTo(clampedCenter) }
+                  currentOnScrubTabFraction?.invoke(
+                    ((clampedCenter / sw) - 0.5f).coerceIn(0f, (tabCount - 1).toFloat())
+                  )
                 }
               }
 
               val w = size.width.toFloat().coerceAtLeast(1f)
               val sw = w / tabCount
               if (isDragging && sw > 0f) {
-                val targetSlot = (lensCenterXAnim.value / sw).toInt().coerceIn(0, tabCount - 1)
+                val totalDeltaX = latestDragX - down.position.x
+                val positionalSlot = (lensCenterXAnim.value / sw).toInt().coerceIn(0, tabCount - 1)
+                val targetSlot = when {
+                  positionalSlot != currentSelectedIndex -> positionalSlot
+                  dragVelocityX > 380f || totalDeltaX > sw * 0.22f ->
+                    (currentSelectedIndex + 1).coerceAtMost(tabCount - 1)
+                  dragVelocityX < -380f || totalDeltaX < -sw * 0.22f ->
+                    (currentSelectedIndex - 1).coerceAtLeast(0)
+                  else -> positionalSlot
+                }
                 val targetTab = tabs[targetSlot]
                 val targetCenter = (targetSlot + 0.5f) * sw
                 isDragging = false
@@ -424,16 +440,18 @@ fun MioDiscreteBottomBar(
                 isPressed = false
                 if (targetSlot != currentSelectedIndex) {
                   haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                  currentOnTabSelected(targetTab)
                 }
-                scope.launch {
-                  lensCenterXAnim.animateTo(
-                    targetValue = targetCenter,
-                    animationSpec = spring(
-                      dampingRatio = MioLiquidPhysics.lensTranslateDamping,
-                      stiffness = MioLiquidPhysics.lensTranslateStiffness,
-                    ),
-                  )
+                currentOnTabSelected(targetTab)
+                if (currentOnScrubTabFraction == null) {
+                  scope.launch {
+                    lensCenterXAnim.animateTo(
+                      targetValue = targetCenter,
+                      animationSpec = spring(
+                        dampingRatio = MioLiquidPhysics.lensTranslateDamping,
+                        stiffness = MioLiquidPhysics.lensTranslateStiffness,
+                      ),
+                    )
+                  }
                 }
               } else {
                 isDragging = false
@@ -448,10 +466,18 @@ fun MioDiscreteBottomBar(
           modifier = Modifier
             .fillMaxSize()
             .drawWithContent {
-              tabsLayer.record {
-                this@drawWithContent.drawContent()
+              if (size.width >= 1f && size.height >= 1f) {
+                tabsLayer.record {
+                  this@drawWithContent.drawContent()
+                }
+                if (tabsLayer.size.width > 0 && tabsLayer.size.height > 0) {
+                  drawLayer(tabsLayer)
+                } else {
+                  drawContent()
+                }
+              } else {
+                drawContent()
               }
-              drawLayer(tabsLayer)
             },
         ) {
           NavTabRowContent(
@@ -499,10 +525,7 @@ fun MioDiscreteBottomBar(
             ).coerceAtLeast(0f).dp
 
           val backdropRefractionDp = (MioLiquidPhysics.meniscusRefractionDp * activeSignal).dp
-          val backdropDispersionDp = (MioLiquidPhysics.tirActiveDispersionDp * activeSignal).dp
           val tabsRefractionDp = (MioLiquidPhysics.tabsRimRefractionDp * activeSignal).dp
-          val tabsDispersionDp = (MioLiquidPhysics.tabsRimDispersionDp * activeSignal).dp
-          val lensTirGlow = activeSignal.coerceIn(0f, 1f)
 
           Box(
             modifier = Modifier.fillMaxSize(),
@@ -521,19 +544,19 @@ fun MioDiscreteBottomBar(
                   elevation = 8.dp * activeSignal,
                   shape = capsuleShape,
                   ambientColor = Color.Black.copy(alpha = 0.55f),
-                  spotColor = activeTab.activeColor.copy(alpha = 0.25f),
+                  spotColor = Color.Black.copy(alpha = 0.40f),
                 )
                 .clip(capsuleShape)
                 .drawWithContent {
                   drawContent()
                   drawLiquidGlassDropletRim(
-                    accentColor = activeTab.activeColor,
+                    accentColor = Color.White,
                     activeGlow = activeSignal,
                   )
                 },
             ) {
-              // 1) Backdrop artwork layer: gets full 360° glass meniscus refraction & TIR rainbow when active
-              if (backdropLayer != null) {
+              // 1) Backdrop artwork layer: pure crystal-clear 360° glass meniscus refraction (zero color dispersion)
+              if (backdropLayer != null && backdropLayer.size.width > 0 && backdropLayer.size.height > 0) {
                 val lensBackdropX = (trackOriginInRoot.x - backdropOriginInRoot.x) + rawLeftPx
                 val lensBackdropY = (trackOriginInRoot.y - backdropOriginInRoot.y) - halfExtraVerticalPx
                 Canvas(
@@ -546,9 +569,9 @@ fun MioDiscreteBottomBar(
                       magnification = backdropMagnification,
                       bezelDp = MioLiquidPhysics.lensBezelDp.dp,
                       refractionDp = backdropRefractionDp,
-                      dispersionDp = backdropDispersionDp,
+                      dispersionDp = 0.dp,
                       stretch = stretchFactor,
-                      tirGlow = lensTirGlow,
+                      tirGlow = 0f,
                       saturation = MioLiquidPhysics.lensSaturation,
                       verticalRefractScale = 1f,
                       enabled = activeSignal > 0.03f,
@@ -556,8 +579,10 @@ fun MioDiscreteBottomBar(
                     .liquidGlassBackdropBlur(lensBackdropBlurDp),
                 ) {
                   drawRect(MioColors.PureBlack)
-                  translate(left = -lensBackdropX, top = -lensBackdropY) {
-                    drawLayer(backdropLayer)
+                  if (backdropLayer.size.width > 0 && backdropLayer.size.height > 0) {
+                    translate(left = -lensBackdropX, top = -lensBackdropY) {
+                      drawLayer(backdropLayer)
+                    }
                   }
                 }
               } else {
@@ -568,15 +593,15 @@ fun MioDiscreteBottomBar(
                 )
               }
 
-              // 2) Clean translucent glass luminosity wash (frosted pill at rest -> crystal-clear when sliding)
+              // 2) Subtle crystal-clear neutral glass luminosity wash (no milky glare)
               Box(
                 modifier = Modifier
                   .fillMaxSize()
                   .background(
                     Brush.verticalGradient(
                       colors = listOf(
-                        Color.White.copy(alpha = 0.11f - 0.03f * activeSignal),
-                        Color.White.copy(alpha = 0.04f - 0.02f * activeSignal),
+                        Color.White.copy(alpha = 0.045f - 0.015f * activeSignal),
+                        Color.White.copy(alpha = 0.020f - 0.008f * activeSignal),
                       )
                     )
                   ),
@@ -594,7 +619,7 @@ fun MioDiscreteBottomBar(
                     magnification = lensContentMagnification,
                     bezelDp = MioLiquidPhysics.tabsBezelDp.dp,
                     refractionDp = tabsRefractionDp,
-                    dispersionDp = tabsDispersionDp,
+                    dispersionDp = 0.dp,
                     stretch = stretchFactor,
                     tirGlow = 0f,
                     saturation = 1f,
@@ -602,18 +627,20 @@ fun MioDiscreteBottomBar(
                     enabled = activeSignal > 0.03f,
                   ),
               ) {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && lensContentMagnification > 1.001f) {
-                  scale(
-                    scale = lensContentMagnification,
-                    pivot = Offset(size.width * 0.5f, size.height * 0.5f),
-                  ) {
+                if (tabsLayer.size.width > 0 && tabsLayer.size.height > 0) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && lensContentMagnification > 1.001f) {
+                    scale(
+                      scale = lensContentMagnification,
+                      pivot = Offset(size.width * 0.5f, size.height * 0.5f),
+                    ) {
+                      translate(left = -rawLeftPx, top = halfExtraVerticalPx) {
+                        drawLayer(tabsLayer)
+                      }
+                    }
+                  } else {
                     translate(left = -rawLeftPx, top = halfExtraVerticalPx) {
                       drawLayer(tabsLayer)
                     }
-                  }
-                } else {
-                  translate(left = -rawLeftPx, top = halfExtraVerticalPx) {
-                    drawLayer(tabsLayer)
                   }
                 }
               }

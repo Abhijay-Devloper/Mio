@@ -25,6 +25,7 @@ data class MioUserSettings(
   // Account
   val bio: String = "",
   val profilePhotoPath: String? = null,
+  val profileBannerPath: String? = null,
   // Privacy
   val lastActiveEnabled: Boolean = true,
   val activeNowEnabled: Boolean = true,
@@ -73,6 +74,7 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
 
   private val bioKey = stringPreferencesKey("user_bio")
   private val profilePhotoPathKey = stringPreferencesKey("profile_photo_path")
+  private val profileBannerPathKey = stringPreferencesKey("profile_banner_path")
   private val lastActiveKey = booleanPreferencesKey("privacy_last_active")
   private val activeNowKey = booleanPreferencesKey("privacy_active_now")
   private val readReceiptsKey = booleanPreferencesKey("privacy_read_receipts")
@@ -112,6 +114,7 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
       keepSignedIn = prefs[keepSignedInKey] ?: true,
       bio = prefs[bioKey] ?: "",
       profilePhotoPath = prefs[profilePhotoPathKey],
+      profileBannerPath = prefs[profileBannerPathKey],
       lastActiveEnabled = prefs[lastActiveKey] ?: true,
       activeNowEnabled = prefs[activeNowKey] ?: true,
       readReceiptsEnabled = prefs[readReceiptsKey] ?: true,
@@ -234,6 +237,12 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
   suspend fun setProfilePhotoPath(path: String?) {
     context.settingsDataStore.edit { prefs ->
       if (path.isNullOrBlank()) prefs.remove(profilePhotoPathKey) else prefs[profilePhotoPathKey] = path
+    }
+  }
+
+  suspend fun setProfileBannerPath(path: String?) {
+    context.settingsDataStore.edit { prefs ->
+      if (path.isNullOrBlank()) prefs.remove(profileBannerPathKey) else prefs[profileBannerPathKey] = path
     }
   }
 

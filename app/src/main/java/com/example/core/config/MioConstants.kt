@@ -21,17 +21,52 @@ object MioConstants {
   const val MIN_USERNAME_LENGTH = 3
   const val MAX_USERNAME_LENGTH = 20
   const val MAX_DISPLAY_NAME_LENGTH = 40
+  const val MAX_PROFILE_CATEGORY_LENGTH = 60
   const val MAX_MESSAGE_LENGTH = 2000
   const val MESSAGE_COUNTER_THRESHOLD = 1600
   const val MAX_MIP_NOTE_LENGTH = 280
   const val MAX_MOMENT_CAPTION_LENGTH = 140
+
+  val PROFILE_CATEGORIES = listOf(
+    "Artist",
+    "Musician/band",
+    "Blogger",
+    "Clothing (Brand)",
+    "Community",
+    "Digital creator",
+    "Education",
+    "Entrepreneur",
+    "Health/beauty",
+    "Editor",
+    "Writer",
+    "Personal blog",
+    "Product/service",
+    "Gamer",
+    "Restaurant",
+    "Beauty, cosmetic & personal care",
+    "Grocery Store",
+    "Photographer",
+    "Shopping & retail",
+    "Reel creator",
+    "Software Developer",
+    "Video Game Programmer",
+    "Content Creator",
+    "UI/UX Designer",
+    "Podcaster",
+    "Film & Video",
+    "Illustrator",
+    "Fitness Trainer",
+    "Chef",
+    "Coach",
+    "Architect",
+  )
   const val MOMENT_IMAGE_MAX_DIM = 1440
   const val AVATAR_IMAGE_MAX_DIM = 1440
   const val IMAGE_COMPRESS_MAX_EDGE_PX = 1440
   const val IMAGE_WEBP_QUALITY = 82
   const val IMAGE_UPLOAD_CACHE_DIR = "mio_image_upload_cache"
   const val MAX_REPORT_EXCERPT_LENGTH = 500
-  const val MESSAGE_TTL_DAYS = 30L
+  const val MESSAGE_TTL_DAYS = 7L
   const val MIP_COOLDOWN_HOURS = 24L
 
   // Rate limits & Free-tier Firestore quota guards
@@ -46,6 +81,8 @@ object MioConstants {
   const val MESSAGES_QUERY_LIMIT = 100L
 
   const val SWIPE_REPLY_THRESHOLD_DP = 64f
+  const val MESSAGE_TIME_GROUP_GAP_MS = 15L * 60L * 1000L
+  const val MAX_UNREAD_BADGE_COUNT = 99
   val QUICK_REACTIONS = listOf("❤️", "🥰", "😂", "🥺", "🔥", "🤍", "😿")
 
   const val INTRO_VIDEO_ASPECT_RATIO = 16f / 9f
@@ -77,6 +114,12 @@ object MioConstants {
   const val CALL_ICE_RESTART_DEBOUNCE_MS = 4_000L
   const val CALL_ICE_RESTART_COOLDOWN_MS = 12_000L
   const val CALL_MAX_RECOVERY_WINDOW_MS = 180_000L
+  const val CALL_SOCKET_PING_INTERVAL_MS = 6_000L
+  const val CALL_SOCKET_PONG_TIMEOUT_MS = 3_000L
+  val CALL_RECONNECT_BACKOFF_MS = listOf(500L, 1_000L, 2_000L)
+  const val CALL_SIGNAL_MAX_INLINE_SDP_CHARS = 2_800
+  const val CALL_SIGNAL_MAX_QUEUE_SIZE = 128
+  const val CALL_SIGNAL_FCM_CANDIDATE_THROTTLE_MS = 2_000L
 
   const val PUSH_HTTP_TIMEOUT_MS = 6_000L
 
@@ -92,8 +135,30 @@ object MioConstants {
   const val STORY_IMAGE_MAX_DIM = 1440
   const val STORY_GALLERY_ALBUM = "Mio"
   const val STORY_GALLERY_RELATIVE_PATH = "Pictures/Mio"
-  val ALLOWED_STORY_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif")
-  val ALLOWED_STORY_MIME_TYPES = setOf("image/png", "image/jpeg", "image/gif")
+  val ALLOWED_STORY_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "avif")
+  val ALLOWED_STORY_MIME_TYPES = setOf(
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+    "image/bmp",
+    "image/avif",
+  )
   const val MAX_STORY_LIKES = 500
+  const val MAX_STORY_VIEWS_QUERY = 200L
   const val STORY_DELETE_TIMEOUT_MS = 10_000L
+
+  // Voice Notes
+  const val VOICE_NOTE_MIN_DURATION_MS = 500L
+  const val VOICE_NOTE_MAX_DURATION_MS = 90_000L
+  const val VOICE_NOTE_MAX_BYTES = 400_000
+  const val VOICE_NOTE_SAMPLE_RATE_HZ = 22_050
+  const val VOICE_NOTE_BIT_RATE = 24_000
+  const val VOICE_NOTES_DIR = "voice_notes"
+  const val VOICE_TAP_LOCK_MAX_MS = 260L
+  const val VOICE_SWIPE_SEND_CM = 2
+  const val VOICE_AMPLITUDE_POLL_MS = 33L
 }

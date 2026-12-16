@@ -6,12 +6,12 @@
       "$uid": {
         ".read": "auth != null && (auth.uid === $uid || root.child('acceptedPeers').child(auth.uid).child($uid).val() === true)",
         ".write": "auth != null && auth.uid === $uid",
-        ".validate": "newData.val() === null || newData.hasChildren(['state', 'lastActive'])",
+        ".validate": "newData.val() === null || newData.hasChildren(['state'])",
         "state": {
           ".validate": "newData.val() === 'online' || newData.val() === 'offline'"
         },
         "lastActive": {
-          ".validate": "newData.isNumber()"
+          ".validate": "newData.isNumber() && newData.val() >= 0"
         },
         "$other": {
           ".validate": false
@@ -65,11 +65,26 @@
         "callerUsername": {
           ".validate": "newData.isString() && newData.val().length <= 32"
         },
+        "callerAvatarUrl": {
+          ".validate": "newData.isString() && newData.val().length <= 1024"
+        },
+        "receiverAvatarUrl": {
+          ".validate": "newData.isString() && newData.val().length <= 1024"
+        },
         "chatId": {
           ".validate": "newData.isString() && newData.val().length <= 128"
         },
         "type": {
+          ".write": "auth != null && (auth.uid === data.parent().child('callerId').val() || auth.uid === data.parent().child('receiverId').val())",
           ".validate": "newData.val() === 'audio' || newData.val() === 'video'"
+        },
+        "callerCamera": {
+          ".write": "auth != null && auth.uid === data.parent().child('callerId').val()",
+          ".validate": "newData.isBoolean()"
+        },
+        "receiverCamera": {
+          ".write": "auth != null && auth.uid === data.parent().child('receiverId').val()",
+          ".validate": "newData.isBoolean()"
         },
         "status": {
           ".write": "auth != null && (auth.uid === data.parent().child('callerId').val() || auth.uid === data.parent().child('receiverId').val())",
@@ -100,6 +115,22 @@
           "$candidateId": {
             ".write": "auth != null && auth.uid === data.parent().parent().child('receiverId').val()",
             ".validate": "newData.val() === null || (newData.hasChildren(['sdpMid', 'sdpMLineIndex', 'candidate']) && newData.child('sdpMid').isString() && newData.child('sdpMLineIndex').isNumber() && newData.child('candidate').isString() && newData.child('candidate').val().length <= 2048)"
+          }
+        },
+        "sessionId": {
+          ".write": "auth != null && (auth.uid === data.parent().child('callerId').val() || auth.uid === data.parent().child('receiverId').val())",
+          ".validate": "newData.isString() && newData.val().length <= 128"
+        },
+        "heartbeats": {
+          "$uid": {
+            ".write": "auth != null && auth.uid === $uid && (auth.uid === data.parent().parent().child('callerId').val() || auth.uid === data.parent().parent().child('receiverId').val())",
+            ".validate": "newData.val() === null || (newData.hasChildren(['id', 'ts']) && newData.child('id').isString() && newData.child('id').val().length <= 64 && newData.child('ts').isNumber())"
+          }
+        },
+        "resumes": {
+          "$uid": {
+            ".write": "auth != null && auth.uid === $uid && (auth.uid === data.parent().parent().child('callerId').val() || auth.uid === data.parent().parent().child('receiverId').val())",
+            ".validate": "newData.val() === null || (newData.hasChildren(['uid', 'callId', 'sessionId', 'seq', 'resumedAt']) && newData.child('uid').val() === $uid && newData.child('callId').val() === $callId && newData.child('sessionId').isString() && newData.child('sessionId').val().length <= 128 && newData.child('seq').isNumber() && newData.child('resumedAt').isNumber())"
           }
         },
         "$other": {

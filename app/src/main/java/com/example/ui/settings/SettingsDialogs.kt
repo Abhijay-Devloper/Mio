@@ -1,9 +1,7 @@
 package com.example.ui.settings
 
 import android.content.Context
-import android.graphics.BitmapFactory
 import android.net.Uri
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -28,8 +26,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -65,11 +62,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
-import com.example.core.media.ImageUploadStage
-import com.example.data.model.UserProfile
+import com.example.core.media.WebpImageCompressor
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
@@ -79,196 +74,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-
-@Composable
-fun EditProfileDialog(
-  profile: UserProfile,
-  initialBio: String,
-  profilePhotoPath: String?,
-  avatarUploadStage: ImageUploadStage = ImageUploadStage.IDLE,
-  uploadError: String? = null,
-  onPickProfilePhoto: () -> Unit,
-  onDismiss: () -> Unit,
-  onSave: (displayName: String, bio: String) -> Unit,
-) {
-  var displayName by rememberSaveable { mutableStateOf(profile.displayName) }
-  var bio by rememberSaveable { mutableStateOf(if (profile.bio.isNotBlank()) profile.bio else initialBio) }
-  val isUploadingPhoto = avatarUploadStage != ImageUploadStage.IDLE
-  val stageLabel = when (avatarUploadStage) {
-    ImageUploadStage.COMPRESSING -> MioCopy.IMAGE_STATUS_COMPRESSING
-    ImageUploadStage.UPLOADING -> MioCopy.IMAGE_STATUS_UPLOADING
-    ImageUploadStage.IDLE -> null
-  }
-
-  AlertDialog(
-    onDismissRequest = { if (!isUploadingPhoto) onDismiss() },
-    containerColor = MioColors.CardSurface,
-    title = { Text("Edit Profile", color = MioColors.PrimaryText, style = MaterialTheme.typography.titleLarge) },
-    text = {
-      Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
-        horizontalAlignment = Alignment.CenterHorizontally,
-      ) {
-        val photoBitmap = remember(profilePhotoPath) {
-          if (!profilePhotoPath.isNullOrBlank()) {
-            runCatching {
-              val file = File(profilePhotoPath)
-              if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
-            }.getOrNull()
-          } else null
-        }
-        Box(
-          modifier = Modifier
-            .size(80.dp)
-            .clip(androidx.compose.foundation.shape.CircleShape)
-            .background(MioColors.PureBlack)
-            .border(1.dp, MioColors.SubtleBorder, androidx.compose.foundation.shape.CircleShape)
-            .clickable(enabled = !isUploadingPhoto, onClick = onPickProfilePhoto),
-          contentAlignment = Alignment.Center,
-        ) {
-          if (photoBitmap != null) {
-            Image(
-              bitmap = photoBitmap.asImageBitmap(),
-              contentDescription = "Profile Photo",
-              contentScale = ContentScale.Crop,
-              modifier = Modifier.fillMaxSize(),
-            )
-          } else if (profile.resolvedAvatarUrl().isNotBlank()) {
-            AsyncImage(
-              model = profile.resolvedAvatarUrl(),
-              contentDescription = "Profile Photo",
-              contentScale = ContentScale.Crop,
-              modifier = Modifier.fillMaxSize(),
-            )
-          } else {
-            Icon(
-              imageVector = androidx.compose.material.icons.Icons.Outlined.Person,
-              contentDescription = "Set Profile Photo",
-              tint = MioColors.RoseAccent,
-              modifier = Modifier.size(32.dp),
-            )
-          }
-
-          if (isUploadingPhoto) {
-            Box(
-              modifier = Modifier
-                .fillMaxSize()
-                .background(MioColors.PureBlack.copy(alpha = 0.65f)),
-              contentAlignment = Alignment.Center,
-            ) {
-              CircularProgressIndicator(
-                color = MioColors.RoseAccent,
-                strokeWidth = 2.5.dp,
-                modifier = Modifier.size(24.dp),
-              )
-            }
-          }
-        }
-
-        if (stageLabel != null) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(MioSpacing.xs),
-          ) {
-            CircularProgressIndicator(
-              color = MioColors.RoseAccent,
-              strokeWidth = 2.dp,
-              modifier = Modifier.size(16.dp),
-            )
-            Text(
-              text = stageLabel,
-              color = MioColors.RoseAccent,
-              style = MaterialTheme.typography.labelLarge,
-              fontWeight = FontWeight.SemiBold,
-              modifier = Modifier.testTag("avatar_upload_progress_label"),
-            )
-          }
-        } else {
-          TextButton(
-            onClick = onPickProfilePhoto,
-            modifier = Modifier.testTag("edit_profile_photo_button"),
-          ) {
-            Text("Set Profile Photo", color = MioColors.RoseAccent, fontWeight = FontWeight.SemiBold)
-          }
-        }
-
-        if (!uploadError.isNullOrBlank()) {
-          Text(
-            text = uploadError,
-            color = MioColors.DangerEmber,
-            style = MaterialTheme.typography.bodySmall,
-          )
-        }
-
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-          Text("Display Name", color = MioColors.MutedText, style = MaterialTheme.typography.labelMedium)
-          OutlinedTextField(
-            value = displayName,
-            onValueChange = { displayName = it.take(MioConstants.MAX_DISPLAY_NAME_LENGTH) },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-              focusedBorderColor = MioColors.RoseAccent,
-              unfocusedBorderColor = MioColors.SubtleBorder,
-              focusedTextColor = MioColors.PrimaryText,
-              unfocusedTextColor = MioColors.PrimaryText,
-            ),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("edit_display_name_input"),
-          )
-        }
-
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-          Text("Bio", color = MioColors.MutedText, style = MaterialTheme.typography.labelMedium)
-          OutlinedTextField(
-            value = bio,
-            onValueChange = { bio = it.take(200) },
-            minLines = 3,
-            maxLines = 4,
-            placeholder = { Text("Add a warm note about yourself...", color = MioColors.MutedText) },
-            colors = OutlinedTextFieldDefaults.colors(
-              focusedBorderColor = MioColors.RoseAccent,
-              unfocusedBorderColor = MioColors.SubtleBorder,
-              focusedTextColor = MioColors.PrimaryText,
-              unfocusedTextColor = MioColors.PrimaryText,
-            ),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("edit_bio_input"),
-          )
-          Text(
-            text = "${bio.length}/200",
-            style = MaterialTheme.typography.labelSmall,
-            color = MioColors.MutedText,
-            modifier = Modifier.align(Alignment.End),
-          )
-        }
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          onSave(displayName, bio)
-          onDismiss()
-        },
-        enabled = displayName.isNotBlank() && !isUploadingPhoto,
-        colors = ButtonDefaults.buttonColors(containerColor = MioColors.RoseAccent),
-        modifier = Modifier.testTag("save_profile_button"),
-      ) {
-        Text("Save", color = MioColors.PureBlack, fontWeight = FontWeight.Bold)
-      }
-    },
-    dismissButton = {
-      TextButton(
-        onClick = onDismiss,
-        enabled = !isUploadingPhoto,
-      ) {
-        Text("Cancel", color = MioColors.MutedText)
-      }
-    },
-  )
-}
 
 @Composable
 fun ChangeUsernameDialog(
@@ -556,13 +361,8 @@ fun WallpaperCropDialog(
   var offsetY by remember { mutableStateOf(0f) }
   var isTouching by remember { mutableStateOf(false) }
 
-  val bitmap = remember(imageUri) {
-    runCatching {
-      val stream = context.contentResolver.openInputStream(imageUri)
-      val bmp = BitmapFactory.decodeStream(stream)
-      stream?.close()
-      bmp
-    }.getOrNull()
+  val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = imageUri) {
+    value = WebpImageCompressor.decodeSampledPreview(context, imageUri, 1440)
   }
 
   AlertDialog(
@@ -583,7 +383,8 @@ fun WallpaperCropDialog(
           style = MaterialTheme.typography.bodyMedium,
         )
 
-        if (bitmap != null) {
+        val loadedBitmap = bitmap
+        if (loadedBitmap != null) {
           Box(
             modifier = Modifier
               .fillMaxWidth()
@@ -613,7 +414,7 @@ fun WallpaperCropDialog(
             contentAlignment = Alignment.Center,
           ) {
             Image(
-              bitmap = bitmap.asImageBitmap(),
+              bitmap = loadedBitmap.asImageBitmap(),
               contentDescription = null,
               contentScale = ContentScale.Crop,
               modifier = Modifier
@@ -696,20 +497,23 @@ private fun cropAndSaveWallpaper(
   containerWidth: Float,
   containerHeight: Float,
 ): String? {
+  var originalBitmap: android.graphics.Bitmap? = null
+  var resultBitmap: android.graphics.Bitmap? = null
   return try {
-    val inputStream = context.contentResolver.openInputStream(uri) ?: return null
-    val originalBitmap = BitmapFactory.decodeStream(inputStream)
-    inputStream.close()
-    if (originalBitmap == null) return null
+    originalBitmap = WebpImageCompressor.decodeSampledUriBlocking(context, uri, 1600) ?: return null
 
     val targetWidth = 1080
     val targetHeight = 720
-    val resultBitmap = android.graphics.Bitmap.createBitmap(targetWidth, targetHeight, android.graphics.Bitmap.Config.ARGB_8888)
+    resultBitmap = android.graphics.Bitmap.createBitmap(
+      targetWidth,
+      targetHeight,
+      android.graphics.Bitmap.Config.ARGB_8888,
+    )
     val canvas = android.graphics.Canvas(resultBitmap)
 
     val matrix = android.graphics.Matrix()
-    val bitmapWidth = originalBitmap.width.toFloat()
-    val bitmapHeight = originalBitmap.height.toFloat()
+    val bitmapWidth = originalBitmap.width.toFloat().coerceAtLeast(1f)
+    val bitmapHeight = originalBitmap.height.toFloat().coerceAtLeast(1f)
 
     val fitScale = kotlin.math.max(containerWidth / bitmapWidth, containerHeight / bitmapHeight)
     val effectiveScale = fitScale * scale
@@ -731,12 +535,19 @@ private fun cropAndSaveWallpaper(
     canvas.drawBitmap(originalBitmap, matrix, paint)
 
     val file = File(context.filesDir, "chat_wallpaper.jpg")
-    val outputStream = FileOutputStream(file)
-    resultBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, outputStream)
-    outputStream.flush()
-    outputStream.close()
+    FileOutputStream(file).use { outputStream ->
+      resultBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, outputStream)
+      outputStream.flush()
+    }
     file.absolutePath
-  } catch (e: Exception) {
+  } catch (_: Throwable) {
     null
+  } finally {
+    if (originalBitmap != null && !originalBitmap.isRecycled) {
+      originalBitmap.recycle()
+    }
+    if (resultBitmap != null && !resultBitmap.isRecycled) {
+      resultBitmap.recycle()
+    }
   }
 }

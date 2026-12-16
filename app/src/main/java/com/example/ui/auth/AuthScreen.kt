@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.core.config.FirebaseAppGuard
 import com.example.data.local.MioPreferences
 import com.example.data.remote.toHumanMessage
 import com.example.ui.theme.MioColors
@@ -96,7 +97,9 @@ fun AuthScreen(
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  val credentialManager = remember(context) { CredentialManager.create(context) }
+  val credentialManager = remember(context) {
+    runCatching { CredentialManager.create(context) }.getOrNull()
+  }
 
   var isLoading by remember { mutableStateOf(false) }
   var isSignUpMode by rememberSaveable { mutableStateOf(false) }
@@ -115,15 +118,21 @@ fun AuthScreen(
       errorMessage = "Please enter your email address and password."
       return
     }
+    val auth = FirebaseAppGuard.safeAuthOrNull(context)
+    if (auth == null) {
+      statusMessage = null
+      errorMessage = "App services are still initializing. Please try again in a moment."
+      return
+    }
     errorMessage = null
     statusMessage = null
     isLoading = true
     scope.launch {
       try {
         if (isSignUpMode) {
-          Firebase.auth.createUserWithEmailAndPassword(cleanEmail, passwordInput).await()
+          auth.createUserWithEmailAndPassword(cleanEmail, passwordInput).await()
         } else {
-          Firebase.auth.signInWithEmailAndPassword(cleanEmail, passwordInput).await()
+          auth.signInWithEmailAndPassword(cleanEmail, passwordInput).await()
         }
         preferences.setKeepSignedIn(keepSignedIn)
         isLoading = false
@@ -145,12 +154,18 @@ fun AuthScreen(
       errorMessage = "Enter your email address above first so we can send a reset link."
       return
     }
+    val auth = FirebaseAppGuard.safeAuthOrNull(context)
+    if (auth == null) {
+      statusMessage = null
+      errorMessage = "App services are still initializing. Please try again in a moment."
+      return
+    }
     errorMessage = null
     statusMessage = null
     isLoading = true
     scope.launch {
       try {
-        Firebase.auth.sendPasswordResetEmail(cleanEmail).await()
+        auth.sendPasswordResetEmail(cleanEmail).await()
         isLoading = false
         statusMessage = "Password reset link sent to $cleanEmail."
       } catch (e: Exception) {

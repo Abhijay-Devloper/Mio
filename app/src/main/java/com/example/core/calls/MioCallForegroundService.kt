@@ -25,6 +25,7 @@ import com.example.core.config.MioCopy
 import com.example.core.notifications.MioNotificationHelper
 import com.example.data.model.CallStatus
 import com.example.data.model.CallType
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,7 +48,10 @@ class MioCallForegroundService : Service() {
   }
 
   private val binder = LocalBinder()
-  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+    Log.w(TAG, "Call FGS coroutine error: ${throwable.javaClass.simpleName}")
+  }
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
   private var wakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private var lockRenewalJob: Job? = null
@@ -59,7 +63,8 @@ class MioCallForegroundService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
       ACTION_END_CALL -> {
-        CallSessionHolder.activeManager?.endCall(CallStatus.ENDED)
+        tryEnterMinimalForegroundIfNeeded()
+        runCatching { CallSessionHolder.activeManager?.endCall(CallStatus.ENDED) }
         stopSelfCleanly()
         return START_NOT_STICKY
       }
@@ -71,7 +76,7 @@ class MioCallForegroundService : Service() {
         val isVideo = activeCall?.let { it.type == CallType.VIDEO && it.isCameraEnabled }
           ?: intent.getBooleanExtra(EXTRA_IS_VIDEO, false)
         val includeCameraInFgs = isVideo
-        val statusLabel = resolveStatusLabel(activeCall?.status)
+        val statusLabel = resolveStatusLabel(activeCall?.status, isOutgoing = activeCall?.isOutgoing == true)
 
         val promoted = promoteOrUpdateForeground(
           peerName = peerName,
@@ -81,39 +86,48 @@ class MioCallForegroundService : Service() {
           isVideo = isVideo,
           includeCameraInFgs = includeCameraInFgs,
         )
-        if (!promoted) {
+        if (!promoted || activeCall == null) {
+          if (!promoted) {
+            tryEnterMinimalForegroundIfNeeded()
+          }
           stopSelfCleanly()
           return START_NOT_STICKY
         }
 
         acquireAndMaintainCallLocks()
         registerNetworkRecoveryCallback()
-        return START_STICKY
+        return START_NOT_STICKY
       }
       null -> {
         val activeCall = CallSessionHolder.activeManager?.activeCall?.value
         if (activeCall == null) {
+          tryEnterMinimalForegroundIfNeeded()
           stopSelfCleanly()
           return START_NOT_STICKY
         }
-        promoteOrUpdateForeground(
+        val promoted = promoteOrUpdateForeground(
           peerName = activeCall.peerName,
-          statusLabel = resolveStatusLabel(activeCall.status),
+          statusLabel = resolveStatusLabel(activeCall.status, isOutgoing = activeCall.isOutgoing),
           isConnected = activeCall.status == CallStatus.CONNECTED,
           connectedAtMs = activeCall.connectedAtMs,
           isVideo = activeCall.type == CallType.VIDEO && activeCall.isCameraEnabled,
           includeCameraInFgs = false,
         )
-        acquireAndMaintainCallLocks()
-        registerNetworkRecoveryCallback()
-        return START_STICKY
-      }
-      else -> {
-        if (CallSessionHolder.activeManager?.activeCall?.value == null) {
+        if (!promoted) {
           stopSelfCleanly()
           return START_NOT_STICKY
         }
-        return START_STICKY
+        acquireAndMaintainCallLocks()
+        registerNetworkRecoveryCallback()
+        return START_NOT_STICKY
+      }
+      else -> {
+        if (CallSessionHolder.activeManager?.activeCall?.value == null) {
+          tryEnterMinimalForegroundIfNeeded()
+          stopSelfCleanly()
+          return START_NOT_STICKY
+        }
+        return START_NOT_STICKY
       }
     }
   }
@@ -126,7 +140,7 @@ class MioCallForegroundService : Service() {
       manager.onAppTaskRemovedWhileInCall()
       promoteOrUpdateForeground(
         peerName = activeCall.peerName,
-        statusLabel = resolveStatusLabel(activeCall.status),
+        statusLabel = resolveStatusLabel(activeCall.status, isOutgoing = activeCall.isOutgoing),
         isConnected = activeCall.status == CallStatus.CONNECTED,
         connectedAtMs = activeCall.connectedAtMs,
         isVideo = activeCall.type == CallType.VIDEO,
@@ -140,11 +154,11 @@ class MioCallForegroundService : Service() {
     super.onTaskRemoved(rootIntent)
   }
 
-  private fun resolveStatusLabel(status: CallStatus?): String = when (status) {
+  private fun resolveStatusLabel(status: CallStatus?, isOutgoing: Boolean): String = when (status) {
     CallStatus.RINGING -> MioCopy.CALL_STATUS_RINGING
-    CallStatus.CONNECTING -> MioCopy.CALL_STATUS_CONNECTING
+    CallStatus.CONNECTING -> if (isOutgoing) MioCopy.CALL_STATUS_CALLING else MioCopy.CALL_STATUS_CONNECTING
     CallStatus.CONNECTED -> MioCopy.CALL_BANNER_CONNECTED
-    else -> MioCopy.CALL_BANNER_CONNECTING
+    else -> if (isOutgoing) MioCopy.CALL_STATUS_CALLING else MioCopy.CALL_BANNER_CONNECTING
   }
 
   private fun promoteOrUpdateForeground(
@@ -235,6 +249,40 @@ class MioCallForegroundService : Service() {
       isConnected = isConnected,
       connectedAtMs = connectedAtMs,
     )
+  }
+
+  private fun tryEnterMinimalForegroundIfNeeded() {
+    if (isForegroundStarted) return
+    val notification = buildMinimalCallForegroundNotification(
+      peerName = MioCopy.APP_NAME,
+      statusLabel = MioCopy.CALL_BANNER_CONNECTING,
+      isConnected = false,
+      connectedAtMs = 0L,
+    )
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+      runCatching {
+        ServiceCompat.startForeground(
+          this,
+          ONGOING_CALL_NOTIFICATION_ID,
+          notification,
+          0,
+        )
+        isForegroundStarted = true
+      }
+      return
+    }
+    val fgsTypes = resolveAllowedFgsTypes(includeCamera = false, includePhoneCall = true)
+    if (fgsTypes != 0) {
+      runCatching {
+        ServiceCompat.startForeground(
+          this,
+          ONGOING_CALL_NOTIFICATION_ID,
+          notification,
+          fgsTypes,
+        )
+        isForegroundStarted = true
+      }
+    }
   }
 
   private fun stopSelfCleanly() {
@@ -339,20 +387,59 @@ class MioCallForegroundService : Service() {
   private fun registerNetworkRecoveryCallback() {
     if (networkCallback != null) return
     val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-    var hadLostNetwork = false
+    var activeNetworkRef: Network? = null
+    var lastTransportSignature = -1
+
+    fun computeTransportSignature(caps: NetworkCapabilities?): Int {
+      if (caps == null) return 0
+      var sig = 0
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) sig = sig or 1
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) sig = sig or 2
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) sig = sig or 4
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) sig = sig or 8
+      if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) sig = sig or 16
+      return sig
+    }
+
     val callback = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        if (hadLostNetwork) {
-          hadLostNetwork = false
+        val networkChanged = activeNetworkRef != null && activeNetworkRef != network
+        activeNetworkRef = network
+        lastTransportSignature = computeTransportSignature(
+          runCatching { cm.getNetworkCapabilities(network) }.getOrNull(),
+        )
+        if (networkChanged) {
+          CallSessionHolder.activeManager?.onNetworkTransportChanged()
+        } else {
+          CallSessionHolder.activeManager?.onNetworkRestored()
         }
-        CallSessionHolder.activeManager?.onNetworkRestored()
+      }
+
+      override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+        val nextSig = computeTransportSignature(networkCapabilities)
+        val previousSig = lastTransportSignature
+        val isNewNetwork = activeNetworkRef != null && activeNetworkRef != network
+        activeNetworkRef = network
+        lastTransportSignature = nextSig
+        val transportBitsChanged = previousSig >= 0 && (previousSig and 15) != (nextSig and 15)
+        val becameValidated = previousSig >= 0 && (previousSig and 16) == 0 && (nextSig and 16) != 0
+        if (isNewNetwork || transportBitsChanged || becameValidated) {
+          CallSessionHolder.activeManager?.onNetworkTransportChanged()
+        }
       }
 
       override fun onLost(network: Network) {
-        hadLostNetwork = true
+        if (activeNetworkRef == null || activeNetworkRef == network) {
+          activeNetworkRef = null
+          lastTransportSignature = -1
+          CallSessionHolder.activeManager?.onNetworkTransportLost()
+        }
       }
     }
+
     val registered = runCatching {
+      cm.registerDefaultNetworkCallback(callback)
+    }.recoverCatching {
       val request = NetworkRequest.Builder()
         .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         .build()
@@ -388,6 +475,10 @@ class MioCallForegroundService : Service() {
 
     fun startOrUpdate(context: Context, peerName: String, isVideo: Boolean) {
       val appCtx = context.applicationContext
+      if (!canAttemptStartForeground(appCtx)) {
+        Log.w(TAG, "Skipping FGS start until call/mic permission is available")
+        return
+      }
       val intent = Intent(appCtx, MioCallForegroundService::class.java).apply {
         action = ACTION_START_OR_UPDATE
         putExtra(EXTRA_PEER_NAME, peerName)
@@ -398,6 +489,20 @@ class MioCallForegroundService : Service() {
       }.onFailure { err ->
         Log.w(TAG, "startForegroundService failed: ${err.javaClass.simpleName}")
       }
+    }
+
+    private fun canAttemptStartForeground(context: Context): Boolean {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
+      val hasMic = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO,
+      ) == PackageManager.PERMISSION_GRANTED
+      if (hasMic) return true
+      return Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+        ContextCompat.checkSelfPermission(
+          context,
+          Manifest.permission.MANAGE_OWN_CALLS,
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     fun stop(context: Context) {

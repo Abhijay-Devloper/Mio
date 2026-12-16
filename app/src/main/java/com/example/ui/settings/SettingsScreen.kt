@@ -11,7 +11,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,7 +41,6 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -63,7 +61,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import android.graphics.BitmapFactory
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,8 +68,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -81,7 +76,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
@@ -102,6 +96,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import com.example.ui.components.ImageCardData
 import com.example.ui.components.LiquidGlassPillSurface
 import com.example.ui.components.LocalMomentOverlayController
+import com.example.ui.components.ProfileCardBannerBackground
+import com.example.ui.components.ProfileCardCircularAvatar
 import com.example.ui.components.WigglingCards
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
@@ -128,6 +124,7 @@ fun SettingsScreen(
   ) -> Result<Unit> = { _, _, _, _ -> Result.success(Unit) },
   onDeleteMoment: (MomentItem) -> Unit = {},
   onUploadProfilePhoto: suspend (PreparedImageUpload) -> Result<String> = { Result.success("") },
+  onUploadProfileBanner: suspend (PreparedImageUpload) -> Result<String> = { Result.success("") },
   onUpdateDisplayName: (String) -> Unit,
   onUpdateProfile: (displayName: String, bio: String, photoUrl: String) -> Unit = { _, _, _ -> },
   onChangeUsername: (oldName: String, newName: String, onSuccess: () -> Unit) -> Unit = { _, _, _ -> },
@@ -140,6 +137,7 @@ fun SettingsScreen(
   onSetWallpaperPath: (String?) -> Unit,
   onSetBio: (String) -> Unit = {},
   onSetProfilePhotoPath: (String?) -> Unit = {},
+  onSetProfileBannerPath: (String?) -> Unit = {},
   onSetLastActiveEnabled: (Boolean) -> Unit = {},
   onSetActiveNowEnabled: (Boolean) -> Unit = {},
   onSetReadReceiptsEnabled: (Boolean) -> Unit = {},
@@ -166,6 +164,9 @@ fun SettingsScreen(
   onDeleteAccount: () -> Unit,
   onToggleIsPrivate: (Boolean) -> Unit = {},
   onSetSaveToGalleryDefault: (Boolean) -> Unit = {},
+  onOpenEditProfile: () -> Unit = {},
+  onOpenCategoryPicker: () -> Unit = {},
+  isPageActive: Boolean = true,
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -175,7 +176,6 @@ fun SettingsScreen(
   var activeCategory by rememberSaveable { mutableStateOf<SettingsSectionKey?>(null) }
 
   // Dialog states
-  var showEditProfileDialog by rememberSaveable { mutableStateOf(false) }
   var showChangeUsernameDialog by rememberSaveable { mutableStateOf(false) }
   var pendingUnblockTarget by remember { mutableStateOf<BlockRecord?>(null) }
   var showAppLockDialog by rememberSaveable { mutableStateOf(false) }
@@ -261,7 +261,7 @@ fun SettingsScreen(
   }
 
   // Handle system back navigation inside Settings
-  BackHandler(enabled = inSettingsMode) {
+  BackHandler(enabled = isPageActive && inSettingsMode) {
     if (activeCategory != null) {
       activeCategory = null
     } else {
@@ -354,8 +354,9 @@ fun SettingsScreen(
     }
 
     val combinedError = avatarUploadError ?: momentLimitNotice ?: actionError
-    if (avatarUploadStage != ImageUploadStage.IDLE) {
-      val stageLabel = when (avatarUploadStage) {
+    val activeUploadStage = avatarUploadStage
+    if (activeUploadStage != ImageUploadStage.IDLE) {
+      val stageLabel = when (activeUploadStage) {
         ImageUploadStage.COMPRESSING -> MioCopy.IMAGE_STATUS_COMPRESSING
         ImageUploadStage.UPLOADING -> MioCopy.IMAGE_STATUS_UPLOADING
         ImageUploadStage.IDLE -> ""
@@ -439,6 +440,7 @@ fun SettingsScreen(
             profile = profile,
             bio = profile.bio.ifBlank { settings.bio },
             profilePhotoPath = settings.profilePhotoPath,
+            profileBannerPath = settings.profileBannerPath,
             activeMipPartnerName = activeMipPartnerName,
             connectionsCount = connectionsCount,
             isActiveStatusOn = settings.showOnlineStatus && settings.activeNowEnabled,
@@ -448,7 +450,8 @@ fun SettingsScreen(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
               )
             },
-            onEditClick = { showEditProfileDialog = true },
+            onEditClick = onOpenEditProfile,
+            onCategoryClick = onOpenCategoryPicker,
             onAddMomentClick = {
               if (moments.size >= 10) {
                 momentLimitNotice = MioCopy.MOMENTS_LIMIT_NOTICE
@@ -522,7 +525,7 @@ fun SettingsScreen(
               AccountSectionContent(
                 profile = profile,
                 keyFingerprint = keyFingerprint,
-                onOpenEditProfile = { showEditProfileDialog = true },
+                onOpenEditProfile = onOpenEditProfile,
                 onOpenChangeUsername = { showChangeUsernameDialog = true },
                 onOpenWallpaperPicker = { wallpaperPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 onDeactivateAccount = {
@@ -622,26 +625,6 @@ fun SettingsScreen(
   }
 
   // Dialogs
-  if (showEditProfileDialog) {
-    EditProfileDialog(
-      profile = profile,
-      initialBio = settings.bio,
-      profilePhotoPath = settings.profilePhotoPath,
-      avatarUploadStage = avatarUploadStage,
-      uploadError = avatarUploadError,
-      onPickProfilePhoto = {
-        profilePhotoPickerLauncher.launch(
-          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-        )
-      },
-      onDismiss = { showEditProfileDialog = false },
-      onSave = { newName, newBio ->
-        onUpdateProfile(newName, newBio, "")
-        onSetBio(newBio)
-      },
-    )
-  }
-
   if (showChangeUsernameDialog) {
     ChangeUsernameDialog(
       currentUsername = profile.username,
@@ -810,34 +793,27 @@ private fun ProfileHeaderCard(
   profile: UserProfile,
   bio: String,
   profilePhotoPath: String?,
+  profileBannerPath: String? = null,
   activeMipPartnerName: String?,
   connectionsCount: Int,
   isActiveStatusOn: Boolean,
   moments: List<MomentItem>,
   onChangePhotoClick: () -> Unit,
   onEditClick: () -> Unit,
+  onCategoryClick: () -> Unit,
   onAddMomentClick: () -> Unit,
   onMomentClick: (MomentItem) -> Unit,
 ) {
-  val profileBitmap = remember(profilePhotoPath) {
-    if (!profilePhotoPath.isNullOrBlank()) {
-      runCatching {
-        val file = File(profilePhotoPath)
-        if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
-      }.getOrNull()
-    } else null
-  }
-
   Column(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = MioSpacing.md),
     verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
   ) {
-    // 1. Main Profile Card with Full-Bleed Portrait, Bottom Scrim & Specular Glass Rim
+    // 1. Layered Profile Card: Card Cover/Banner fading into dark surface + Circular Profile Avatar overlay
     Surface(
-      shape = RoundedCornerShape(32.dp),
-      color = MioColors.PureBlack,
+      shape = RoundedCornerShape(MioRadii.profileCard),
+      color = MioColors.CardSurface,
       border = BorderStroke(
         1.dp,
         Brush.linearGradient(
@@ -846,61 +822,40 @@ private fun ProfileHeaderCard(
       ),
       modifier = Modifier
         .fillMaxWidth()
-        .height(440.dp),
+        .heightIn(min = 390.dp),
     ) {
-      Box(modifier = Modifier.fillMaxSize()) {
-        // Full-bleed portrait background photo
-        if (profileBitmap != null) {
-          Image(
-            bitmap = profileBitmap.asImageBitmap(),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-          )
-        } else if (profile.resolvedAvatarUrl().isNotBlank()) {
-          AsyncImage(
-            model = profile.resolvedAvatarUrl(),
-            contentDescription = profile.displayName,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-          )
-        } else {
-          Image(
-            painter = painterResource(id = R.drawable.auth_bg),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-          )
-        }
-
-
-
-        // Smooth bottom gradient scrim
-        Box(
-          modifier = Modifier
-            .fillMaxWidth()
-            .height(280.dp)
-            .align(Alignment.BottomCenter)
-            .background(
-              Brush.verticalGradient(
-                colors = listOf(
-                  Color.Transparent,
-                  MioColors.PureBlack.copy(alpha = 0.7f),
-                  MioColors.PureBlack.copy(alpha = 0.95f),
-                  MioColors.PureBlack,
-                )
-              )
-            ),
+      Box(modifier = Modifier.fillMaxWidth()) {
+        // Card cover/banner photo filling top/upper-middle portion and fading smoothly into dark card surface
+        ProfileCardBannerBackground(
+          localBannerPath = profileBannerPath,
+          remoteBannerUrl = profile.bannerUrl,
+          contentDescription = null,
+          bannerHeight = 250.dp,
+          modifier = Modifier.align(Alignment.TopCenter),
         )
 
-        // Content at bottom
+        // Foreground layout: circular avatar on left in upper-middle area + profile identity & actions below
         Column(
           modifier = Modifier
             .fillMaxWidth()
-            .align(Alignment.BottomCenter)
-            .padding(MioSpacing.lg),
+            .padding(
+              start = MioSpacing.lg,
+              end = MioSpacing.lg,
+              top = 120.dp,
+              bottom = MioSpacing.lg,
+            ),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+          ProfileCardCircularAvatar(
+            localAvatarPath = profilePhotoPath,
+            remoteAvatarUrl = profile.resolvedAvatarUrl(),
+            contentDescription = profile.displayName.ifBlank { profile.username.ifBlank { MioCopy.APP_NAME } },
+            size = 96.dp,
+            onClick = onChangePhotoClick,
+            modifier = Modifier.testTag("profile_circular_avatar"),
+          )
+
+          Spacer(Modifier.height(8.dp))
           Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -961,28 +916,24 @@ private fun ProfileHeaderCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(4.dp),
-              modifier = Modifier.weight(1f),
+            val hasCategory = profile.category.isNotBlank()
+            Box(
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 40.dp)
+                .clip(RoundedCornerShape(MioRadii.sm))
+                .clickable(onClick = onCategoryClick)
+                .padding(end = MioSpacing.sm),
+              contentAlignment = Alignment.CenterStart,
             ) {
-              Icon(
-                imageVector = Icons.Outlined.Favorite,
-                contentDescription = null,
-                tint = MioColors.RoseAccent,
-                modifier = Modifier.size(16.dp),
-              )
               Text(
-                text = if (!activeMipPartnerName.isNullOrBlank()) {
-                  "Sealed with $activeMipPartnerName"
-                } else {
-                  "Private Space"
-                },
+                text = if (hasCategory) profile.category else MioCopy.PROFILE_CATEGORY_PLACEHOLDER,
                 style = MaterialTheme.typography.labelMedium,
-                color = MioColors.PrimaryText,
-                fontWeight = FontWeight.SemiBold,
+                color = if (hasCategory) MioColors.PrimaryText else MioColors.MutedText,
+                fontWeight = if (hasCategory) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("profile_category_label"),
               )
             }
 

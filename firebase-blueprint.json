@@ -23,7 +23,9 @@
         "username": { "type": "string", "description": "Immutable unique username" },
         "displayName": { "type": "string", "description": "User's display name" },
         "bio": { "type": "string", "description": "Optional profile bio (max 200 chars)" },
+        "category": { "type": "string", "description": "Optional profile category label (max 60 chars)" },
         "avatarUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url for the user's profile avatar" },
+        "bannerUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url for the user's profile card background banner" },
         "publicKey": { "type": "string", "description": "Base64-encoded ECDH P-256 public key" },
         "ageConfirmed": { "type": "boolean", "description": "18+ confirmation flag (no birth date stored)" },
         "ageConfirmedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of 18+ confirmation" },
@@ -35,6 +37,9 @@
         "callNotificationsEnabled": { "type": "boolean", "description": "Whether incoming call push alerts are enabled" },
         "muteAllUntilMs": { "type": "integer", "description": "Optional epoch timestamp until which message pushes are muted" },
         "saveToGalleryDefault": { "type": "boolean", "description": "Default preference for saving posted stories locally to Pictures/Mio" },
+        "activeNowEnabled": { "type": "boolean", "description": "Whether online Active status is shared with accepted contacts" },
+        "lastActiveEnabled": { "type": "boolean", "description": "Whether last active timestamp is shared with accepted contacts" },
+        "readReceiptsEnabled": { "type": "boolean", "description": "Whether read receipts are sent and shown" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },
@@ -71,6 +76,9 @@
         "lastMessageType": { "type": "string", "enum": ["text", "mood", ""] },
         "lastMessageStatus": { "type": "string", "enum": ["sent", "delivered", "read", ""] },
         "lastMessageAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last message" },
+        "lastReadAtBy": { "type": "object", "description": "Map of UID to server timestamp of latest read receipt" },
+        "lastDeliveredMessageIdBy": { "type": "object", "description": "Map of UID to latest delivered incoming message ID (batch ack)" },
+        "lastReadMessageIdBy": { "type": "object", "description": "Map of UID to latest read incoming message ID (batch ack)" },
         "mipStatus": { "type": "string", "enum": ["none", "pending", "accepted", "declined", "unlinked"] },
         "mipSenderUid": { "type": "string", "description": "UID of MIP letter sender" },
         "mipCiphertext": { "type": "string", "description": "Base64 E2EE ciphertext of sealed MIP letter note" },
@@ -127,7 +135,9 @@
         "username": { "type": "string", "description": "Unique handle matching ^[a-z0-9_]{3,20}$" },
         "displayName": { "type": "string", "description": "Display name (1-40 chars)" },
         "bio": { "type": "string", "description": "Optional profile bio (max 200 chars)" },
-        "avatarUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url for profile hero image" },
+        "category": { "type": "string", "description": "Optional profile category label (max 60 chars)" },
+        "avatarUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url for profile avatar image" },
+        "bannerUrl": { "type": "string", "description": "Cloudinary HTTPS secure_url for profile card background banner" },
         "photoUrl": { "type": "string", "description": "Legacy optional avatar URL" },
         "publicKey": { "type": "string", "description": "Base64-encoded ECDH P-256 public key" },
         "connectionsCount": { "type": "integer", "description": "Accepted connections count" },
@@ -172,6 +182,19 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },
       "required": ["ownerUid", "ownerUsername", "ownerDisplayName", "imageUrl", "cloudinaryPublicId", "likes", "createdAt", "expiresAt", "updatedAt"]
+    },
+    "StoryView": {
+      "title": "StoryView",
+      "description": "Viewer receipt for a 24-hour story stored under /stories/{storyId}/views/{viewerUid}.",
+      "type": "object",
+      "properties": {
+        "viewerUid": { "type": "string", "description": "Firebase Auth UID of the viewer" },
+        "viewerUsername": { "type": "string", "description": "Viewer username" },
+        "viewerDisplayName": { "type": "string", "description": "Viewer display name (1-40 chars)" },
+        "viewerAvatarUrl": { "type": "string", "description": "Optional Cloudinary HTTPS URL for viewer avatar" },
+        "viewedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of first view" }
+      },
+      "required": ["viewerUid", "viewerUsername", "viewerDisplayName", "viewedAt"]
     }
   },
   "firestore": {
@@ -194,6 +217,10 @@
     "/stories/{storyId}": {
       "schema": { "$ref": "#/entities/Story" },
       "description": "24-hour ephemeral photo stories with real likes and owner/24h erasure."
+    },
+    "/stories/{storyId}/views/{viewerUid}": {
+      "schema": { "$ref": "#/entities/StoryView" },
+      "description": "Per-viewer story view receipt readable by story owner."
     },
     "/users/{userId}/blocks/{blockedUid}": {
       "schema": { "$ref": "#/entities/BlockRecord" },

@@ -1,5 +1,6 @@
 package com.example
 
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.toArgb
 import com.example.core.config.CatMood
 import com.example.core.config.MioConstants
@@ -34,6 +35,10 @@ import com.example.data.remote.PublicProfileService
 import com.example.data.remote.toHumanMessage
 import com.example.ui.chats.ChatDetailViewModel
 import com.example.ui.chats.ChatListViewModel
+import com.example.ui.chats.TypingFadeController
+import com.example.ui.chats.WaterDropFlightController
+import com.example.ui.chats.computeTextDiffEdit
+import com.example.ui.chats.expandToVisualClusterRange
 import com.example.ui.profile.OtherUserProfileViewModel
 import com.example.ui.theme.MioColors
 import kotlinx.coroutines.Dispatchers
@@ -92,6 +97,8 @@ class ExampleUnitTest {
     assertEquals(0xFF22C55E.toInt(), MioColors.OnlineGreen.toArgb())
     assertEquals(0xFF2DC653.toInt(), MioColors.CallIconGreen.toArgb())
     assertEquals(0xFFCAF0F8.toInt(), MioColors.VideoCallIconIce.toArgb())
+    assertEquals(0xFFFFB09C.toInt(), MioColors.StoryPeachDot.toArgb())
+    assertEquals(0xFF14532D.toInt(), MioColors.StoryUnseenDarkGreen.toArgb())
     assertEquals(16f / 9f, MioConstants.INTRO_VIDEO_ASPECT_RATIO, 0.0001f)
   }
 
@@ -472,6 +479,7 @@ class ExampleUnitTest {
               displayName = "Partner",
               bio = "Moonlit walks",
               avatarUrl = "https://res.cloudinary.com/mmx0gyph/image/upload/v1/avatar.jpg",
+              bannerUrl = "https://res.cloudinary.com/mmx0gyph/image/upload/v1/banner.jpg",
               publicKey = "partner_pub",
               connectionsCount = 4,
               mipActive = true,
@@ -514,6 +522,7 @@ class ExampleUnitTest {
         val resolvedProfile = (initial.profileState as UiState.Success).data
         assertEquals("Partner", resolvedProfile.displayName)
         assertEquals("https://res.cloudinary.com/mmx0gyph/image/upload/v1/avatar.jpg", resolvedProfile.avatarUrl)
+        assertEquals("https://res.cloudinary.com/mmx0gyph/image/upload/v1/banner.jpg", resolvedProfile.bannerUrl)
         assertEquals(1, (initial.momentsState as UiState.Success).data.size)
 
         // Tap Add Friend -> sends chat request
@@ -603,6 +612,465 @@ class ExampleUnitTest {
     mipUpdatedTimeMs = 0L,
   )
 
+  @Test
+  fun typing_fade_controller_preserves_emoji_hindi_and_autocorrect_clusters() {
+    // 1. Surrogate pair emoji appended to existing text never splits the surrogate pair
+    val withEmoji = "Hi 😀"
+    val emojiDiff = computeTextDiffEdit("Hi ", withEmoji)
+    assertEquals(3, emojiDiff.rawStart)
+    assertEquals(5, emojiDiff.rawAddedEnd)
+    val emojiCluster = expandToVisualClusterRange(withEmoji, emojiDiff.rawStart, emojiDiff.rawAddedEnd)
+    assertEquals(3 until 5, emojiCluster)
+
+    // 2. ZWJ family emoji stays one atomic visual cluster
+    val family = "👨\u200D👩\u200D👧"
+    val zwjText = "Hey $family"
+    val zwjDiff = computeTextDiffEdit("Hey ", zwjText)
+    val zwjCluster = expandToVisualClusterRange(zwjText, zwjDiff.rawStart, zwjDiff.rawAddedEnd)
+    assertEquals(4 until zwjText.length, zwjCluster)
+
+    // 3. Hindi Devanagari conjunct ("नमस्त" -> "नमस्ते") expands backward across virama so "स्ते" is atomic
+    val hindiPrev = "नमस्त"
+    val hindiNext = "नमस्ते"
+    val hindiDiff = computeTextDiffEdit(hindiPrev, hindiNext)
+    val hindiCluster = expandToVisualClusterRange(hindiNext, hindiDiff.rawStart, hindiDiff.rawAddedEnd)
+    assertEquals("स्ते", hindiNext.substring(hindiCluster.first, hindiCluster.last + 1))
+
+    // 4. TypingFadeController steps smoothly over 200ms and prunes on deletion or completion
+    val controller = TypingFadeController(durationMs = 200L)
+    controller.onTextChanged("a")
+    assertEquals(1, controller.runs.size)
+    assertEquals(0f, controller.alphaForRun(controller.runs[0]), 0.001f)
+
+    controller.stepFrame(1_000_000_000L)
+    controller.stepFrame(1_100_000_000L) // +100ms
+    assertTrue(controller.alphaForRun(controller.runs[0]) > 0.3f)
+
+    // Autocorrect replacement: "teh" -> "the " only fades the changed suffix
+    controller.reset("teh")
+    controller.onTextChanged("the ")
+    assertEquals(1, controller.runs.size)
+    assertEquals(1, controller.runs[0].startOffset)
+    assertEquals(4, controller.runs[0].endOffset)
+
+    // Backspace removes nothing new and clears/shifts cleanly
+    controller.stepFrame(2_000_000_000L)
+    controller.stepFrame(2_250_000_000L)
+    assertFalse(controller.hasActiveRuns)
+    controller.onTextChanged("the")
+    assertFalse(controller.hasActiveRuns)
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun chat_detail_viewmodel_allows_rapid_repeated_distinct_sends() = runTest {
+    val dispatcher = StandardTestDispatcher(testScheduler)
+    Dispatchers.setMain(dispatcher)
+    try {
+      val fakeChat = FakeChatService()
+      val vm = ChatDetailViewModel(
+        chatService = fakeChat,
+        presenceService = FakePresenceService(),
+        mipService = FakeMipService(),
+        moodFeedbackManager = null,
+        preferences = object : UserSettingsStore {
+          override val settings: Flow<MioUserSettings> = MutableStateFlow(MioUserSettings())
+        },
+        chatId = "chat_1",
+        currentUserId = "uid_1",
+      )
+      val thread = sampleAcceptedThread()
+      val profile = UserProfile(uid = "uid_1", username = "me", displayName = "Me", publicKey = "mypub")
+
+      assertTrue(vm.sendMessage(thread, profile, "First rapid line"))
+      assertTrue(vm.sendMessage(thread, profile, "Second rapid\nmulti-line message"))
+      assertTrue(vm.sendMessage(thread, profile, "Third rapid line"))
+      // Identical back-to-back double-tap is still guarded
+      assertFalse(vm.sendMessage(thread, profile, "Third rapid line"))
+      advanceUntilIdle()
+      assertEquals(3, fakeChat.sentBodies.size)
+    } finally {
+      Dispatchers.resetMain()
+    }
+  }
+
+  @Test
+  fun water_drop_flight_controller_tracks_rapid_sends_and_swaps_cleanly() {
+    val controller = WaterDropFlightController()
+    val existing = ChatMessage(
+      id = "msg_0",
+      chatId = "chat_1",
+      senderUid = "uid_1",
+      recipientUid = "uid_2",
+      content = MessageContent.Text("Earlier"),
+      timestampMs = 1_000L,
+    )
+    controller.seedExistingMessages(listOf(existing), "uid_1")
+
+    val source = Rect(40f, 1600f, 800f, 1720f)
+    val viewport = Rect(0f, 200f, 1080f, 1580f)
+    val f1 = controller.launchFlight("Hey!", null, null, source, 40f, viewport, 3f)
+    val f2 = controller.launchFlight("Line 1\nLine 2\nLine 3", null, null, source, 40f, viewport, 3f)
+
+    assertEquals(2, controller.activeFlights.size)
+
+    val m1 = ChatMessage(
+      id = "msg_1",
+      chatId = "chat_1",
+      senderUid = "uid_1",
+      recipientUid = "uid_2",
+      content = MessageContent.Text("Hey!"),
+      timestampMs = 2_000L,
+    )
+    val m2 = ChatMessage(
+      id = "msg_2",
+      chatId = "chat_1",
+      senderUid = "uid_1",
+      recipientUid = "uid_2",
+      content = MessageContent.Text("Line 1\nLine 2\nLine 3"),
+      timestampMs = 2_050L,
+    )
+    // Frame-0 lookup hides newly arrived outgoing messages even before onMessagesUpdated commits
+    assertEquals(setOf("msg_1", "msg_2"), controller.computeHiddenMessageIds(listOf(existing, m1, m2), "uid_1"))
+
+    controller.onMessagesUpdated(listOf(existing, m1, m2), "uid_1")
+
+    assertEquals("msg_1", f1.matchedMessageId)
+    assertEquals("msg_2", f2.matchedMessageId)
+    assertEquals(setOf("msg_1", "msg_2"), controller.hiddenMessageIds)
+
+    val target1 = Rect(500f, 1300f, 1030f, 1410f)
+    controller.reportBubbleBounds("msg_1", target1)
+    assertEquals(target1, f1.liveTargetRectInRoot)
+
+    controller.tryCompleteFlight(f1.id)
+    assertEquals(setOf("msg_2"), controller.hiddenMessageIds)
+
+    controller.tryCompleteFlight(f2.id)
+    assertTrue(controller.activeFlights.isEmpty())
+    assertTrue(controller.hiddenMessageIds.isEmpty())
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun chat_detail_viewmodel_sends_valid_voice_note_and_rejects_empty_or_oversized() = runTest {
+    val dispatcher = StandardTestDispatcher(testScheduler)
+    Dispatchers.setMain(dispatcher)
+    val tempFiles = mutableListOf<java.io.File>()
+    try {
+      val fakeChat = FakeChatService()
+      val vm = ChatDetailViewModel(
+        chatService = fakeChat,
+        presenceService = FakePresenceService(),
+        mipService = FakeMipService(),
+        moodFeedbackManager = null,
+        preferences = object : UserSettingsStore {
+          override val settings: Flow<MioUserSettings> = MutableStateFlow(MioUserSettings())
+        },
+        chatId = "chat_1",
+        currentUserId = "uid_1",
+      )
+      val thread = sampleAcceptedThread()
+      val profile = UserProfile(uid = "uid_1", username = "me", displayName = "Me", publicKey = "mypub")
+
+      val emptyFile = java.io.File.createTempFile("voice_empty_", ".m4a").also { tempFiles.add(it) }
+      vm.sendVoiceNote(thread, profile, emptyFile)
+      advanceUntilIdle()
+      assertTrue(fakeChat.sentVoicePaths.isEmpty())
+      assertFalse(emptyFile.exists())
+
+      val oversizedFile = java.io.File.createTempFile("voice_big_", ".m4a").apply {
+        writeBytes(ByteArray(MioConstants.VOICE_NOTE_MAX_BYTES + 1))
+      }.also { tempFiles.add(it) }
+      vm.sendVoiceNote(thread, profile, oversizedFile)
+      advanceUntilIdle()
+      assertTrue(fakeChat.sentVoicePaths.isEmpty())
+      assertFalse(oversizedFile.exists())
+      assertEquals(MioCopy.VOICE_TOO_LARGE_ERROR, vm.bannerNotice.value)
+
+      val validFile = java.io.File.createTempFile("voice_ok_", ".m4a").apply {
+        writeBytes(byteArrayOf(0x01, 0x02, 0x03, 0x04))
+      }.also { tempFiles.add(it) }
+      vm.sendVoiceNote(thread, profile, validFile)
+      advanceUntilIdle()
+      assertEquals(listOf(validFile.absolutePath), fakeChat.sentVoicePaths)
+    } finally {
+      tempFiles.forEach { it.delete() }
+      Dispatchers.resetMain()
+    }
+  }
+
+  @Test
+  fun format_last_active_formats_whatsapp_style_timestamps_across_ranges() {
+    val nowCal = java.util.Calendar.getInstance().apply {
+      set(2026, java.util.Calendar.DECEMBER, 13, 14, 20, 0)
+      set(java.util.Calendar.MILLISECOND, 0)
+    }
+    val todayCal = java.util.Calendar.getInstance().apply {
+      set(2026, java.util.Calendar.DECEMBER, 13, 2, 36, 0)
+      set(java.util.Calendar.MILLISECOND, 0)
+    }
+    val yesterdayCal = java.util.Calendar.getInstance().apply {
+      set(2026, java.util.Calendar.DECEMBER, 12, 2, 36, 0)
+      set(java.util.Calendar.MILLISECOND, 0)
+    }
+    val threeDaysAgoCal = java.util.Calendar.getInstance().apply {
+      set(2026, java.util.Calendar.DECEMBER, 10, 2, 36, 0)
+      set(java.util.Calendar.MILLISECOND, 0)
+    }
+    val twoWeeksAgoSameYearCal = java.util.Calendar.getInstance().apply {
+      set(2026, java.util.Calendar.NOVEMBER, 20, 9, 15, 0)
+      set(java.util.Calendar.MILLISECOND, 0)
+    }
+    val lastYearCal = java.util.Calendar.getInstance().apply {
+      set(2025, java.util.Calendar.DECEMBER, 5, 19, 5, 0)
+      set(java.util.Calendar.MILLISECOND, 0)
+    }
+
+    assertEquals("", com.example.ui.chats.formatLastActive(0L, nowCal.timeInMillis))
+    assertEquals(
+      "Active on 2:36 am today",
+      com.example.ui.chats.formatLastActive(todayCal.timeInMillis, nowCal.timeInMillis),
+    )
+    assertEquals(
+      "Active on 2:36 am yesterday",
+      com.example.ui.chats.formatLastActive(yesterdayCal.timeInMillis, nowCal.timeInMillis),
+    )
+
+    val locale = java.util.Locale.getDefault()
+    val expectedWeekday = java.text.SimpleDateFormat("EEE", locale).format(threeDaysAgoCal.time)
+    assertEquals(
+      "Active on $expectedWeekday at 2:36 am",
+      com.example.ui.chats.formatLastActive(threeDaysAgoCal.timeInMillis, nowCal.timeInMillis),
+    )
+
+    val expectedSameYearDate = java.text.SimpleDateFormat("MMM d", locale).format(twoWeeksAgoSameYearCal.time)
+    assertEquals(
+      "Active on $expectedSameYearDate",
+      com.example.ui.chats.formatLastActive(twoWeeksAgoSameYearCal.timeInMillis, nowCal.timeInMillis),
+    )
+
+    val expectedOlderYearDate = java.text.SimpleDateFormat("MMM d, yyyy", locale).format(lastYearCal.time)
+    assertEquals(
+      "Active on $expectedOlderYearDate",
+      com.example.ui.chats.formatLastActive(lastYearCal.timeInMillis, nowCal.timeInMillis),
+    )
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun privacy_settings_gate_online_last_active_and_read_receipts_across_viewmodels() = runTest {
+    val dispatcher = StandardTestDispatcher(testScheduler)
+    Dispatchers.setMain(dispatcher)
+    try {
+      val settingsFlow = MutableStateFlow(
+        MioUserSettings(
+          showOnlineStatus = true,
+          activeNowEnabled = true,
+          lastActiveEnabled = true,
+          readReceiptsEnabled = false,
+        )
+      )
+      val store = object : UserSettingsStore {
+        override val settings: Flow<MioUserSettings> = settingsFlow
+      }
+      val partnerIncoming = ChatMessage(
+        id = "m_in_1",
+        chatId = "chat_1",
+        senderUid = "uid_2",
+        recipientUid = "uid_1",
+        content = MessageContent.Text("Hello!"),
+        status = MessageStatus.DELIVERED,
+        timestampMs = 5_000L,
+      )
+      val threadFlow = MutableStateFlow<ChatThreadPreview?>(
+        sampleAcceptedThread().copy(
+          lastMessageSenderUid = "uid_1",
+          lastMessageStatus = MessageStatus.READ,
+          lastMessageTimeMs = 4_000L,
+          unreadCount = 1,
+          partnerLastReadAtMs = 4_500L,
+        )
+      )
+      val chatsFlow = MutableStateFlow(listOf(threadFlow.value!!))
+      val fakeChat = FakeChatService(
+        chatFlow = threadFlow,
+        chatsFlow = chatsFlow,
+        messagesFlow = MutableStateFlow(listOf(partnerIncoming)),
+      )
+      val fakePresence = FakePresenceService().apply {
+        partnerStatus.value = PresenceStatus(state = "online", lastActiveMs = 9_000L)
+      }
+
+      val detailVm = ChatDetailViewModel(
+        chatService = fakeChat,
+        presenceService = fakePresence,
+        mipService = FakeMipService(),
+        moodFeedbackManager = null,
+        preferences = store,
+        chatId = "chat_1",
+        currentUserId = "uid_1",
+      )
+      val listVm = ChatListViewModel(
+        chatService = fakeChat,
+        presenceService = fakePresence,
+        preferences = store,
+        currentUserId = "uid_1",
+      )
+      val profileVm = OtherUserProfileViewModel(
+        publicProfileService = FakePublicProfileService(),
+        momentsService = FakeMomentsService(),
+        chatService = fakeChat,
+        presenceService = fakePresence,
+        myProfile = UserProfile(uid = "uid_1", username = "me", displayName = "Me", publicKey = "mypub"),
+        targetUid = "uid_2",
+        fallbackUsername = "partner",
+        fallbackDisplayName = "Partner",
+        preferences = store,
+      )
+
+      val jobs = listOf(
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { detailVm.chatState.collect() },
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { detailVm.messagesState.collect() },
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { listVm.chatsState.collect() },
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { profileVm.uiState.collect() },
+      )
+      advanceUntilIdle()
+
+      // When readReceiptsEnabled=false: markChatAsRead receives sendReadReceipt=false, and ChatList masks READ -> DELIVERED
+      assertEquals(listOf(false), fakeChat.markReadReceiptFlags)
+      val listPreviewMasked = (listVm.chatsState.value as UiState.Success).data.single()
+      assertEquals(MessageStatus.DELIVERED, listPreviewMasked.lastMessageStatus)
+      assertTrue(listPreviewMasked.partnerOnline)
+      assertEquals(9_000L, listPreviewMasked.partnerLastActiveMs)
+
+      // Disabling activeNowEnabled hides online status across all 3 ViewModels while keeping lastActiveMs
+      settingsFlow.value = settingsFlow.value.copy(activeNowEnabled = false, showOnlineStatus = false)
+      advanceUntilIdle()
+      assertFalse((detailVm.chatState.value as UiState.Success).data!!.partnerOnline)
+      assertEquals(9_000L, (detailVm.chatState.value as UiState.Success).data!!.partnerLastActiveMs)
+      assertFalse((listVm.chatsState.value as UiState.Success).data.single().partnerOnline)
+      assertEquals(9_000L, (listVm.chatsState.value as UiState.Success).data.single().partnerLastActiveMs)
+      assertFalse(profileVm.uiState.value.isOnline)
+      assertEquals(9_000L, profileVm.uiState.value.lastActiveMs)
+
+      // Disabling lastActiveEnabled hides lastActiveMs too
+      settingsFlow.value = settingsFlow.value.copy(lastActiveEnabled = false, readReceiptsEnabled = true)
+      advanceUntilIdle()
+      assertEquals(0L, (detailVm.chatState.value as UiState.Success).data!!.partnerLastActiveMs)
+      assertEquals(0L, (listVm.chatsState.value as UiState.Success).data.single().partnerLastActiveMs)
+      assertEquals(0L, profileVm.uiState.value.lastActiveMs)
+      assertEquals(MessageStatus.READ, (listVm.chatsState.value as UiState.Success).data.single().lastMessageStatus)
+
+      jobs.forEach { it.cancel() }
+      advanceTimeBy(5_100L)
+      advanceUntilIdle()
+    } finally {
+      Dispatchers.resetMain()
+    }
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun chat_detail_viewmodel_forwards_batch_delivery_and_read_message_ids_for_receipt_sync() {
+    val dispatcher = StandardTestDispatcher()
+    Dispatchers.setMain(dispatcher)
+    try {
+      runTest(dispatcher) {
+        val threadFlow = MutableStateFlow<ChatThreadPreview?>(
+          sampleAcceptedThread().copy(
+            lastMessageSenderUid = "uid_1",
+            lastMessageStatus = MessageStatus.SENT,
+            lastMessageTimeMs = 1_000L,
+            partnerLastDeliveredMessageId = "msg_10",
+            partnerLastReadMessageId = "",
+          )
+        )
+        val fakeChat = FakeChatService(chatFlow = threadFlow)
+        val vm = ChatDetailViewModel(
+          chatService = fakeChat,
+          presenceService = FakePresenceService(),
+          mipService = FakeMipService(),
+          moodFeedbackManager = null,
+          preferences = object : UserSettingsStore {
+            override val settings: Flow<MioUserSettings> = MutableStateFlow(MioUserSettings())
+          },
+          chatId = "chat_1",
+          currentUserId = "uid_1",
+        )
+        val job = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.chatState.collect() }
+        advanceUntilIdle()
+        assertEquals(listOf("msg_10" to ""), fakeChat.syncedReceiptIds)
+
+        threadFlow.value = threadFlow.value!!.copy(
+          lastMessageStatus = MessageStatus.READ,
+          partnerLastDeliveredMessageId = "msg_11",
+          partnerLastReadMessageId = "msg_11",
+        )
+        advanceUntilIdle()
+        assertEquals(listOf("msg_10" to "", "msg_11" to "msg_11"), fakeChat.syncedReceiptIds)
+        job.cancel()
+        advanceTimeBy(5_100L)
+        advanceUntilIdle()
+      }
+    } finally {
+      Dispatchers.resetMain()
+    }
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun chat_detail_viewmodel_marks_incoming_messages_read_as_a_single_batch() {
+    val dispatcher = StandardTestDispatcher()
+    Dispatchers.setMain(dispatcher)
+    try {
+      runTest(dispatcher) {
+        val threadFlow = MutableStateFlow<ChatThreadPreview?>(
+          sampleAcceptedThread().copy(unreadCount = 3)
+        )
+        val incomingBatch = listOf("in_1", "in_2", "in_3").mapIndexed { idx, id ->
+          ChatMessage(
+            id = id,
+            chatId = "chat_1",
+            senderUid = "uid_2",
+            recipientUid = "uid_1",
+            content = MessageContent.Text("Msg $idx"),
+            status = MessageStatus.DELIVERED,
+            timestampMs = 1_000L + idx * 100L,
+          )
+        }
+        val fakeChat = FakeChatService(
+          chatFlow = threadFlow,
+          messagesFlow = MutableStateFlow(incomingBatch),
+        )
+        val vm = ChatDetailViewModel(
+          chatService = fakeChat,
+          presenceService = FakePresenceService(),
+          mipService = FakeMipService(),
+          moodFeedbackManager = null,
+          preferences = object : UserSettingsStore {
+            override val settings: Flow<MioUserSettings> = MutableStateFlow(MioUserSettings(readReceiptsEnabled = true))
+          },
+          chatId = "chat_1",
+          currentUserId = "uid_1",
+        )
+        val j1 = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.chatState.collect() }
+        val j2 = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.messagesState.collect() }
+        advanceUntilIdle()
+
+        assertEquals(1, fakeChat.markReadBatches.size)
+        assertEquals(listOf("in_1", "in_2", "in_3"), fakeChat.markReadBatches.single())
+        assertEquals(listOf(true), fakeChat.markReadReceiptFlags)
+        j1.cancel()
+        j2.cancel()
+        advanceTimeBy(5_100L)
+        advanceUntilIdle()
+      }
+    } finally {
+      Dispatchers.resetMain()
+    }
+  }
+
   private class FakePresenceService : PresenceService {
     val typingWrites = mutableListOf<Boolean>()
     val partnerStatus = MutableStateFlow<PresenceStatus?>(null)
@@ -623,17 +1091,22 @@ class ExampleUnitTest {
   private class FakeChatService(
     private val chatFlow: Flow<ChatThreadPreview?> = flowOf(null),
     private val chatsFlow: Flow<List<ChatThreadPreview>> = flowOf(emptyList()),
+    private val messagesFlow: Flow<List<ChatMessage>> = flowOf(emptyList()),
   ) : ChatService {
     val sentBodies = mutableListOf<String>()
+    val sentVoicePaths = mutableListOf<String>()
     val clearedChats = mutableListOf<String>()
     val syncedReceiptStatuses = mutableListOf<MessageStatus?>()
+    val syncedReceiptIds = mutableListOf<Pair<String, String>>()
+    val markReadReceiptFlags = mutableListOf<Boolean>()
+    val markReadBatches = mutableListOf<List<String>>()
     val firestoreTypingWrites = mutableListOf<Boolean>()
     val acknowledgedDeliveries = mutableListOf<String>()
     val sentRequestsTo = mutableListOf<String>()
 
     override fun observeChats(myUid: String): Flow<List<ChatThreadPreview>> = chatsFlow
     override fun observeChat(chatId: String, myUid: String): Flow<ChatThreadPreview?> = chatFlow
-    override fun observeMessages(chatId: String, myUid: String, partnerDisplayName: String, partnerPublicKey: String): Flow<List<ChatMessage>> = flowOf(emptyList())
+    override fun observeMessages(chatId: String, myUid: String, partnerDisplayName: String, partnerPublicKey: String): Flow<List<ChatMessage>> = messagesFlow
     override suspend fun findUserByExactUsername(rawUsername: String, myUid: String): Result<UsernameClaim?> = Result.success(null)
     override suspend fun sendChatRequest(myProfile: UserProfile, target: UsernameClaim): Result<String> {
       sentRequestsTo += target.uid
@@ -643,9 +1116,10 @@ class ExampleUnitTest {
     override suspend fun cancelOutgoingRequest(chatId: String): Result<Unit> = Result.success(Unit)
     override suspend fun removeFriendConnection(chatId: String): Result<Unit> = Result.success(Unit)
     override suspend fun sendMessage(chat: ChatThreadPreview, myProfile: UserProfile, content: MessageContent, replyQuote: ReplyQuote?): Result<Unit> {
-      sentBodies += when (content) {
-        is MessageContent.Text -> content.body
-        is MessageContent.Mood -> content.mood.id
+      when (content) {
+        is MessageContent.Text -> sentBodies += content.body
+        is MessageContent.Mood -> sentBodies += content.mood.id
+        is MessageContent.Voice -> sentVoicePaths += content.filePath
       }
       return Result.success(Unit)
     }
@@ -656,9 +1130,28 @@ class ExampleUnitTest {
     override suspend fun acknowledgeIncomingDelivery(chatId: String, myUid: String, partnerPublicKey: String) {
       acknowledgedDeliveries += chatId
     }
-    override suspend fun markChatAsRead(chatId: String, myUid: String, unreadMessageIds: List<String>, updateLastMessagePreviewStatus: Boolean) {}
-    override suspend fun syncOutgoingReceiptStatus(chatId: String, myUid: String, lastMessageStatus: MessageStatus?, lastMessageTimeMs: Long) {
+    override suspend fun markChatAsRead(
+      chatId: String,
+      myUid: String,
+      unreadMessageIds: List<String>,
+      updateLastMessagePreviewStatus: Boolean,
+      sendReadReceipt: Boolean,
+    ) {
+      markReadReceiptFlags += sendReadReceipt
+      markReadBatches += unreadMessageIds
+    }
+    override suspend fun syncOutgoingReceiptStatus(
+      chatId: String,
+      myUid: String,
+      lastMessageStatus: MessageStatus?,
+      lastMessageTimeMs: Long,
+      partnerLastReadAtMs: Long,
+      partnerRepliedAtMs: Long,
+      partnerLastDeliveredMessageId: String,
+      partnerLastReadMessageId: String,
+    ) {
       syncedReceiptStatuses += lastMessageStatus
+      syncedReceiptIds += partnerLastDeliveredMessageId to partnerLastReadMessageId
     }
     override suspend fun toggleReaction(chatId: String, messageId: String, myUid: String, emoji: String): Result<Unit> = Result.success(Unit)
     override suspend fun deleteMessageForMe(chatId: String, messageId: String, myUid: String): Result<Unit> = Result.success(Unit)

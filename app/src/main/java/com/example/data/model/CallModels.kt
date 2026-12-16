@@ -65,6 +65,7 @@ data class IncomingCallInvite(
   val callerId: String,
   val callerName: String,
   val callerUsername: String,
+  val callerAvatarUrl: String = "",
   val type: CallType,
   val status: CallStatus,
   val createdAtMs: Long,
@@ -75,18 +76,25 @@ data class CallSessionSnapshot(
   val callId: String,
   val callerId: String,
   val receiverId: String,
+  val sessionId: String = "",
+  val callerAvatarUrl: String = "",
+  val receiverAvatarUrl: String = "",
   val type: CallType,
   val status: CallStatus,
   val offer: SessionDescriptionSignal?,
   val answer: SessionDescriptionSignal?,
+  val isCallerCameraEnabled: Boolean = true,
+  val isReceiverCameraEnabled: Boolean = true,
 )
 
 data class ActiveCallUiState(
   val callId: String,
+  val sessionId: String = "",
   val chatId: String,
   val peerUid: String,
   val peerName: String,
   val peerUsername: String,
+  val peerAvatarUrl: String = "",
   val isOutgoing: Boolean,
   val type: CallType,
   val status: CallStatus,
@@ -94,6 +102,7 @@ data class ActiveCallUiState(
   val connectedAtMs: Long = 0L,
   val isMicMuted: Boolean = false,
   val isCameraEnabled: Boolean = false,
+  val isRemoteCameraEnabled: Boolean = true,
   val isSpeakerOn: Boolean = false,
   val audioRoute: CallAudioRoute = CallAudioRoute.EARPIECE,
   val isBluetoothAvailable: Boolean = false,
@@ -107,3 +116,81 @@ data class ActiveCallUiState(
   val localVideoTrack: VideoTrack? = null,
   val remoteVideoTrack: VideoTrack? = null,
 )
+
+data class CallErrorNotice(
+  val callType: CallType,
+  val message: String,
+)
+
+enum class CallSocketHealth {
+  CONNECTED,
+  PROBING,
+  DEAD_OR_OFFLINE,
+  RECONNECTING,
+}
+
+enum class CallSignalKind(val wire: String) {
+  OFFER("offer"),
+  ICE_RESTART_OFFER("ice_restart_offer"),
+  ICE_RESTART_REQUEST("ice_restart_request"),
+  ANSWER("answer"),
+  ICE_CANDIDATE("ice_candidate"),
+  CALL_STATUS("call_status"),
+  CAMERA_STATE("camera_state"),
+  SESSION_RESUME("session_resume");
+
+  val isFcmDeliverable: Boolean
+    get() = this == ICE_RESTART_OFFER ||
+      this == ICE_RESTART_REQUEST ||
+      this == ANSWER ||
+      this == ICE_CANDIDATE ||
+      this == CALL_STATUS ||
+      this == SESSION_RESUME
+
+  companion object {
+    fun fromWire(raw: String?): CallSignalKind? =
+      entries.firstOrNull { it.wire == raw }
+  }
+}
+
+data class CallSessionResumeHandshake(
+  val uid: String,
+  val callId: String,
+  val sessionId: String,
+  val role: String,
+  val seq: Long = 0L,
+  val resumedAtMs: Long = System.currentTimeMillis(),
+)
+
+data class OutboundSignalingMessage(
+  val seq: Long,
+  val callId: String,
+  val sessionId: String,
+  val kind: CallSignalKind,
+  val isCriticalForFcm: Boolean,
+  val offer: SessionDescriptionSignal? = null,
+  val answer: SessionDescriptionSignal? = null,
+  val candidate: IceCandidateSignal? = null,
+  val isFromCaller: Boolean = false,
+  val receiverId: String? = null,
+  val callStatus: CallStatus? = null,
+  val cameraEnabled: Boolean? = null,
+)
+
+data class IncomingCallSignalPush(
+  val callId: String,
+  val sessionId: String,
+  val chatId: String,
+  val senderUid: String,
+  val signalKind: CallSignalKind,
+  val sdpType: String = "",
+  val sdp: String = "",
+  val sdpOmitted: Boolean = false,
+  val sdpMid: String = "",
+  val sdpMLineIndex: Int = 0,
+  val candidate: String = "",
+  val callStatus: CallStatus? = null,
+  val transport: CallTransport = CallTransport.RTDB,
+  val seq: Long = 0L,
+)
+

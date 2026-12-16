@@ -25,7 +25,8 @@ object FeatureFlags {
   // Audio-with-photos and video stories will be enabled in a later update.
   const val STORY_AUDIO_WITH_PHOTOS = false
   const val STORY_VIDEO_STORIES = false
-  const val VOICE_NOTES = false
+  // Active voice notes
+  const val VOICE_NOTES = true
   const val PHOTO_MESSAGES = false
   const val SCHEDULED_MESSAGES = false
   const val DISAPPEARING_MESSAGES = false

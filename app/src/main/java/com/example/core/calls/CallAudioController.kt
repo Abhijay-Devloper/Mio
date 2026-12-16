@@ -46,6 +46,9 @@ class CallAudioController(context: Context) {
   private var previousMicMute: Boolean = false
   private var audioFocusRequest: AudioFocusRequest? = null
   private var activeRingtone: Ringtone? = null
+  private var outgoingRingbackTone: android.media.ToneGenerator? = null
+  private var outgoingRingbackRunnable: Runnable? = null
+  private var isOutgoingRingbackActive: Boolean = false
   private var isConfigured: Boolean = false
   private var isCallActive: Boolean = false
 
@@ -227,8 +230,43 @@ class CallAudioController(context: Context) {
     activeRingtone = null
   }
 
+  /**
+   * Plays WhatsApp-style outgoing ringback tone on the active call audio route once the
+   * callee's device has acknowledged the invite and transitioned the call to RINGING.
+   */
+  fun startOutgoingRingback() {
+    if (isOutgoingRingbackActive) return
+    isOutgoingRingbackActive = true
+    val cycleRunnable = object : Runnable {
+      override fun run() {
+        if (!isOutgoingRingbackActive || !isCallActive) return
+        runCatching {
+          outgoingRingbackTone?.release()
+          val toneGen = android.media.ToneGenerator(AudioManager.STREAM_VOICE_CALL, RINGBACK_VOLUME)
+          outgoingRingbackTone = toneGen
+          toneGen.startTone(android.media.ToneGenerator.TONE_SUP_RINGTONE, RINGBACK_TONE_ON_MS)
+        }
+        mainHandler.postDelayed(this, RINGBACK_CYCLE_MS)
+      }
+    }
+    outgoingRingbackRunnable = cycleRunnable
+    mainHandler.post(cycleRunnable)
+  }
+
+  fun stopOutgoingRingback() {
+    isOutgoingRingbackActive = false
+    outgoingRingbackRunnable?.let { mainHandler.removeCallbacks(it) }
+    outgoingRingbackRunnable = null
+    runCatching {
+      outgoingRingbackTone?.stopTone()
+      outgoingRingbackTone?.release()
+    }
+    outgoingRingbackTone = null
+  }
+
   fun restore() {
     stopIncomingRingtone()
+    stopOutgoingRingback()
     isCallActive = false
     val am = audioManager
     if (am != null) {
@@ -440,7 +478,20 @@ class CallAudioController(context: Context) {
     scoReceiver = null
   }
 
+  fun playSoftClick() {
+    runCatching {
+      val toneGen = android.media.ToneGenerator(AudioManager.STREAM_VOICE_CALL, 75)
+      toneGen.startTone(android.media.ToneGenerator.TONE_PROP_ACK, 100)
+      mainHandler.postDelayed({
+        runCatching { toneGen.release() }
+      }, 150L)
+    }
+  }
+
   private companion object {
     const val TAG = "MioCallAudio"
+    const val RINGBACK_VOLUME = 70
+    const val RINGBACK_TONE_ON_MS = 1_800
+    const val RINGBACK_CYCLE_MS = 4_000L
   }
 }

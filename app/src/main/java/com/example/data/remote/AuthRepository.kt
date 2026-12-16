@@ -31,6 +31,7 @@ interface AuthService {
   ): Result<UserProfile>
   suspend fun updateDisplayName(uid: String, username: String, displayName: String): Result<Unit>
   suspend fun updateProfile(uid: String, displayName: String, bio: String, photoUrl: String): Result<Unit>
+  suspend fun updateCategory(uid: String, category: String): Result<Unit> = Result.success(Unit)
   suspend fun updatePrivacy(uid: String, isPrivate: Boolean): Result<Unit>
   suspend fun checkUsernameAvailable(rawUsername: String): Result<Boolean>
   suspend fun changeUsername(uid: String, oldUsername: String, newUsername: String): Result<Unit>
@@ -42,6 +43,12 @@ interface AuthService {
     callNotificationsEnabled: Boolean,
   ) {}
   suspend fun updateSaveToGalleryDefault(uid: String, enabled: Boolean) {}
+  suspend fun updatePresenceAndReceiptSettings(
+    uid: String,
+    activeNowEnabled: Boolean,
+    lastActiveEnabled: Boolean,
+    readReceiptsEnabled: Boolean,
+  ) {}
   suspend fun deleteAccount(uid: String, username: String): Result<Unit>
 }
 
@@ -136,6 +143,9 @@ class FirebaseAuthRepository(
           put("publicKey", publicKey)
           put("ageConfirmed", true)
           put("ageConfirmedAt", FieldValue.serverTimestamp())
+          put("activeNowEnabled", true)
+          put("lastActiveEnabled", true)
+          put("readReceiptsEnabled", true)
           put("createdAt", FieldValue.serverTimestamp())
           put("updatedAt", FieldValue.serverTimestamp())
         }
@@ -277,6 +287,32 @@ class FirebaseAuthRepository(
             )
           ).await()
         }
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun updateCategory(uid: String, category: String): Result<Unit> {
+    val path = "users/$uid"
+    return try {
+      val signedInUid = requireUserId()
+      check(signedInUid == uid) { "Signed-in user mismatch." }
+      val cleanCategory = category.trim().take(MioConstants.MAX_PROFILE_CATEGORY_LENGTH)
+      require(cleanCategory.isNotEmpty()) {
+        "Please select a category."
+      }
+      val updates = mapOf<String, Any>(
+        "category" to cleanCategory,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      db.collection("users").document(uid).update(updates).await()
+      runCatching {
+        db.collection("publicProfiles").document(uid).update(updates).await()
       }
       Result.success(Unit)
     } catch (e: CancellationException) {
@@ -518,6 +554,31 @@ class FirebaseAuthRepository(
       throw e
     } catch (e: Exception) {
       Log.w(TAG, "Story gallery preference sync skipped: ${e.javaClass.simpleName}")
+    }
+  }
+
+  override suspend fun updatePresenceAndReceiptSettings(
+    uid: String,
+    activeNowEnabled: Boolean,
+    lastActiveEnabled: Boolean,
+    readReceiptsEnabled: Boolean,
+  ) {
+    try {
+      if (auth.currentUser?.uid != uid) return
+      db.collection("users").document(uid)
+        .update(
+          mapOf(
+            "activeNowEnabled" to activeNowEnabled,
+            "lastActiveEnabled" to lastActiveEnabled,
+            "readReceiptsEnabled" to readReceiptsEnabled,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+        .await()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "Presence/receipt preference sync skipped: ${e.javaClass.simpleName}")
     }
   }
 

@@ -8,18 +8,34 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import com.example.core.config.CatMood
 import com.example.core.crypto.DeviceKeyProtector
 import com.example.core.crypto.EcdhAesCryptoService
 import com.example.core.feedback.MoodFeedbackManager
 import com.example.core.media.WebpImageCompressor
 import com.example.data.remote.MeteredIceServerProvider
+import com.example.ui.chats.cm
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -33,6 +49,9 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ExampleRobolectricTest {
+
+  @get:Rule
+  val composeRule = createComposeRule()
 
   private class InMemoryTestProtector : DeviceKeyProtector {
     private val keys = mutableMapOf<String, ByteArray>()
@@ -675,8 +694,23 @@ class ExampleRobolectricTest {
         Result.success(Unit)
       override suspend fun retryFailedMessage(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, messageId: String) =
         Result.success(Unit)
-      override suspend fun markChatAsRead(chatId: String, myUid: String, unreadMessageIds: List<String>, updateLastMessagePreviewStatus: Boolean) = Unit
-      override suspend fun syncOutgoingReceiptStatus(chatId: String, myUid: String, lastMessageStatus: com.example.data.model.MessageStatus?, lastMessageTimeMs: Long) = Unit
+      override suspend fun markChatAsRead(
+        chatId: String,
+        myUid: String,
+        unreadMessageIds: List<String>,
+        updateLastMessagePreviewStatus: Boolean,
+        sendReadReceipt: Boolean,
+      ) = Unit
+      override suspend fun syncOutgoingReceiptStatus(
+        chatId: String,
+        myUid: String,
+        lastMessageStatus: com.example.data.model.MessageStatus?,
+        lastMessageTimeMs: Long,
+        partnerLastReadAtMs: Long,
+        partnerRepliedAtMs: Long,
+        partnerLastDeliveredMessageId: String,
+        partnerLastReadMessageId: String,
+      ) = Unit
       override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
       override suspend fun acknowledgeIncomingDelivery(chatId: String, myUid: String, partnerPublicKey: String) = Unit
       override suspend fun toggleReaction(chatId: String, messageId: String, myUid: String, emoji: String) = Result.success(Unit)
@@ -784,6 +818,8 @@ class ExampleRobolectricTest {
       .addMigrations(
         com.example.data.local.MioDatabase.MIGRATION_1_2,
         com.example.data.local.MioDatabase.MIGRATION_2_3,
+        com.example.data.local.MioDatabase.MIGRATION_3_4,
+        com.example.data.local.MioDatabase.MIGRATION_4_5,
       )
       .allowMainThreadQueries()
       .build()
@@ -793,10 +829,162 @@ class ExampleRobolectricTest {
       assertEquals("Hello from v1", existing?.textBody)
       assertEquals(null, existing?.replyStoryId)
       assertEquals(null, existing?.replyStoryImageUrl)
+      assertEquals(null, existing?.audioFilePath)
+      assertEquals(0L, existing?.audioDurationMs)
+
+      val callDao = migratedDb.localCallLogDao()
+      callDao.upsert(
+        com.example.data.local.LocalCallLogEntity(
+          id = "call_1",
+          ownerUid = "u1",
+          chatId = "c1",
+          peerUid = "u2",
+          peerName = "Partner",
+          peerUsername = "partner",
+          isOutgoing = true,
+          callType = "video",
+          status = "connected",
+          wasConnected = true,
+          timestampMs = 2000L,
+          durationSec = 42L,
+        ),
+      )
+      callDao.updateOutcome("call_1", "u1", "ended", true, 55L)
+      callDao.deleteByIds(listOf("call_1"), "u1")
     } finally {
       migratedDb.close()
       dbFile.delete()
     }
+  }
+
+  @Test
+  fun `chatListViewModel preloads own story views resolves liker profiles and blocks self like`() {
+    val app = ApplicationProvider.getApplicationContext<Context>()
+    val myUid = "owner_uid_1"
+    val partnerUid = "viewer_uid_2"
+    val likerUid = "liker_uid_3"
+    val nowMs = System.currentTimeMillis()
+    val ownStory = com.example.data.model.StoryItem(
+      id = "story_own_1",
+      ownerUid = myUid,
+      ownerUsername = "owner",
+      ownerDisplayName = "Owner",
+      imageUrl = "https://example.com/story.webp",
+      cloudinaryPublicId = "story_own_1",
+      likes = listOf(likerUid),
+      createdAtMs = nowMs - 60_000L,
+      expiresAtMs = nowMs + 3_600_000L,
+    )
+    val ownGroup = com.example.data.model.OwnerStoryGroup(
+      ownerUid = myUid,
+      ownerUsername = "owner",
+      ownerDisplayName = "Owner",
+      stories = listOf(ownStory),
+    )
+
+    val noopChatService = object : com.example.data.remote.ChatService {
+      override fun observeChats(myUid: String) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.ChatThreadPreview>())
+      override suspend fun cleanupExpiredRelayDocs(myUid: String) = Unit
+      override fun observeChat(chatId: String, myUid: String) = kotlinx.coroutines.flow.flowOf<com.example.data.model.ChatThreadPreview?>(null)
+      override fun observeMessages(chatId: String, myUid: String, partnerDisplayName: String, partnerPublicKey: String) =
+        kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.ChatMessage>())
+      override suspend fun findUserByExactUsername(rawUsername: String, myUid: String) =
+        Result.success<com.example.data.model.UsernameClaim?>(null)
+      override suspend fun sendChatRequest(myProfile: com.example.data.model.UserProfile, target: com.example.data.model.UsernameClaim) =
+        Result.success("chat_1")
+      override suspend fun respondToChatRequest(chatId: String, accept: Boolean) = Result.success(Unit)
+      override suspend fun sendMessage(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, content: com.example.data.model.MessageContent, replyQuote: com.example.data.model.ReplyQuote?) =
+        Result.success(Unit)
+      override suspend fun retryFailedMessage(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, messageId: String) =
+        Result.success(Unit)
+      override suspend fun markChatAsRead(
+        chatId: String,
+        myUid: String,
+        unreadMessageIds: List<String>,
+        updateLastMessagePreviewStatus: Boolean,
+        sendReadReceipt: Boolean,
+      ) = Unit
+      override suspend fun syncOutgoingReceiptStatus(
+        chatId: String,
+        myUid: String,
+        lastMessageStatus: com.example.data.model.MessageStatus?,
+        lastMessageTimeMs: Long,
+        partnerLastReadAtMs: Long,
+        partnerRepliedAtMs: Long,
+        partnerLastDeliveredMessageId: String,
+        partnerLastReadMessageId: String,
+      ) = Unit
+      override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
+      override suspend fun acknowledgeIncomingDelivery(chatId: String, myUid: String, partnerPublicKey: String) = Unit
+      override suspend fun toggleReaction(chatId: String, messageId: String, myUid: String, emoji: String) = Result.success(Unit)
+      override suspend fun deleteMessageForMe(chatId: String, messageId: String, myUid: String) = Result.success(Unit)
+      override suspend fun deleteMessageForEveryone(chatId: String, messageId: String, myUid: String) = Result.success(Unit)
+      override suspend fun clearChatMessages(chatId: String, myUid: String) = Result.success(Unit)
+      override suspend fun blockUser(chatId: String, myUid: String, partnerUid: String, partnerUsername: String) = Result.success(Unit)
+      override suspend fun unblockUser(chatId: String, myUid: String, partnerUid: String) = Result.success(Unit)
+      override fun observeBlockedUsers(myUid: String) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.BlockRecord>())
+      override suspend fun unblockUserRecord(myUid: String, blockedUid: String) = Result.success(Unit)
+      override suspend fun submitReport(myUid: String, reportedUid: String, chatId: String, reason: com.example.data.model.ReportReason, excerpt: String?) = Result.success(Unit)
+    }
+
+    val noopPresenceService = object : com.example.data.remote.PresenceService {
+      override fun bindPresence(myUid: String, enabled: Boolean) = Unit
+      override suspend fun goOfflineAndClear(myUid: String, removeNode: Boolean) = Unit
+      override fun observeUserStatus(uid: String) = kotlinx.coroutines.flow.flowOf<com.example.data.model.PresenceStatus?>(null)
+      override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
+      override fun observeTyping(chatId: String, partnerUid: String) = kotlinx.coroutines.flow.flowOf(false)
+    }
+
+    var toggleLikeCalled = false
+    val fakeStoriesService = object : com.example.data.remote.StoriesService {
+      override suspend fun fetchActiveStoriesForOwners(ownerUids: List<String>, myUid: String) =
+        Result.success(listOf(ownGroup))
+      override suspend fun createStoryFromFile(profile: com.example.data.model.UserProfile, storyId: String, file: File, fileName: String, mimeType: String) =
+        Result.failure<com.example.data.model.StoryItem>(IllegalStateException("Unused"))
+      override suspend fun toggleLike(storyId: String, myUid: String): Result<List<String>> {
+        toggleLikeCalled = true
+        return Result.success(listOf(myUid))
+      }
+      override suspend fun deleteStory(story: com.example.data.model.StoryItem, myUid: String) = Result.success(Unit)
+      override fun observeStoryViews(storyId: String, ownerUid: String, myUid: String) = kotlinx.coroutines.flow.flowOf(
+        listOf(
+          com.example.data.model.StoryViewRecord(
+            viewerUid = partnerUid,
+            viewerUsername = "partner_two",
+            viewerDisplayName = "Partner Two",
+            viewerAvatarUrl = "https://example.com/p2.webp",
+            viewedAtMs = nowMs - 10_000L,
+          )
+        )
+      )
+      override suspend fun fetchViewerProfiles(uids: List<String>) = mapOf(
+        likerUid to com.example.data.model.UserProfile(
+          uid = likerUid,
+          username = "liker_three",
+          displayName = "Liker Three",
+          avatarUrl = "https://example.com/l3.webp",
+        )
+      )
+    }
+
+    val vm = com.example.ui.chats.ChatListViewModel(
+      chatService = noopChatService,
+      presenceService = noopPresenceService,
+      preferences = com.example.data.local.MioPreferences(app),
+      currentUserId = myUid,
+      storiesService = fakeStoriesService,
+    )
+
+    vm.refreshStories()
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertEquals(1, vm.storyViewRecords.value[ownStory.id]?.size)
+    assertEquals("partner_two", vm.storyViewRecords.value[ownStory.id]?.firstOrNull()?.viewerUsername)
+    assertTrue(vm.storyViews.value[ownStory.id]?.contains(partnerUid) == true)
+    assertEquals("Liker Three", vm.storyViewerProfiles.value[likerUid]?.displayName)
+
+    vm.toggleStoryLike(ownStory)
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertFalse(toggleLikeCalled)
   }
 
   @Test
@@ -815,5 +1003,2117 @@ class ExampleRobolectricTest {
     val activity = controller.get()
     assertFalse(activity.isFinishing)
     controller.pause().stop().destroy()
+  }
+
+  @Test
+  fun `profileViewModel updates category and exposes required category options`() {
+    val requiredCategories = listOf(
+      "Artist",
+      "Musician/band",
+      "Blogger",
+      "Clothing (Brand)",
+      "Community",
+      "Digital creator",
+      "Education",
+      "Entrepreneur",
+      "Health/beauty",
+      "Editor",
+      "Writer",
+      "Personal blog",
+      "Product/service",
+      "Gamer",
+      "Restaurant",
+      "Beauty, cosmetic & personal care",
+      "Grocery Store",
+      "Photographer",
+      "Shopping & retail",
+      "Reel creator",
+      "Software Developer",
+      "Video Game Programmer",
+    )
+    requiredCategories.forEach { category ->
+      assertTrue(
+        "Missing category: $category",
+        com.example.core.config.MioConstants.PROFILE_CATEGORIES.contains(category),
+      )
+    }
+
+    var savedCategory: String? = null
+    val fakeAuthService = object : com.example.data.remote.AuthService {
+      override fun observeUserProfile(uid: String) =
+        kotlinx.coroutines.flow.flowOf(
+          com.example.data.model.UserProfile(
+            uid = uid,
+            username = "mio_tester",
+            displayName = "Mio Tester",
+          )
+        )
+
+      override suspend fun claimUsernameAndCreateProfile(
+        uid: String,
+        rawUsername: String,
+        displayName: String,
+        ageConfirmed: Boolean,
+      ) = Result.success(com.example.data.model.UserProfile())
+
+      override suspend fun updateDisplayName(uid: String, username: String, displayName: String) =
+        Result.success(Unit)
+
+      override suspend fun updateProfile(uid: String, displayName: String, bio: String, photoUrl: String) =
+        Result.success(Unit)
+
+      override suspend fun updateCategory(uid: String, category: String): Result<Unit> {
+        savedCategory = category
+        return Result.success(Unit)
+      }
+
+      override suspend fun updatePrivacy(uid: String, isPrivate: Boolean) = Result.success(Unit)
+      override suspend fun checkUsernameAvailable(rawUsername: String) = Result.success(true)
+      override suspend fun changeUsername(uid: String, oldUsername: String, newUsername: String) = Result.success(Unit)
+      override suspend fun syncPublicKeyIfNeeded(profile: com.example.data.model.UserProfile) = Unit
+      override suspend fun deleteAccount(uid: String, username: String) = Result.success(Unit)
+    }
+
+    val vm = com.example.ui.auth.ProfileViewModel(fakeAuthService, "uid_cat_1")
+    var callbackFired = false
+    vm.updateCategory("Digital creator") {
+      callbackFired = true
+    }
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertEquals("Digital creator", savedCategory)
+    assertTrue(callbackFired)
+  }
+
+  @Test
+  fun `chatDetailScreen animates typing with hindi and emoji and morphs rapid multi-line sends`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "",
+      lastMessageSenderUid = "",
+      lastMessageStatus = null,
+      lastMessageTimeMs = 0L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val messages = mutableStateListOf<com.example.data.model.ChatMessage>()
+    var msgSeq = 1
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(messages.toList()),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, rawText ->
+            val trimmed = rawText.trim()
+            if (trimmed.isEmpty()) return@ChatDetailScreen false
+            messages.add(
+              com.example.data.model.ChatMessage(
+                id = "msg_${msgSeq++}",
+                chatId = thread.chatId,
+                senderUid = myProfile.uid,
+                recipientUid = thread.partnerUid,
+                content = com.example.data.model.MessageContent.Text(trimmed),
+                status = com.example.data.model.MessageStatus.SENT,
+                timestampMs = 1_700_000_000_000L + msgSeq * 100L,
+              )
+            )
+            true
+          },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    val firstMsg = "नमस्ते ❤️\nLine two\nLine three"
+    composeRule.onNodeWithTag("message_composer_input").performTextInput(firstMsg)
+    composeRule.mainClock.advanceTimeBy(120L)
+    composeRule.onNodeWithTag("send_message_button").performClick()
+
+    // Immediately send a second message while first droplet is still mid-flight
+    composeRule.mainClock.advanceTimeBy(100L)
+    val secondMsg = "Second rapid drop 🚀"
+    composeRule.onNodeWithTag("message_composer_input").performTextInput(secondMsg)
+    composeRule.onNodeWithTag("send_message_button").performClick()
+
+    // Advance past 600ms water-drop morph + list settle
+    composeRule.mainClock.advanceTimeBy(800L)
+    composeRule.waitForIdle()
+
+    assertEquals(2, messages.size)
+    composeRule.onNodeWithText(firstMsg).assertIsDisplayed()
+    composeRule.onNodeWithText(secondMsg).assertIsDisplayed()
+  }
+
+  @Test
+  fun send_bubble_travels_full_distance_to_top_target_and_hands_off_seamlessly() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "",
+      lastMessageSenderUid = "",
+      lastMessageStatus = null,
+      lastMessageTimeMs = 0L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val messages = mutableStateListOf<com.example.data.model.ChatMessage>()
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(messages.toList()),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, rawText ->
+            val trimmed = rawText.trim()
+            if (trimmed.isEmpty()) return@ChatDetailScreen false
+            messages.add(
+              com.example.data.model.ChatMessage(
+                id = "msg_1",
+                chatId = thread.chatId,
+                senderUid = myProfile.uid,
+                recipientUid = thread.partnerUid,
+                content = com.example.data.model.MessageContent.Text(trimmed),
+                status = com.example.data.model.MessageStatus.SENT,
+                timestampMs = 1_700_000_000_000L,
+              )
+            )
+            true
+          },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    val body = "Flying all the way up"
+    composeRule.onNodeWithTag("message_composer_input").performTextInput(body)
+    composeRule.waitForIdle()
+    val composerBounds = composeRule.onNodeWithTag("message_composer_input").getBoundsInRoot()
+
+    composeRule.mainClock.autoAdvance = false
+    composeRule.onNodeWithTag("send_message_button").performClick()
+
+    // Let layout settle so the new target bubble is measured anchored just above the composer
+    composeRule.mainClock.advanceTimeBy(32L)
+    val targetBubbleBounds = composeRule.onNodeWithTag("message_bubble_msg_1").getBoundsInRoot()
+    assertTrue(
+      "Expected target bubble bottom (${targetBubbleBounds.bottom}) above or at composer top (${composerBounds.top})",
+      targetBubbleBounds.bottom <= composerBounds.top,
+    )
+
+    // Mid-flight (~180ms of 350ms): flying overlay is active while travelling to the anchored target
+    composeRule.mainClock.advanceTimeBy(180L)
+    val midFlightBounds = composeRule.onNodeWithTag("flying_send_bubble_1").getBoundsInRoot()
+    assertTrue(
+      "Expected mid-flight bubble (${midFlightBounds.top}) above bottom of composer (${composerBounds.bottom})",
+      midFlightBounds.top < composerBounds.bottom,
+    )
+
+    // Complete flight (past 350ms): flying overlay is removed and real bubble is displayed
+    composeRule.mainClock.autoAdvance = true
+    composeRule.mainClock.advanceTimeBy(250L)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("flying_send_bubble_1").assertDoesNotExist()
+    composeRule.onNodeWithTag("message_bubble_msg_1").assertIsDisplayed()
+    composeRule.onNodeWithText(body).assertIsDisplayed()
+  }
+
+  @Test
+  fun `composer toggles mic and send, switches to voice mode, hides side buttons while holding, and sends m4a`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "",
+      lastMessageSenderUid = "",
+      lastMessageStatus = null,
+      lastMessageTimeMs = 0L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val messages = mutableStateListOf<com.example.data.model.ChatMessage>()
+    val sentAudioFiles = mutableListOf<File>()
+    var recorderReleaseCount = 0
+    var nextDurationMs = 1_400L
+
+    val fakeRecorderFactory: (Context, () -> Unit) -> com.example.core.media.VoiceNoteRecorder = { ctx, _ ->
+      object : com.example.core.media.VoiceNoteRecorder {
+        private var currentFile: File? = null
+        override fun start(): Result<Unit> {
+          currentFile = File.createTempFile("mio_voice_", ".m4a", ctx.cacheDir).apply {
+            writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70))
+          }
+          return Result.success(Unit)
+        }
+        override fun stopAndFinish(minDurationMs: Long): Result<File?> {
+          val f = currentFile
+          currentFile = null
+          return if (nextDurationMs >= minDurationMs && f != null && f.length() > 0L) {
+            Result.success(f)
+          } else {
+            f?.delete()
+            Result.success(null)
+          }
+        }
+        override fun cancelAndRelease() {
+          recorderReleaseCount++
+          currentFile?.delete()
+          currentFile = null
+        }
+        override fun currentElapsedMs(): Long = nextDurationMs
+      }
+    }
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(messages.toList()),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+          onSendVoiceNote = { _, file ->
+            sentAudioFiles.add(file)
+            messages.add(
+              com.example.data.model.ChatMessage(
+                id = "voice_${sentAudioFiles.size}",
+                chatId = thread.chatId,
+                senderUid = myProfile.uid,
+                recipientUid = thread.partnerUid,
+                content = com.example.data.model.MessageContent.Voice(file.absolutePath, 1_400L),
+                status = com.example.data.model.MessageStatus.SENT,
+                timestampMs = 1_700_000_000_000L,
+              )
+            )
+          },
+          voiceRecorderFactory = fakeRecorderFactory,
+        )
+      }
+    }
+
+    // 1. Empty text -> Mic button shown, Send button absent
+    composeRule.onNodeWithTag("composer_mic_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("send_message_button").assertDoesNotExist()
+
+    // 2. Typing text -> Send button shown, Mic button absent
+    composeRule.onNodeWithTag("message_composer_input").performTextInput("Hey")
+    composeRule.onNodeWithTag("send_message_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("composer_mic_button").assertDoesNotExist()
+
+    // 3. Clearing text -> Mic button returns
+    composeRule.onNodeWithTag("message_composer_input").performTextClearance()
+    composeRule.onNodeWithTag("composer_mic_button").assertIsDisplayed()
+
+    // 4. Switch to Voice Mode -> +, center mic pill, and keyboard buttons displayed
+    composeRule.onNodeWithTag("composer_mic_button").performClick()
+    composeRule.onNodeWithTag("voice_mode_plus_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_mic_pill").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_keyboard_button").assertIsDisplayed()
+
+    // 5. Single tap on mic pill -> locks into hands-free recording with cancel (✕), red square stop (■), and send (✓)
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      down(center)
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("voice_mode_plus_button").assertDoesNotExist()
+    composeRule.onNodeWithTag("voice_mode_keyboard_button").assertDoesNotExist()
+    composeRule.onNodeWithTag("voice_mode_cancel_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_stop_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_confirm_send_button").assertIsDisplayed()
+    assertEquals(0, sentAudioFiles.size)
+
+    // 6. Tap red square (■) stop button -> enters preview state with play/pause -> tap ✓ to send & return crisp mic
+    composeRule.onNodeWithTag("voice_mode_stop_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("voice_mode_preview_play_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_confirm_send_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("voice_mode_plus_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_keyboard_button").assertIsDisplayed()
+    assertEquals(1, sentAudioFiles.size)
+    assertTrue(sentAudioFiles[0].name.endsWith(".m4a"))
+    assertEquals(app.cacheDir.absolutePath, sentAudioFiles[0].parentFile?.absolutePath)
+    composeRule.onNodeWithTag("voice_play_button_voice_1").assertIsDisplayed()
+    val returnedNodeAfterSend = composeRule.onNodeWithTag("voice_mode_mic_pill").fetchSemanticsNode()
+    assertEquals(0f, returnedNodeAfterSend.config[com.example.ui.chats.VoiceBlurRadiusSemanticsKey], 0.01f)
+    assertEquals(1f, returnedNodeAfterSend.config[com.example.ui.chats.VoiceIconAlphaSemanticsKey], 0.01f)
+
+    // 7. Hold + swipe UP 2 cm -> immediately sends without duplicate send on release & returns crisp mic
+    val twoCmPx = with(composeRule.density) { 2.cm.toPx() }
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      down(center)
+      advanceEventTime(320L)
+      moveBy(androidx.compose.ui.geometry.Offset(0f, -(twoCmPx + 8f)))
+      up()
+    }
+    composeRule.waitForIdle()
+    assertEquals(2, sentAudioFiles.size)
+    composeRule.onNodeWithTag("voice_mode_plus_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_keyboard_button").assertIsDisplayed()
+
+    // 8. Hold + swipe DOWN -> immediately cancels & discards file, returns crisp mic
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      down(center)
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("voice_mode_plus_button").assertDoesNotExist()
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      advanceEventTime(320L)
+      moveBy(androidx.compose.ui.geometry.Offset(0f, 220f))
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("voice_mode_plus_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_keyboard_button").assertIsDisplayed()
+    assertEquals(2, sentAudioFiles.size)
+    assertTrue(recorderReleaseCount >= 1)
+    val returnedNodeAfterCancel = composeRule.onNodeWithTag("voice_mode_mic_pill").fetchSemanticsNode()
+    assertEquals(0f, returnedNodeAfterCancel.config[com.example.ui.chats.VoiceBlurRadiusSemanticsKey], 0.01f)
+    assertEquals(1f, returnedNodeAfterCancel.config[com.example.ui.chats.VoiceIconAlphaSemanticsKey], 0.01f)
+
+    // 9. Too-short hold-and-release recording discards file and keeps side buttons visible
+    nextDurationMs = 100L
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      down(center)
+      advanceEventTime(320L)
+      up()
+    }
+    composeRule.waitForIdle()
+    assertEquals(2, sentAudioFiles.size)
+
+    // 10. Single tap -> cancel (✕) discards recording and returns crisp mic with zero blur
+    nextDurationMs = 1_500L
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      down(center)
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("voice_mode_stop_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("voice_mode_cancel_button").performClick()
+    composeRule.waitForIdle()
+    assertEquals(2, sentAudioFiles.size)
+    composeRule.onNodeWithTag("voice_mode_plus_button").assertIsDisplayed()
+    val returnedNodeAfterTapCancel = composeRule.onNodeWithTag("voice_mode_mic_pill").fetchSemanticsNode()
+    assertEquals(0f, returnedNodeAfterTapCancel.config[com.example.ui.chats.VoiceBlurRadiusSemanticsKey], 0.01f)
+    assertEquals(1f, returnedNodeAfterTapCancel.config[com.example.ui.chats.VoiceIconAlphaSemanticsKey], 0.01f)
+
+    // 11. Keyboard button returns to typing composer
+    composeRule.onNodeWithTag("voice_mode_keyboard_button").performClick()
+    composeRule.onNodeWithTag("message_composer_input").assertIsDisplayed()
+    composeRule.onNodeWithTag("composer_mic_button").assertIsDisplayed()
+
+    sentAudioFiles.forEach { it.delete() }
+  }
+
+  @Test
+  fun `androidVoiceNoteRecorder cleans up temp m4a files on cancel or empty stop`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val recorder = com.example.core.media.AndroidVoiceNoteRecorder(app)
+    val cacheBefore = app.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty()
+
+    recorder.start()
+    recorder.cancelAndRelease()
+    val cacheAfterCancel = app.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty()
+    assertEquals(cacheBefore, cacheAfterCancel)
+  }
+
+  @Test
+  fun `voice wave overlay syncs listening and sending status pills without duplicate recorder or mic pill`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "",
+      lastMessageSenderUid = "",
+      lastMessageStatus = null,
+      lastMessageTimeMs = 0L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val sentAudioFiles = mutableListOf<File>()
+    var factoryInvocations = 0
+    var recorderStarts = 0
+
+    val fakeRecorderFactory: (Context, () -> Unit) -> com.example.core.media.VoiceNoteRecorder = { ctx, _ ->
+      factoryInvocations++
+      object : com.example.core.media.VoiceNoteRecorder {
+        private var currentFile: File? = null
+        override fun start(): Result<Unit> {
+          recorderStarts++
+          currentFile = File.createTempFile("mio_voice_", ".m4a", ctx.cacheDir).apply {
+            writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70))
+          }
+          return Result.success(Unit)
+        }
+        override fun stopAndFinish(minDurationMs: Long): Result<File?> {
+          val f = currentFile
+          currentFile = null
+          return Result.success(f)
+        }
+        override fun cancelAndRelease() {
+          currentFile?.delete()
+          currentFile = null
+        }
+        override fun currentElapsedMs(): Long = 1_200L
+      }
+    }
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(emptyList()),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+          onSendVoiceNote = { _, file -> sentAudioFiles.add(file) },
+          voiceRecorderFactory = fakeRecorderFactory,
+        )
+      }
+    }
+
+    composeRule.onNodeWithTag("composer_mic_button").performClick()
+    composeRule.waitForIdle()
+    assertEquals(1, factoryInvocations)
+    // Duplicate floating MioMicHoldPill must not be rendered
+    composeRule.onNodeWithText("Listening").assertDoesNotExist()
+    composeRule.onNodeWithText("Sending").assertDoesNotExist()
+    val idleMicBounds = composeRule.onNodeWithTag("voice_mode_mic_pill").getBoundsInRoot()
+    val idleMicCenterX = (idleMicBounds.left.value + idleMicBounds.right.value) / 2f
+
+    // Hold mic pill -> wave enters RECORDING and shows Listening pill above centered mic pill
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      down(center)
+    }
+    composeRule.waitForIdle()
+    assertEquals(1, recorderStarts)
+    composeRule.onNodeWithText("Listening").assertIsDisplayed()
+    val holdingMicBounds = composeRule.onNodeWithTag("voice_mode_mic_pill").getBoundsInRoot()
+    val holdingMicCenterX = (holdingMicBounds.left.value + holdingMicBounds.right.value) / 2f
+    assertTrue(
+      "Expected mic pill center X to stay centered on hold ($idleMicCenterX vs $holdingMicCenterX)",
+      kotlin.math.abs(holdingMicCenterX - idleMicCenterX) < 2f,
+    )
+    val listeningBounds = composeRule.onNodeWithText("Listening").getBoundsInRoot()
+    assertTrue(
+      "Expected Listening pill (${listeningBounds.bottom}) above mic pill (${holdingMicBounds.top})",
+      listeningBounds.bottom < holdingMicBounds.top,
+    )
+
+    // Hold + release (> tap timeout) -> wave enters SENDING_DISSOLVE and shows Sending pill, then settles to IDLE
+    composeRule.mainClock.autoAdvance = false
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      advanceEventTime(320L)
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.mainClock.advanceTimeBy(160L)
+    composeRule.waitForIdle()
+    assertEquals(1, sentAudioFiles.size)
+    composeRule.onNodeWithText("Sending").assertIsDisplayed()
+
+    composeRule.mainClock.autoAdvance = true
+    composeRule.mainClock.advanceTimeBy(2_500L)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Sending").assertDoesNotExist()
+    composeRule.onNodeWithText("Listening").assertDoesNotExist()
+
+    // Hold then drag UP 2 cm -> immediately sends & enters Sending without duplicate send on release
+    val twoCmPx = with(composeRule.density) { 2.cm.toPx() }
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      down(center)
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Listening").assertIsDisplayed()
+
+    composeRule.mainClock.autoAdvance = false
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      advanceEventTime(320L)
+      moveBy(androidx.compose.ui.geometry.Offset(0f, -(twoCmPx + 8f)))
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.mainClock.advanceTimeBy(160L)
+    composeRule.waitForIdle()
+    assertEquals(2, sentAudioFiles.size)
+    composeRule.onNodeWithText("Sending").assertIsDisplayed()
+
+    composeRule.mainClock.autoAdvance = true
+    composeRule.mainClock.advanceTimeBy(2_500L)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Sending").assertDoesNotExist()
+
+    // Hold then drag DOWN -> immediately cancels & retreats without Sending pill
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      down(center)
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Listening").assertIsDisplayed()
+
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      advanceEventTime(320L)
+      moveBy(androidx.compose.ui.geometry.Offset(0f, 220f))
+      up()
+    }
+    composeRule.waitForIdle()
+    assertEquals(2, sentAudioFiles.size)
+    composeRule.onNodeWithText("Listening").assertDoesNotExist()
+    composeRule.onNodeWithText("Sending").assertDoesNotExist()
+
+    sentAudioFiles.forEach { it.delete() }
+  }
+
+  @Test
+  fun `voice wave uses gel lens config parameters, 82dp to 98dp x 46dp pill, and never renders Thinking`() {
+    assertEquals(1.05f, com.mio.app.ui.voice.MioWaveConfig.START_CENTER_Y_PCT)
+    assertEquals(0.68f, com.mio.app.ui.voice.MioWaveConfig.STOP_CENTER_Y_PCT)
+    assertEquals(0.65f, com.mio.app.ui.voice.MioWaveConfig.RISE_DURATION_SEC)
+    assertEquals(4.0f, com.mio.app.ui.voice.MioWaveConfig.BREATH_AMPLITUDE_DP)
+    assertEquals(56.0f, com.mio.app.ui.voice.MioWaveConfig.ORB_RADIUS_DP)
+    assertEquals(120.0f, com.mio.app.ui.voice.MioWaveConfig.SEND_GLIDE_DP)
+    assertEquals(850f, com.mio.app.ui.voice.MioWaveConfig.SEND_DISSOLVE_DURATION_MS)
+    assertEquals(380f, com.mio.app.ui.voice.MioWaveConfig.CANCEL_RETREAT_DURATION_MS)
+
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "",
+      lastMessageSenderUid = "",
+      lastMessageStatus = null,
+      lastMessageTimeMs = 0L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val sentAudioFiles = mutableListOf<File>()
+    val fakeRecorderFactory: (Context, () -> Unit) -> com.example.core.media.VoiceNoteRecorder = { ctx, _ ->
+      object : com.example.core.media.VoiceNoteRecorder {
+        private var currentFile: File? = null
+        override fun start(): Result<Unit> {
+          currentFile = File.createTempFile("mio_voice_", ".m4a", ctx.cacheDir).apply {
+            writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70))
+          }
+          return Result.success(Unit)
+        }
+        override fun stopAndFinish(minDurationMs: Long): Result<File?> {
+          val f = currentFile
+          currentFile = null
+          return Result.success(f)
+        }
+        override fun cancelAndRelease() {
+          currentFile?.delete()
+          currentFile = null
+        }
+        override fun currentElapsedMs(): Long = 8_000L
+        override fun currentAmplitude(): Float = 0f
+      }
+    }
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(emptyList()),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+          onSendVoiceNote = { _, file -> sentAudioFiles.add(file) },
+          voiceRecorderFactory = fakeRecorderFactory,
+        )
+      }
+    }
+
+    composeRule.onNodeWithTag("composer_mic_button").performClick()
+    composeRule.waitForIdle()
+
+    val idleBounds = composeRule.onNodeWithTag("voice_mode_mic_pill").getBoundsInRoot()
+    assertEquals(82f, idleBounds.right.value - idleBounds.left.value, 1.5f)
+    assertEquals(46f, idleBounds.bottom.value - idleBounds.top.value, 1.5f)
+
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput { down(center) }
+    composeRule.waitForIdle()
+    composeRule.mainClock.advanceTimeBy(300L)
+    composeRule.waitForIdle()
+
+    val holdingBounds = composeRule.onNodeWithTag("voice_mode_mic_pill").getBoundsInRoot()
+    assertEquals(176f, holdingBounds.right.value - holdingBounds.left.value, 1.5f)
+    assertEquals(48f, holdingBounds.bottom.value - holdingBounds.top.value, 1.5f)
+    composeRule.onNodeWithText("Listening").assertIsDisplayed()
+    composeRule.onNodeWithText("Thinking", substring = true).assertDoesNotExist()
+
+    composeRule.mainClock.autoAdvance = false
+    composeRule.onNodeWithTag("voice_mode_mic_pill").performTouchInput {
+      advanceEventTime(320L)
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.mainClock.advanceTimeBy(160L)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Sending").assertIsDisplayed()
+    composeRule.onNodeWithText("Thinking", substring = true).assertDoesNotExist()
+
+    composeRule.mainClock.autoAdvance = true
+    composeRule.mainClock.advanceTimeBy(2_500L)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Sending").assertDoesNotExist()
+    composeRule.onNodeWithText("Thinking", substring = true).assertDoesNotExist()
+
+    val returnedIdleBounds = composeRule.onNodeWithTag("voice_mode_mic_pill").getBoundsInRoot()
+    assertEquals(82f, returnedIdleBounds.right.value - returnedIdleBounds.left.value, 1.5f)
+    assertEquals(46f, returnedIdleBounds.bottom.value - returnedIdleBounds.top.value, 1.5f)
+
+    // Verify 2.cm.toPx() scales proportionally across screen densities
+    val mdpiPx = with(androidx.compose.ui.unit.Density(1f)) { 2.cm.toPx() }
+    val xhdpiPx = with(androidx.compose.ui.unit.Density(2f)) { 2.cm.toPx() }
+    val xxhdpiPx = with(androidx.compose.ui.unit.Density(3f)) { 2.cm.toPx() }
+    assertEquals(125.984f, mdpiPx, 0.2f)
+    assertEquals(mdpiPx * 2f, xhdpiPx, 0.2f)
+    assertEquals(mdpiPx * 3f, xxhdpiPx, 0.2f)
+
+    sentAudioFiles.forEach { it.delete() }
+  }
+
+  @Test
+  fun `chat header displays Active, Active on time, or nothing when privacy is off, and uses Mio receipt signs`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val baseThread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      partnerOnline = true,
+      partnerLastActiveMs = 0L,
+      unreadCount = 0,
+      lastMessagePreview = "Night!",
+      lastMessageSenderUid = "uid_me",
+      lastMessageStatus = com.example.data.model.MessageStatus.READ,
+      lastMessageTimeMs = 1_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val threadState = androidx.compose.runtime.mutableStateOf(baseThread)
+    val receiptsEnabledState = androidx.compose.runtime.mutableStateOf(true)
+    val outgoingMessages = listOf(
+      com.example.data.model.ChatMessage(
+        id = "m_1",
+        chatId = baseThread.chatId,
+        senderUid = "uid_me",
+        recipientUid = "uid_partner",
+        content = com.example.data.model.MessageContent.Text("First"),
+        status = com.example.data.model.MessageStatus.SENT,
+        timestampMs = 1_000L,
+      ),
+      com.example.data.model.ChatMessage(
+        id = "m_2",
+        chatId = baseThread.chatId,
+        senderUid = "uid_me",
+        recipientUid = "uid_partner",
+        content = com.example.data.model.MessageContent.Text("Second"),
+        status = com.example.data.model.MessageStatus.READ,
+        timestampMs = 2_000L,
+      ),
+    )
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(threadState.value),
+          messagesState = com.example.data.model.UiState.Success(outgoingMessages),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          readReceiptsEnabled = receiptsEnabledState.value,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    // 1. Online renders exact "Active" and receipt status ONLY under the latest sent message (m_2)
+    composeRule.onNodeWithText("Active").assertIsDisplayed()
+    composeRule.onNodeWithTag("message_status_m_1").assertDoesNotExist()
+    composeRule.onNodeWithText("Sent").assertDoesNotExist()
+    composeRule.onNodeWithTag("message_status_m_2").assertIsDisplayed()
+    composeRule.onNodeWithText("Read").assertIsDisplayed()
+
+    // 2. Offline with lastActive renders "Active on ..."
+    threadState.value = baseThread.copy(
+      partnerOnline = false,
+      partnerLastActiveMs = System.currentTimeMillis() - 60_000L,
+    )
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Active on ", substring = true).assertIsDisplayed()
+
+    // 3. Privacy off / no status renders @partner handle below name and masks Read -> Delivered
+    threadState.value = baseThread.copy(partnerOnline = false, partnerLastActiveMs = 0L)
+    receiptsEnabledState.value = false
+    composeRule.waitForIdle()
+    val node = composeRule.onNodeWithTag("chat_header_status", useUnmergedTree = true)
+    node.assertExists()
+    composeRule.onNodeWithText("@partner", substring = true).assertExists()
+    composeRule.onNodeWithText("Read").assertDoesNotExist()
+    composeRule.onNodeWithTag("message_status_m_2").assertTextEquals("Delivered")
+  }
+
+  @Test
+  fun `chat top app bar renders contact display name and handle cleanly with action buttons`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_piyush",
+      partnerUid = "uid_piyush",
+      partnerUsername = "piyush",
+      partnerDisplayName = "piyush",
+      partnerPublicKey = "pub_piyush",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      partnerOnline = false,
+      partnerLastActiveMs = 0L,
+      unreadCount = 0,
+      lastMessagePreview = "Hello",
+      lastMessageSenderUid = "uid_me",
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = 1_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(emptyList()),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    composeRule.onNodeWithText("piyush").assertIsDisplayed()
+    composeRule.onNodeWithText("@piyush").assertExists()
+    composeRule.onNodeWithTag("chat_back_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("chat_header_avatar").assertIsDisplayed()
+    composeRule.onNodeWithTag("chat_header_profile_target").assertIsDisplayed()
+    composeRule.onNodeWithTag("chat_voice_call_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("chat_overflow_button").assertIsDisplayed()
+  }
+
+  @Test
+  fun `chat list row displays Mio status sign for outgoing preview`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "chat_list_1",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Sweet dreams",
+      lastMessageSenderUid = "uid_me",
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = System.currentTimeMillis(),
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatListScreen(
+          myProfile = myProfile,
+          chatsState = com.example.data.model.UiState.Success(listOf(thread)),
+          searchResult = null,
+          searchError = null,
+          isSearching = false,
+          actionMessage = null,
+          chatWallpaperPath = null,
+          contentPadding = androidx.compose.foundation.layout.PaddingValues(),
+          onOpenChat = { _, _ -> },
+          onDeleteChatHistory = {},
+          onSearchExactUsername = {},
+          onClearSearch = {},
+          onSendChatRequest = {},
+          onRespondToRequest = { _, _ -> },
+          onRetry = {},
+          onDismissActionMessage = {},
+        )
+      }
+    }
+
+    composeRule.onNodeWithTag("chat_list_lazy_column")
+      .performScrollToNode(hasTestTag("chat_row_chat_list_1"))
+    composeRule.onNodeWithTag("chat_list_status_chat_list_1", useUnmergedTree = true).assertIsDisplayed()
+    composeRule.onNodeWithText("Delivered", useUnmergedTree = true).assertIsDisplayed()
+    composeRule.onNodeWithText("You: Sweet dreams", useUnmergedTree = true).assertIsDisplayed()
+  }
+
+  @Test
+  fun `chatListScreen renders horizontal story scroll row with own story and contact avatars edge-to-edge`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    fun createPreview(username: String, displayName: String) = com.example.data.model.ChatThreadPreview(
+      chatId = "chat_$username",
+      partnerUid = "uid_$username",
+      partnerUsername = username,
+      partnerDisplayName = displayName,
+      partnerPublicKey = "pub_$username",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_$username",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Hey from $displayName",
+      lastMessageSenderUid = "uid_$username",
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = System.currentTimeMillis(),
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+
+    val chats = listOf(
+      createPreview("ayushi", "Ayushi"),
+      createPreview("piyush", "Piyush"),
+      createPreview("arpita", "Arpita"),
+    )
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatListScreen(
+          myProfile = myProfile,
+          chatsState = com.example.data.model.UiState.Success(chats),
+          searchResult = null,
+          searchError = null,
+          isSearching = false,
+          actionMessage = null,
+          chatWallpaperPath = null,
+          contentPadding = androidx.compose.foundation.layout.PaddingValues(),
+          onOpenChat = { _, _ -> },
+          onDeleteChatHistory = {},
+          onSearchExactUsername = {},
+          onClearSearch = {},
+          onSendChatRequest = {},
+          onRespondToRequest = { _, _ -> },
+          onRetry = {},
+          onDismissActionMessage = {},
+        )
+      }
+    }
+
+    composeRule.onNodeWithTag("own_story_strip_item").assertIsDisplayed()
+    composeRule.onNodeWithTag("chat_partner_story_uid_ayushi").assertIsDisplayed()
+    composeRule.onNodeWithText("@ayushi", useUnmergedTree = true).assertIsDisplayed()
+    composeRule.onNodeWithText("@piyush", useUnmergedTree = true).assertIsDisplayed()
+  }
+
+  @Test
+  fun `activeCallScreen and minimizedCallBanner show Calling before ack and Ringing after ack`() {
+    val statusState = androidx.compose.runtime.mutableStateOf(com.example.data.model.CallStatus.CONNECTING)
+    val isOutgoingState = androidx.compose.runtime.mutableStateOf(true)
+    val minimizedState = androidx.compose.runtime.mutableStateOf(false)
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        val state = com.example.data.model.ActiveCallUiState(
+          callId = "call_1",
+          chatId = "chat_1",
+          peerUid = "uid_partner",
+          peerName = "Partner",
+          peerUsername = "partner",
+          isOutgoing = isOutgoingState.value,
+          type = com.example.data.model.CallType.AUDIO,
+          status = statusState.value,
+        )
+        if (minimizedState.value) {
+          com.example.ui.calls.MinimizedCallBanner(
+            callState = state,
+            onExpand = {},
+            onToggleMic = {},
+            onEndCall = {},
+          )
+        } else {
+          com.example.ui.calls.ActiveCallScreen(
+            callState = state,
+            onToggleMic = {},
+            onToggleCamera = {},
+            onUpgradeToVideo = {},
+            onFlipCamera = {},
+            onSelectAudioRoute = {},
+            onMinimize = {},
+            onEndCall = {},
+          )
+        }
+      }
+    }
+
+    // Outgoing before receiver ack -> "Calling..."
+    composeRule.onNodeWithText("Calling...").assertIsDisplayed()
+
+    // Outgoing after receiver ack -> "Ringing..."
+    statusState.value = com.example.data.model.CallStatus.RINGING
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Ringing...").assertIsDisplayed()
+
+    // Minimized banner mirrors "Ringing" and "Calling"
+    minimizedState.value = true
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Ringing • Tap to return to call").assertIsDisplayed()
+
+    statusState.value = com.example.data.model.CallStatus.CONNECTING
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Calling • Tap to return to call").assertIsDisplayed()
+
+    // Incoming answering state -> "Connecting..."
+    isOutgoingState.value = false
+    minimizedState.value = false
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("Connecting...").assertIsDisplayed()
+  }
+
+  @Test
+  fun `incoming call notification posts full-screen insistent CallStyle alert when allowed and manager acknowledges ringing`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val invite = com.example.data.model.IncomingCallInvite(
+      callId = "call_ring_1",
+      chatId = "chat_1",
+      callerId = "uid_caller",
+      callerName = "Maya",
+      callerUsername = "maya",
+      type = com.example.data.model.CallType.AUDIO,
+      status = com.example.data.model.CallStatus.RINGING,
+      createdAtMs = System.currentTimeMillis(),
+      transport = com.example.data.model.CallTransport.RTDB,
+    )
+
+    // Without POST_NOTIFICATIONS permission, showIncomingCallNotification returns false
+    org.robolectric.Shadows.shadowOf(app).denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    com.example.core.notifications.MioNotificationHelper.cancelIncomingCallNotification(app)
+    assertFalse(com.example.core.notifications.MioNotificationHelper.showIncomingCallNotification(app, invite))
+
+    // With permission granted, posts insistent CallStyle notification with fullScreenIntent
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    assertTrue(com.example.core.notifications.MioNotificationHelper.showIncomingCallNotification(app, invite))
+
+    val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val active = org.robolectric.Shadows.shadowOf(nm).allNotifications
+    val posted = active.firstOrNull()
+    assertTrue(posted != null)
+    assertTrue((posted!!.flags and android.app.Notification.FLAG_INSISTENT) != 0)
+    assertTrue(posted.fullScreenIntent != null)
+    com.example.core.notifications.MioNotificationHelper.cancelIncomingCallNotification(app)
+
+    // WebRtcCallManager.presentIncomingInviteFromPush sets incoming invite and sends ringing ACK
+    val acknowledged = mutableListOf<Pair<String, String>>()
+    val fakeSignaling = object : com.example.data.remote.CallSignalingService {
+      override fun observeIncomingCalls(myUid: String) =
+        kotlinx.coroutines.flow.flowOf<com.example.data.model.IncomingCallInvite?>(null)
+      override fun observeCallSession(callId: String) =
+        kotlinx.coroutines.flow.flowOf<com.example.data.model.CallSessionSnapshot?>(null)
+      override fun observeRemoteCandidates(callId: String, isCallerObservingReceiver: Boolean) =
+        kotlinx.coroutines.flow.flowOf<com.example.data.model.IceCandidateSignal>()
+      override suspend fun createOutgoingCall(
+        callId: String,
+        chatId: String,
+        callerId: String,
+        callerName: String,
+        callerUsername: String,
+        callerAvatarUrl: String,
+        receiverId: String,
+        receiverAvatarUrl: String,
+        type: com.example.data.model.CallType,
+        offer: com.example.data.model.SessionDescriptionSignal,
+      ) = Unit
+      override suspend fun publishOffer(callId: String, offer: com.example.data.model.SessionDescriptionSignal) = Unit
+      override suspend fun publishAnswer(callId: String, receiverId: String, answer: com.example.data.model.SessionDescriptionSignal) = Unit
+      override suspend fun pushIceCandidate(callId: String, isFromCaller: Boolean, candidate: com.example.data.model.IceCandidateSignal) = Unit
+      override suspend fun updateCallStatus(callId: String, receiverId: String?, status: com.example.data.model.CallStatus) = Unit
+      override suspend fun acknowledgeRinging(callId: String, receiverId: String) {
+        acknowledged.add(callId to receiverId)
+      }
+      override suspend fun removeIncomingInvite(userId: String, callId: String) = Unit
+      override suspend fun cleanupCallNodes(callId: String, receiverId: String?) = Unit
+      override suspend fun armDisconnectCleanup(callId: String, receiverId: String?) = Unit
+      override suspend fun disarmDisconnectCleanup(callId: String, receiverId: String?) = Unit
+    }
+
+    val manager = com.example.core.calls.WebRtcCallManager(
+      context = app,
+      signaling = fakeSignaling,
+      ownerUid = "uid_receiver",
+    )
+    manager.presentIncomingInviteFromPush(invite)
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertEquals(invite.callId, manager.incomingInvite.value?.callId)
+    assertEquals(listOf("call_ring_1" to "uid_receiver"), acknowledged)
+    manager.dispose()
+  }
+
+  @Test
+  fun `story format validation accepts webp heic jpg png gif and rejects video`(): Unit = runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Context>()
+    val tempDir = File(app.cacheDir, "story_format_test").apply { mkdirs() }
+    val acceptedExts = listOf("webp", "heic", "heif", "jpg", "jpeg", "png", "gif")
+    for (ext in acceptedExts) {
+      val file = File(tempDir, "sample.$ext").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+      val result = com.example.core.media.StoryGallerySaver.validateStoryImageFormat(app, android.net.Uri.fromFile(file))
+      assertTrue("Expected .$ext to be accepted", result.isSuccess)
+    }
+
+    val videoUri = android.net.Uri.parse("content://media/external/video/media/99")
+    org.robolectric.Shadows.shadowOf(app.contentResolver).registerInputStream(
+      videoUri,
+      java.io.ByteArrayInputStream(byteArrayOf(0, 0)),
+    )
+    // Register a mock ContentProvider MIME type via ShadowContentResolver
+    val videoFile = File(tempDir, "clip.mp4").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+    val videoResult = com.example.core.media.StoryGallerySaver.validateStoryImageFormat(app, android.net.Uri.fromFile(videoFile))
+    assertTrue("Expected .mp4 video to be rejected", videoResult.isFailure)
+    tempDir.deleteRecursively()
+  }
+
+  @Test
+  fun `chatListViewModel receives real-time story updates for both self and accepted partner`() = runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Context>()
+    val myUid = "uid_story_me"
+    val partnerUid = "uid_story_partner"
+    val nowMs = System.currentTimeMillis()
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "${myUid}_$partnerUid",
+      partnerUid = partnerUid,
+      partnerUsername = "abhijay",
+      partnerDisplayName = "Abhijay",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = myUid,
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Koi bhi pic",
+      lastMessageSenderUid = partnerUid,
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = nowMs,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+
+    val noopChatService = object : com.example.data.remote.ChatService {
+      override fun observeChats(myUid: String) = kotlinx.coroutines.flow.flowOf(listOf(thread))
+      override suspend fun findUserByExactUsername(rawUsername: String, myUid: String) =
+        Result.success<com.example.data.model.UsernameClaim?>(null)
+      override suspend fun sendChatRequest(myProfile: com.example.data.model.UserProfile, target: com.example.data.model.UsernameClaim) =
+        Result.success("c")
+      override suspend fun respondToChatRequest(chatId: String, accept: Boolean) = Result.success(Unit)
+      override fun observeChat(chatId: String, myUid: String) =
+        kotlinx.coroutines.flow.flowOf<com.example.data.model.ChatThreadPreview?>(null)
+      override fun observeMessages(chatId: String, myUid: String, partnerDisplayName: String, partnerPublicKey: String) =
+        kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.ChatMessage>())
+      override suspend fun sendMessage(
+        chat: com.example.data.model.ChatThreadPreview,
+        myProfile: com.example.data.model.UserProfile,
+        content: com.example.data.model.MessageContent,
+        replyQuote: com.example.data.model.ReplyQuote?,
+      ) = Result.success(Unit)
+      override suspend fun retryFailedMessage(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, messageId: String) =
+        Result.success(Unit)
+      override suspend fun markChatAsRead(
+        chatId: String,
+        myUid: String,
+        unreadMessageIds: List<String>,
+        updateLastMessagePreviewStatus: Boolean,
+        sendReadReceipt: Boolean,
+      ) = Unit
+      override suspend fun syncOutgoingReceiptStatus(
+        chatId: String,
+        myUid: String,
+        lastMessageStatus: com.example.data.model.MessageStatus?,
+        lastMessageTimeMs: Long,
+        partnerLastReadAtMs: Long,
+        partnerRepliedAtMs: Long,
+        partnerLastDeliveredMessageId: String,
+        partnerLastReadMessageId: String,
+      ) = Unit
+      override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
+      override suspend fun acknowledgeIncomingDelivery(chatId: String, myUid: String, partnerPublicKey: String) = Unit
+      override suspend fun toggleReaction(chatId: String, messageId: String, myUid: String, emoji: String) = Result.success(Unit)
+      override suspend fun deleteMessageForMe(chatId: String, messageId: String, myUid: String) = Result.success(Unit)
+      override suspend fun deleteMessageForEveryone(chatId: String, messageId: String, myUid: String) = Result.success(Unit)
+      override suspend fun clearChatMessages(chatId: String, myUid: String) = Result.success(Unit)
+      override suspend fun cleanupExpiredRelayDocs(myUid: String) = Unit
+      override suspend fun blockUser(chatId: String, myUid: String, partnerUid: String, partnerUsername: String) = Result.success(Unit)
+      override suspend fun unblockUser(chatId: String, myUid: String, partnerUid: String) = Result.success(Unit)
+      override fun observeBlockedUsers(myUid: String) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.BlockRecord>())
+      override suspend fun unblockUserRecord(myUid: String, blockedUid: String) = Result.success(Unit)
+      override suspend fun submitReport(myUid: String, reportedUid: String, chatId: String, reason: com.example.data.model.ReportReason, excerpt: String?) = Result.success(Unit)
+    }
+
+    val noopPresenceService = object : com.example.data.remote.PresenceService {
+      override fun bindPresence(myUid: String, enabled: Boolean) = Unit
+      override suspend fun goOfflineAndClear(myUid: String, removeNode: Boolean) = Unit
+      override fun observeUserStatus(uid: String) = kotlinx.coroutines.flow.flowOf<com.example.data.model.PresenceStatus?>(null)
+      override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
+      override fun observeTyping(chatId: String, partnerUid: String) = kotlinx.coroutines.flow.flowOf(false)
+    }
+
+    val liveStoriesFlow = kotlinx.coroutines.flow.MutableStateFlow<List<com.example.data.model.OwnerStoryGroup>>(emptyList())
+    val observedOwners = mutableListOf<List<String>>()
+    val realtimeStoriesService = object : com.example.data.remote.StoriesService {
+      override suspend fun fetchActiveStoriesForOwners(ownerUids: List<String>, myUid: String) =
+        Result.success(liveStoriesFlow.value)
+      override fun observeActiveStoriesForOwners(ownerUids: List<String>, myUid: String): kotlinx.coroutines.flow.Flow<List<com.example.data.model.OwnerStoryGroup>> {
+        observedOwners.add(ownerUids)
+        return liveStoriesFlow
+      }
+      override suspend fun createStoryFromFile(profile: com.example.data.model.UserProfile, storyId: String, file: File, fileName: String, mimeType: String) =
+        Result.failure<com.example.data.model.StoryItem>(IllegalStateException("Unused"))
+      override suspend fun toggleLike(storyId: String, myUid: String) = Result.success(emptyList<String>())
+      override suspend fun deleteStory(story: com.example.data.model.StoryItem, myUid: String) = Result.success(Unit)
+    }
+
+    val vm = com.example.ui.chats.ChatListViewModel(
+      chatService = noopChatService,
+      presenceService = noopPresenceService,
+      preferences = com.example.data.local.MioPreferences(app),
+      currentUserId = myUid,
+      storiesService = realtimeStoriesService,
+    )
+
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertTrue(observedOwners.any { it.contains(myUid) && it.contains(partnerUid) })
+
+    val partnerStory = com.example.data.model.StoryItem(
+      id = "partner_story_1",
+      ownerUid = partnerUid,
+      ownerUsername = "abhijay",
+      ownerDisplayName = "Abhijay",
+      imageUrl = "https://res.cloudinary.com/demo/image/upload/v1/p1.webp",
+      cloudinaryPublicId = "mio/p1",
+      createdAtMs = nowMs - 1_000L,
+      expiresAtMs = nowMs + 86_000_000L,
+    )
+    liveStoriesFlow.value = listOf(
+      com.example.data.model.OwnerStoryGroup(
+        ownerUid = partnerUid,
+        ownerUsername = "abhijay",
+        ownerDisplayName = "Abhijay",
+        stories = listOf(partnerStory),
+      )
+    )
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertEquals(1, vm.storyGroups.value.size)
+    assertEquals(partnerUid, vm.storyGroups.value.first().ownerUid)
+  }
+
+  @Test
+  fun `chat messages anchor to bottom with newest message just above input bar`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Newest",
+      lastMessageSenderUid = "uid_me",
+      lastMessageStatus = com.example.data.model.MessageStatus.SENT,
+      lastMessageTimeMs = 2_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val messages = listOf(
+      com.example.data.model.ChatMessage(
+        id = "m_old",
+        chatId = thread.chatId,
+        senderUid = "uid_partner",
+        recipientUid = "uid_me",
+        content = com.example.data.model.MessageContent.Text("Earlier hello"),
+        status = com.example.data.model.MessageStatus.READ,
+        timestampMs = 1_000L,
+      ),
+      com.example.data.model.ChatMessage(
+        id = "m_new",
+        chatId = thread.chatId,
+        senderUid = "uid_me",
+        recipientUid = "uid_partner",
+        content = com.example.data.model.MessageContent.Text("Latest hello"),
+        status = com.example.data.model.MessageStatus.SENT,
+        timestampMs = 2_000L,
+      ),
+    )
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(messages),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    composeRule.waitForIdle()
+    val composerBounds = composeRule.onNodeWithTag("message_composer_input").getBoundsInRoot()
+    val oldBounds = composeRule.onNodeWithTag("message_bubble_m_old").getBoundsInRoot()
+    val newBounds = composeRule.onNodeWithTag("message_bubble_m_new").getBoundsInRoot()
+
+    assertTrue(
+      "Expected newest message (${newBounds.bottom}) to sit below older message (${oldBounds.bottom})",
+      newBounds.bottom > oldBounds.bottom,
+    )
+    assertTrue(
+      "Expected newest message (${newBounds.bottom}) to be anchored near composer (${composerBounds.top})",
+      composerBounds.top - newBounds.bottom < androidx.compose.ui.unit.Dp(120f),
+    )
+    composeRule.onNodeWithTag("scroll_to_bottom_button").assertDoesNotExist()
+  }
+
+  @Test
+  fun `scroll down button tracks unreadBelow on incoming when scrolled up and resets on tap, send, and manual scroll`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Msg 24",
+      lastMessageSenderUid = "uid_partner",
+      lastMessageStatus = com.example.data.model.MessageStatus.READ,
+      lastMessageTimeMs = 25_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val messages = mutableStateListOf<com.example.data.model.ChatMessage>().apply {
+      repeat(25) { idx ->
+        add(
+          com.example.data.model.ChatMessage(
+            id = "m_$idx",
+            chatId = thread.chatId,
+            senderUid = if (idx % 2 == 0) "uid_partner" else "uid_me",
+            recipientUid = if (idx % 2 == 0) "uid_me" else "uid_partner",
+            content = com.example.data.model.MessageContent.Text("Message number $idx in long thread"),
+            status = com.example.data.model.MessageStatus.READ,
+            timestampMs = 1_000L + idx * 1_000L,
+          )
+        )
+      }
+    }
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(messages.toList()),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, rawText ->
+            val nextIdx = messages.size
+            messages.add(
+              com.example.data.model.ChatMessage(
+                id = "m_$nextIdx",
+                chatId = thread.chatId,
+                senderUid = myProfile.uid,
+                recipientUid = thread.partnerUid,
+                content = com.example.data.model.MessageContent.Text(rawText.trim()),
+                status = com.example.data.model.MessageStatus.SENDING,
+                timestampMs = 1_000L + nextIdx * 1_000L,
+              )
+            )
+            true
+          },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    // Initially at bottom -> button is hidden
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_bubble_m_24").assertIsDisplayed()
+    composeRule.onNodeWithTag("scroll_to_bottom_button").assertDoesNotExist()
+
+    // Scroll up into history -> button appears with no unread badge
+    composeRule.onNodeWithTag("chat_messages_list").performScrollToIndex(20)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("scroll_to_bottom_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("scroll_to_bottom_unread_badge").assertDoesNotExist()
+
+    // Incoming message arrives while scrolled up -> does NOT scroll, badge increments to 1
+    messages.add(
+      com.example.data.model.ChatMessage(
+        id = "m_25",
+        chatId = thread.chatId,
+        senderUid = "uid_partner",
+        recipientUid = "uid_me",
+        content = com.example.data.model.MessageContent.Text("Incoming 1"),
+        status = com.example.data.model.MessageStatus.READ,
+        timestampMs = 26_000L,
+      )
+    )
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_bubble_m_25").assertDoesNotExist()
+    composeRule.onNodeWithTag("scroll_to_bottom_unread_badge").assertTextEquals("1")
+
+    // Second incoming message arrives -> badge increments to 2
+    messages.add(
+      com.example.data.model.ChatMessage(
+        id = "m_26",
+        chatId = thread.chatId,
+        senderUid = "uid_partner",
+        recipientUid = "uid_me",
+        content = com.example.data.model.MessageContent.Text("Incoming 2"),
+        status = com.example.data.model.MessageStatus.READ,
+        timestampMs = 27_000L,
+      )
+    )
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("scroll_to_bottom_unread_badge").assertTextEquals("2")
+
+    // Tapping scroll-down button scrolls to newest message and hides button + clears badge
+    composeRule.onNodeWithTag("scroll_to_bottom_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_bubble_m_26").assertIsDisplayed()
+    composeRule.onNodeWithTag("scroll_to_bottom_button").assertDoesNotExist()
+
+    // Scroll up again, receive incoming, then scroll manually back to bottom -> resets counter & hides button
+    composeRule.onNodeWithTag("chat_messages_list").performScrollToIndex(20)
+    composeRule.waitForIdle()
+    messages.add(
+      com.example.data.model.ChatMessage(
+        id = "m_27",
+        chatId = thread.chatId,
+        senderUid = "uid_partner",
+        recipientUid = "uid_me",
+        content = com.example.data.model.MessageContent.Text("Incoming 3"),
+        status = com.example.data.model.MessageStatus.READ,
+        timestampMs = 28_000L,
+      )
+    )
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("scroll_to_bottom_unread_badge").assertTextEquals("1")
+    composeRule.onNodeWithTag("chat_messages_list").performScrollToIndex(0)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("scroll_to_bottom_button").assertDoesNotExist()
+
+    // Scroll up again, receive incoming, then send a message -> always scrolls to bottom
+    composeRule.onNodeWithTag("chat_messages_list").performScrollToIndex(20)
+    composeRule.waitForIdle()
+    messages.add(
+      com.example.data.model.ChatMessage(
+        id = "m_28",
+        chatId = thread.chatId,
+        senderUid = "uid_partner",
+        recipientUid = "uid_me",
+        content = com.example.data.model.MessageContent.Text("Incoming 4"),
+        status = com.example.data.model.MessageStatus.READ,
+        timestampMs = 29_000L,
+      )
+    )
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_composer_input").performTextInput("My reply")
+    composeRule.onNodeWithTag("send_message_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_bubble_m_29").assertIsDisplayed()
+    composeRule.onNodeWithTag("scroll_to_bottom_button").assertDoesNotExist()
+  }
+
+  @Test
+  fun `delivery status shows Sending, Sent, Delivered, Read only under latest outgoing message`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Second",
+      lastMessageSenderUid = "uid_me",
+      lastMessageStatus = com.example.data.model.MessageStatus.SENDING,
+      lastMessageTimeMs = 2_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val statusState = androidx.compose.runtime.mutableStateOf(com.example.data.model.MessageStatus.SENDING)
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        val currentMessages = listOf(
+          com.example.data.model.ChatMessage(
+            id = "mine_1",
+            chatId = thread.chatId,
+            senderUid = "uid_me",
+            recipientUid = "uid_partner",
+            content = com.example.data.model.MessageContent.Text("Older outgoing"),
+            status = com.example.data.model.MessageStatus.READ,
+            timestampMs = 1_000L,
+          ),
+          com.example.data.model.ChatMessage(
+            id = "mine_2",
+            chatId = thread.chatId,
+            senderUid = "uid_me",
+            recipientUid = "uid_partner",
+            content = com.example.data.model.MessageContent.Text("Latest outgoing"),
+            status = statusState.value,
+            timestampMs = 2_000L,
+          ),
+          com.example.data.model.ChatMessage(
+            id = "partner_3",
+            chatId = thread.chatId,
+            senderUid = "uid_partner",
+            recipientUid = "uid_me",
+            content = com.example.data.model.MessageContent.Text("Partner reply"),
+            status = com.example.data.model.MessageStatus.READ,
+            timestampMs = 3_000L,
+          ),
+        )
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(currentMessages),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          readReceiptsEnabled = true,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_status_mine_1").assertDoesNotExist()
+    composeRule.onNodeWithTag("message_status_partner_3").assertDoesNotExist()
+    composeRule.onNodeWithTag("message_status_mine_2").assertTextEquals("Sending")
+
+    statusState.value = com.example.data.model.MessageStatus.SENT
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_status_mine_2").assertTextEquals("Sent")
+
+    statusState.value = com.example.data.model.MessageStatus.DELIVERED
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_status_mine_2").assertTextEquals("Delivered")
+
+    statusState.value = com.example.data.model.MessageStatus.READ
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_status_mine_2").assertTextEquals("Read")
+  }
+
+  @Test
+  fun `ime insets lift composer and newest message when at bottom without jumping when scrolled up`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Msg 24",
+      lastMessageSenderUid = "uid_me",
+      lastMessageStatus = com.example.data.model.MessageStatus.SENT,
+      lastMessageTimeMs = 25_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val messages = List(25) { idx ->
+      com.example.data.model.ChatMessage(
+        id = "m_$idx",
+        chatId = thread.chatId,
+        senderUid = if (idx % 2 == 0) "uid_partner" else "uid_me",
+        recipientUid = if (idx % 2 == 0) "uid_me" else "uid_partner",
+        content = com.example.data.model.MessageContent.Text("Message $idx"),
+        status = com.example.data.model.MessageStatus.READ,
+        timestampMs = 1_000L + idx * 1_000L,
+      )
+    }
+    lateinit var hostView: android.view.View
+
+    composeRule.setContent {
+      hostView = androidx.compose.ui.platform.LocalView.current
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(thread),
+          messagesState = com.example.data.model.UiState.Success(messages),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    composeRule.waitForIdle()
+    val composerBeforeIme = composeRule.onNodeWithTag("message_composer_input").getBoundsInRoot()
+    val newestBeforeIme = composeRule.onNodeWithTag("message_bubble_m_24").getBoundsInRoot()
+
+    // Dispatch IME bottom inset while at bottom -> composer and newest message rise together
+    val imeInsets = androidx.core.view.WindowInsetsCompat.Builder()
+      .setInsets(
+        androidx.core.view.WindowInsetsCompat.Type.ime(),
+        androidx.core.graphics.Insets.of(0, 0, 0, 120),
+      )
+      .build()
+    composeRule.runOnUiThread {
+      androidx.core.view.ViewCompat.dispatchApplyWindowInsets(hostView, imeInsets)
+    }
+    composeRule.waitForIdle()
+
+    val composerAfterIme = composeRule.onNodeWithTag("message_composer_input").getBoundsInRoot()
+    val newestAfterIme = composeRule.onNodeWithTag("message_bubble_m_24").getBoundsInRoot()
+    assertTrue(
+      "Expected composer to rise above IME (${composerAfterIme.bottom} < ${composerBeforeIme.bottom})",
+      composerAfterIme.bottom < composerBeforeIme.bottom,
+    )
+    assertTrue(
+      "Expected newest message to remain visible and rise above IME (${newestAfterIme.bottom} < ${newestBeforeIme.bottom})",
+      newestAfterIme.bottom < newestBeforeIme.bottom,
+    )
+    composeRule.onNodeWithTag("message_bubble_m_24").assertIsDisplayed()
+
+    // Close IME, scroll up into history, then re-open IME -> list must NOT jump to bottom
+    val emptyInsets = androidx.core.view.WindowInsetsCompat.Builder()
+      .setInsets(
+        androidx.core.view.WindowInsetsCompat.Type.ime(),
+        androidx.core.graphics.Insets.NONE,
+      )
+      .build()
+    composeRule.runOnUiThread {
+      androidx.core.view.ViewCompat.dispatchApplyWindowInsets(hostView, emptyInsets)
+    }
+    composeRule.waitForIdle()
+
+    composeRule.onNodeWithTag("chat_messages_list").performScrollToIndex(20)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_bubble_m_24").assertDoesNotExist()
+    composeRule.onNodeWithTag("scroll_to_bottom_button").assertIsDisplayed()
+
+    composeRule.runOnUiThread {
+      androidx.core.view.ViewCompat.dispatchApplyWindowInsets(hostView, imeInsets)
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_bubble_m_24").assertDoesNotExist()
+    composeRule.onNodeWithTag("scroll_to_bottom_button").assertIsDisplayed()
+  }
+
+  @Test
+  @Config(sdk = [36], qualifiers = "w412dp-h915dp-xxhdpi")
+  fun `chatListScreen top wallpaper header covers 40 percent of screen preserves usernames and places title half cm above circles`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    fun createPreview(username: String, displayName: String) = com.example.data.model.ChatThreadPreview(
+      chatId = "chat_$username",
+      partnerUid = "uid_$username",
+      partnerUsername = username,
+      partnerDisplayName = displayName,
+      partnerPublicKey = "pub_$username",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_$username",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Hey from $displayName",
+      lastMessageSenderUid = "uid_$username",
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = System.currentTimeMillis(),
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+
+    val chats = listOf(
+      createPreview("piyush", "Piyush"),
+      createPreview("ayushi", "Ayushi"),
+      createPreview("arpita", "Arpita"),
+    )
+
+    lateinit var hostView: android.view.View
+    composeRule.setContent {
+      hostView = androidx.compose.ui.platform.LocalView.current
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatListScreen(
+          myProfile = myProfile,
+          chatsState = com.example.data.model.UiState.Success(chats),
+          searchResult = null,
+          searchError = null,
+          isSearching = false,
+          actionMessage = null,
+          chatWallpaperPath = null,
+          contentPadding = androidx.compose.foundation.layout.PaddingValues(),
+          onOpenChat = { _, _ -> },
+          onDeleteChatHistory = {},
+          onSearchExactUsername = {},
+          onClearSearch = {},
+          onSendChatRequest = {},
+          onRespondToRequest = { _, _ -> },
+          onRetry = {},
+          onDismissActionMessage = {},
+        )
+      }
+    }
+
+    composeRule.waitForIdle()
+    val statusBarPx = (44f * composeRule.density.density).toInt()
+    val statusBarInsets = androidx.core.view.WindowInsetsCompat.Builder()
+      .setInsets(
+        androidx.core.view.WindowInsetsCompat.Type.statusBars(),
+        androidx.core.graphics.Insets.of(0, statusBarPx, 0, 0),
+      )
+      .build()
+    composeRule.runOnUiThread {
+      androidx.core.view.ViewCompat.dispatchApplyWindowInsets(hostView, statusBarInsets)
+    }
+    composeRule.waitForIdle()
+
+    val headerBounds = composeRule.onNodeWithTag("chat_list_top_header_card").getBoundsInRoot()
+    val titleBounds = composeRule.onNodeWithTag("chat_list_header_title", useUnmergedTree = true).getBoundsInRoot()
+    val ownStoryBounds = composeRule.onNodeWithTag("own_story_strip_item", useUnmergedTree = true).getBoundsInRoot()
+    val yourStoryBounds = composeRule.onNodeWithTag("your_story_label_row", useUnmergedTree = true).getBoundsInRoot()
+
+    // 1. Header card starts at the very top and covers 40% of the 915dp screen (366dp)
+    val expectedHeightDp = 915f * 0.40f
+    val actualHeightDp = (headerBounds.bottom - headerBounds.top).value
+    assertEquals(expectedHeightDp, actualHeightDp, 2.0f)
+    assertEquals(0f, headerBounds.top.value, 1.0f)
+
+    // 2. Title starts cleanly below the 44dp status bar inset
+    assertTrue(
+      "Expected header title top (${titleBounds.top.value} dp) below 44dp status bar",
+      titleBounds.top.value >= 44f,
+    )
+
+    // 3. Usernames remain visible and unclipped inside the header card
+    composeRule.onNodeWithText("Your Story", useUnmergedTree = true).assertIsDisplayed()
+    composeRule.onNodeWithText("@piyush", useUnmergedTree = true).assertIsDisplayed()
+    composeRule.onNodeWithText("@ayushi", useUnmergedTree = true).assertIsDisplayed()
+    assertTrue(
+      "Expected Your Story label bottom (${yourStoryBounds.bottom}) to be inside header bottom (${headerBounds.bottom})",
+      yourStoryBounds.bottom <= headerBounds.bottom,
+    )
+
+    // 4. "Let's Stay Connected" sits ~0.3 cm (~19dp) directly above the 66dp story circles
+    val circleTop = ownStoryBounds.top.value + 6f
+    val gapFromTitle = circleTop - titleBounds.bottom.value
+    assertEquals(
+      "Expected ~0.3cm (~19dp) gap between title bottom and story circle top, got $gapFromTitle dp",
+      19.0f,
+      gapFromTitle,
+      2.0f,
+    )
   }
 }

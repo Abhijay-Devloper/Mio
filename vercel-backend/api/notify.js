@@ -7,8 +7,25 @@ const {
 } = require("../lib/firebaseAdmin");
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
-const ALLOWED_TYPES = new Set(["ping", "new_message", "incoming_call", "call_ended"]);
+const ALLOWED_TYPES = new Set(["ping", "new_message", "incoming_call", "call_ended", "call_signal"]);
 const ALLOWED_MOODS = new Set(["angry", "bored", "tired", "sad", "happy"]);
+const ALLOWED_CALL_SIGNAL_KINDS = new Set([
+  "ice_restart_request",
+  "ice_restart_offer",
+  "offer",
+  "answer",
+  "ice_candidate",
+  "session_resume",
+  "call_status",
+]);
+const ALLOWED_CALL_STATUSES = new Set([
+  "connecting",
+  "ringing",
+  "connected",
+  "ended",
+  "declined",
+  "missed",
+]);
 
 function cleanString(value, maxLen = 80) {
   if (typeof value !== "string") return "";
@@ -168,7 +185,7 @@ module.exports = async function handler(req, res) {
       return;
     }
 
-    if ((type === "new_message" || type === "incoming_call") && chatData.status !== "accepted") {
+    if ((type === "new_message" || type === "incoming_call" || type === "call_signal") && chatData.status !== "accepted") {
       res.status(403).json({ error: "Chat invitation is not accepted yet" });
       return;
     }
@@ -221,7 +238,11 @@ module.exports = async function handler(req, res) {
 
     if (type === "new_message") {
       const messageId = cleanString(body.messageId, 128);
-      const messageKind = cleanString(body.messageKind, 16) === "mood" ? "mood" : "text";
+      const rawMessageKind = cleanString(body.messageKind, 16);
+      const messageKind =
+        rawMessageKind === "mood" || rawMessageKind === "voice"
+          ? rawMessageKind
+          : "text";
       const rawMoodId = cleanString(body.moodId, 16).toLowerCase();
       const moodId = ALLOWED_MOODS.has(rawMoodId) ? rawMoodId : "";
       ttlMs = 24 * 60 * 60 * 1000;
@@ -256,6 +277,52 @@ module.exports = async function handler(req, res) {
         callType,
         transport,
         createdAtMs: String(Date.now()),
+      };
+    } else if (type === "call_signal") {
+      const callId = cleanString(body.callId, 128);
+      if (!SAFE_ID_REGEX.test(callId)) {
+        res.status(400).json({ error: "Invalid callId" });
+        return;
+      }
+      const signalKind = cleanString(body.signalKind, 32);
+      if (!ALLOWED_CALL_SIGNAL_KINDS.has(signalKind)) {
+        res.status(400).json({ error: "Invalid signalKind" });
+        return;
+      }
+      const rawSessionId = cleanString(body.sessionId, 128);
+      const sessionId = SAFE_ID_REGEX.test(rawSessionId) ? rawSessionId : "";
+      const transport = cleanString(body.transport, 16) === "firestore" ? "firestore" : "rtdb";
+      const parsedSeq = Number.parseInt(String(body.seq ?? "0"), 10);
+      const seq = Number.isFinite(parsedSeq) && parsedSeq >= 0 ? String(parsedSeq) : "0";
+      const sdpType = cleanString(body.sdpType, 16);
+      const rawSdp = typeof body.sdp === "string" ? body.sdp.trim() : "";
+      const sdpOmitted = body.sdpOmitted === "1" || rawSdp.length > 2800;
+      const sdp = sdpOmitted ? "" : rawSdp.slice(0, 2800);
+      const sdpMid = cleanString(body.sdpMid, 64);
+      const parsedMline = Number.parseInt(String(body.sdpMLineIndex ?? "0"), 10);
+      const sdpMLineIndex = Number.isFinite(parsedMline) && parsedMline >= 0 ? String(parsedMline) : "0";
+      const candidate = typeof body.candidate === "string" ? body.candidate.trim().slice(0, 512) : "";
+      const rawCallStatus = cleanString(body.callStatus, 24);
+      const callStatus = ALLOWED_CALL_STATUSES.has(rawCallStatus) ? rawCallStatus : "";
+
+      ttlMs = 30 * 1000;
+      dataPayload = {
+        type: "call_signal",
+        callId,
+        sessionId,
+        chatId,
+        senderUid,
+        signalKind,
+        transport,
+        seq,
+        sdpType,
+        sdp,
+        sdpOmitted: sdpOmitted ? "1" : "0",
+        sdpMid,
+        sdpMLineIndex,
+        candidate,
+        callStatus,
+        sentAtMs: String(Date.now()),
       };
     } else {
       const callId = cleanString(body.callId, 128);

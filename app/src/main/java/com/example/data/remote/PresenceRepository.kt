@@ -24,6 +24,9 @@ import kotlinx.coroutines.tasks.await
 
 interface PresenceService {
   fun bindPresence(myUid: String, enabled: Boolean)
+  fun bindPresence(myUid: String, activeNowEnabled: Boolean, lastActiveEnabled: Boolean) {
+    bindPresence(myUid, activeNowEnabled)
+  }
   suspend fun goOfflineAndClear(myUid: String, removeNode: Boolean = false)
   fun observeUserStatus(uid: String): Flow<PresenceStatus?>
   fun observeTyping(chatId: String, partnerUid: String): Flow<Boolean>
@@ -37,7 +40,8 @@ class RtdbPresenceRepository(
   private var connectedRef: DatabaseReference? = null
   private var connectedListener: ValueEventListener? = null
   private var boundUid: String? = null
-  private var presenceEnabled: Boolean = false
+  private var activeNowEnabled: Boolean = false
+  private var lastActiveEnabled: Boolean = false
   @Volatile private var presenceOpSeq: Long = 0L
 
   private val database: FirebaseDatabase? by lazy {
@@ -60,18 +64,23 @@ class RtdbPresenceRepository(
   }
 
   override fun bindPresence(myUid: String, enabled: Boolean) {
+    bindPresence(myUid = myUid, activeNowEnabled = enabled, lastActiveEnabled = enabled)
+  }
+
+  override fun bindPresence(myUid: String, activeNowEnabled: Boolean, lastActiveEnabled: Boolean) {
     if (!MioConstants.SAFE_ID_REGEX.matches(myUid)) return
     val db = database ?: return
 
     val opId = ++presenceOpSeq
     detachConnectedListener()
     boundUid = myUid
-    presenceEnabled = enabled
+    this.activeNowEnabled = activeNowEnabled
+    this.lastActiveEnabled = lastActiveEnabled
 
     val statusRef = db.getReference(PATH_STATUS).child(myUid)
 
-    if (!enabled) {
-      // Privacy toggle off: cancel onDisconnect and remove node so no status is published.
+    if (!activeNowEnabled && !lastActiveEnabled) {
+      // Both privacy toggles off: cancel onDisconnect and remove node so no status or timestamp is stored.
       runCatching {
         statusRef.onDisconnect().cancel()
         statusRef.removeValue()
@@ -83,21 +92,32 @@ class RtdbPresenceRepository(
     val listener = object : ValueEventListener {
       override fun onDataChange(snapshot: DataSnapshot) {
         val connected = snapshot.getValue(Boolean::class.java) == true
-        if (!connected || !presenceEnabled || boundUid != myUid || presenceOpSeq != opId) return
+        val stillActive = this@RtdbPresenceRepository.activeNowEnabled ||
+          this@RtdbPresenceRepository.lastActiveEnabled
+        if (!connected || !stillActive || boundUid != myUid || presenceOpSeq != opId) return
 
         val offlinePayload = mapOf(
           FIELD_STATE to STATE_OFFLINE,
           FIELD_LAST_ACTIVE to ServerValue.TIMESTAMP,
         )
-        val onlinePayload = mapOf(
-          FIELD_STATE to STATE_ONLINE,
-          FIELD_LAST_ACTIVE to ServerValue.TIMESTAMP,
-        )
+        val onlinePayload = buildMap<String, Any> {
+          put(FIELD_STATE, if (this@RtdbPresenceRepository.activeNowEnabled) STATE_ONLINE else STATE_OFFLINE)
+          if (this@RtdbPresenceRepository.lastActiveEnabled) {
+            put(FIELD_LAST_ACTIVE, ServerValue.TIMESTAMP)
+          }
+        }
 
-        // Arm server-side onDisconnect before announcing online so process kill flips to offline.
-        statusRef.onDisconnect().setValue(offlinePayload)
+        // Arm server-side onDisconnect before publishing current state.
+        val onDisconnectTask = if (this@RtdbPresenceRepository.lastActiveEnabled) {
+          statusRef.onDisconnect().setValue(offlinePayload)
+        } else {
+          statusRef.onDisconnect().removeValue()
+        }
+        onDisconnectTask
           .addOnSuccessListener {
-            if (presenceEnabled && boundUid == myUid && presenceOpSeq == opId) {
+            val currentActive = this@RtdbPresenceRepository.activeNowEnabled ||
+              this@RtdbPresenceRepository.lastActiveEnabled
+            if (currentActive && boundUid == myUid && presenceOpSeq == opId) {
               statusRef.setValue(onlinePayload)
             }
           }
@@ -123,7 +143,8 @@ class RtdbPresenceRepository(
   override suspend fun goOfflineAndClear(myUid: String, removeNode: Boolean) {
     val opId = ++presenceOpSeq
     detachConnectedListener()
-    presenceEnabled = false
+    activeNowEnabled = false
+    lastActiveEnabled = false
     if (boundUid == myUid) {
       boundUid = null
     }

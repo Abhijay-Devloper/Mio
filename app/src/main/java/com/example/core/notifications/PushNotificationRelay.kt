@@ -35,6 +35,7 @@ interface PushNotificationRelay {
     messageId: String,
     isMood: Boolean,
     moodId: String?,
+    messageKind: String? = null,
   )
 
   suspend fun notifyIncomingCall(
@@ -52,6 +53,22 @@ interface PushNotificationRelay {
     reason: CallStatus,
   )
 
+  suspend fun notifyCallSignal(
+    callId: String,
+    sessionId: String,
+    chatId: String,
+    recipientUid: String,
+    signalKind: com.example.data.model.CallSignalKind,
+    transport: CallTransport,
+    seq: Long = 0L,
+    sdpType: String = "",
+    sdp: String = "",
+    sdpMid: String = "",
+    sdpMLineIndex: Int = 0,
+    candidate: String = "",
+    callStatus: CallStatus? = null,
+  ) {}
+
   suspend fun sendDiagnosticPing(): DiagnosticPingResult
 }
 
@@ -63,6 +80,11 @@ class OkHttpPushNotificationRelay(
   private val httpClient: OkHttpClient = defaultClient(),
   private val authProvider: () -> FirebaseAuth = { Firebase.auth },
   private val endpointUrl: String? = resolveEndpointUrl(),
+  private val idTokenProvider: suspend () -> String? = {
+    runCatching {
+      authProvider().currentUser?.getIdToken(false)?.await()?.token
+    }.getOrNull()
+  },
 ) : PushNotificationRelay {
 
   override suspend fun notifyNewMessage(
@@ -71,16 +93,18 @@ class OkHttpPushNotificationRelay(
     messageId: String,
     isMood: Boolean,
     moodId: String?,
+    messageKind: String?,
   ) {
     if (!MioConstants.SAFE_ID_REGEX.matches(chatId) || !MioConstants.SAFE_ID_REGEX.matches(recipientUid)) {
       return
     }
+    val resolvedKind = messageKind ?: if (isMood) "mood" else "text"
     val payload = JSONObject().apply {
       put("type", "new_message")
       put("chatId", chatId)
       put("recipientUid", recipientUid)
       put("messageId", messageId)
-      put("messageKind", if (isMood) "mood" else "text")
+      put("messageKind", resolvedKind)
       if (!moodId.isNullOrBlank()) put("moodId", moodId)
     }
     postPushJson(payload)
@@ -134,12 +158,65 @@ class OkHttpPushNotificationRelay(
     postPushJson(payload)
   }
 
+  override suspend fun notifyCallSignal(
+    callId: String,
+    sessionId: String,
+    chatId: String,
+    recipientUid: String,
+    signalKind: com.example.data.model.CallSignalKind,
+    transport: CallTransport,
+    seq: Long,
+    sdpType: String,
+    sdp: String,
+    sdpMid: String,
+    sdpMLineIndex: Int,
+    candidate: String,
+    callStatus: CallStatus?,
+  ) {
+    if (
+      !signalKind.isFcmDeliverable ||
+      !MioConstants.SAFE_ID_REGEX.matches(callId) ||
+      !MioConstants.SAFE_ID_REGEX.matches(chatId) ||
+      !MioConstants.SAFE_ID_REGEX.matches(recipientUid)
+    ) {
+      return
+    }
+    val payload = JSONObject().apply {
+      put("type", "call_signal")
+      put("callId", callId)
+      if (MioConstants.SAFE_ID_REGEX.matches(sessionId)) {
+        put("sessionId", sessionId)
+      }
+      put("chatId", chatId)
+      put("recipientUid", recipientUid)
+      put("signalKind", signalKind.wire)
+      put("transport", if (transport == CallTransport.FIRESTORE) "firestore" else "rtdb")
+      put("seq", seq.toString())
+      if (sdp.isNotBlank()) {
+        if (sdp.length <= MioConstants.CALL_SIGNAL_MAX_INLINE_SDP_CHARS) {
+          put("sdpType", sdpType.take(16))
+          put("sdp", sdp)
+        } else {
+          put("sdpType", sdpType.take(16))
+          put("sdpOmitted", "1")
+        }
+      }
+      if (candidate.isNotBlank() && candidate.length <= 512) {
+        put("sdpMid", sdpMid.take(64))
+        put("sdpMLineIndex", sdpMLineIndex.coerceAtLeast(0).toString())
+        put("candidate", candidate)
+      }
+      if (callStatus != null) {
+        put("callStatus", callStatus.wire)
+      }
+    }
+    postPushJson(payload)
+  }
+
   override suspend fun sendDiagnosticPing(): DiagnosticPingResult {
     val url = endpointUrl
       ?: return DiagnosticPingResult.Error("Push backend URL is not configured yet (set BACKEND_PUSH_URL in AI Studio Secrets).")
-    val token = runCatching {
-      authProvider().currentUser?.getIdToken(false)?.await()?.token
-    }.getOrNull()?.takeIf { it.isNotBlank() }
+    val token = idTokenProvider()?.takeIf { it.isNotBlank() }
       ?: return DiagnosticPingResult.Error("Sign in with Google first to test push notifications.")
 
     val payload = JSONObject().apply {
@@ -164,9 +241,7 @@ class OkHttpPushNotificationRelay(
 
   private suspend fun postPushJson(payload: JSONObject) {
     val url = endpointUrl ?: return
-    val token = runCatching {
-      authProvider().currentUser?.getIdToken(false)?.await()?.token
-    }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
+    val token = idTokenProvider()?.takeIf { it.isNotBlank() } ?: return
 
     executeRequest(url, token, payload).onFailure { err ->
       Log.w(TAG, "Push relay skipped: ${err.javaClass.simpleName}")

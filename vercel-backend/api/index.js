@@ -14,6 +14,7 @@ module.exports = async function handler(req, res) {
       notify: "/api/notify",
       turn: "/api/turn",
       deleteStory: "/api/delete-story",
+      cleanupMessages: "/api/cleanup-messages",
     },
     ...status,
   });

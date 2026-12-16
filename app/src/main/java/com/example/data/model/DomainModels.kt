@@ -2,6 +2,8 @@ package com.example.data.model
 
 import com.example.core.config.CatMood
 
+import com.example.core.config.MioCopy
+
 sealed interface UiState<out T> {
   data object Loading : UiState<Nothing>
   data class Success<T>(val data: T) : UiState<T>
@@ -9,11 +11,11 @@ sealed interface UiState<out T> {
 }
 
 enum class MessageStatus(val wire: String, val label: String) {
-  SENDING("sending", "Sending..."),
-  SENT("sent", "Sent"),
-  DELIVERED("delivered", "Delivered"),
-  READ("read", "Read"),
-  FAILED("failed", "Not sent");
+  SENDING("sending", MioCopy.STATUS_SENDING),
+  SENT("sent", MioCopy.STATUS_SENT),
+  DELIVERED("delivered", MioCopy.STATUS_DELIVERED),
+  READ("read", MioCopy.STATUS_READ),
+  FAILED("failed", MioCopy.STATUS_FAILED);
 
   companion object {
     fun fromWire(raw: String?): MessageStatus =
@@ -68,6 +70,7 @@ data class ReplyQuote(
 sealed interface MessageContent {
   data class Text(val body: String) : MessageContent
   data class Mood(val mood: CatMood, val caption: String) : MessageContent
+  data class Voice(val filePath: String, val durationMs: Long) : MessageContent
 }
 
 data class ChatMessage(
@@ -108,6 +111,9 @@ data class ChatThreadPreview(
   val lastMessageSenderUid: String,
   val lastMessageStatus: MessageStatus?,
   val lastMessageTimeMs: Long,
+  val partnerLastReadAtMs: Long = 0L,
+  val partnerLastDeliveredMessageId: String = "",
+  val partnerLastReadMessageId: String = "",
   val mipStatus: MipStatus,
   val mipSenderUid: String,
   val mipNoteDecrypted: String,
@@ -166,6 +172,14 @@ data class OwnerStoryGroup(
   val ownerAvatarUrl: String = "",
   val stories: List<StoryItem>,
 ) {
-  val latestStory: StoryItem get() = stories.last()
+  val latestStory: StoryItem? get() = stories.lastOrNull()
   val isOwn: Boolean get() = false
 }
+
+data class StoryViewRecord(
+  val viewerUid: String,
+  val viewerUsername: String,
+  val viewerDisplayName: String,
+  val viewerAvatarUrl: String = "",
+  val viewedAtMs: Long,
+)

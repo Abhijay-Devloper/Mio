@@ -62,18 +62,20 @@ fun OpeningIntroVideo(
   }
 
   fun releasePlayer() {
-    runCatching {
-      mediaPlayerRef.value?.let { player ->
+    val player = mediaPlayerRef.value
+    mediaPlayerRef.value = null
+    if (player != null) {
+      runCatching {
         if (player.isPlaying) {
           player.stop()
         }
-        player.reset()
-        player.release()
       }
+      runCatching { player.reset() }
+      runCatching { player.release() }
     }
-    mediaPlayerRef.value = null
-    runCatching { surfaceRef.value?.release() }
+    val surface = surfaceRef.value
     surfaceRef.value = null
+    runCatching { surface?.release() }
   }
 
   DisposableEffect(lifecycleOwner) {
@@ -179,21 +181,37 @@ fun OpeningIntroVideo(
                     false
                   }
                   player.setOnPreparedListener { preparedPlayer ->
-                    if (!completed && !isPaused) {
-                      preparedPlayer.start()
-                      hasStartedPlayback = true
+                    if (mediaPlayerRef.value !== preparedPlayer || completed) {
+                      runCatching { preparedPlayer.release() }
+                      return@setOnPreparedListener
+                    }
+                    if (!isPaused) {
+                      val started = runCatching { preparedPlayer.start() }.isSuccess
+                      if (started) {
+                        hasStartedPlayback = true
+                      } else {
+                        completeOnce()
+                      }
                     }
                   }
-                  player.setOnCompletionListener {
-                    completeOnce()
+                  player.setOnCompletionListener { mp ->
+                    if (mediaPlayerRef.value === mp) {
+                      completeOnce()
+                    }
                   }
-                  player.setOnErrorListener { _, _, _ ->
-                    completeOnce()
+                  player.setOnErrorListener { mp, _, _ ->
+                    if (mediaPlayerRef.value === mp) {
+                      releasePlayer()
+                      completeOnce()
+                    } else {
+                      runCatching { mp.release() }
+                    }
                     true
                   }
                   player.prepareAsync()
                 }
                 if (setupResult.isFailure) {
+                  releasePlayer()
                   completeOnce()
                 }
               }

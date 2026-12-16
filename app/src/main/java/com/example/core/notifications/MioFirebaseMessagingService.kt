@@ -4,25 +4,32 @@ import android.util.Log
 import com.example.R
 import com.example.core.calls.CallSessionHolder
 import com.example.core.config.CatMood
+import com.example.core.config.FirebaseAppGuard
 import com.example.core.config.MioConstants
+import com.example.core.crypto.EcdhAesCryptoService
+import com.example.data.local.MioDatabase
 import com.example.data.local.MioPreferences
+import com.example.data.model.CallSignalKind
 import com.example.data.model.CallStatus
 import com.example.data.model.CallTransport
 import com.example.data.model.CallType
 import com.example.data.model.IncomingCallInvite
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
+import com.example.data.model.IncomingCallSignalPush
+import com.example.data.remote.FirebaseChatRepository
+import com.example.data.remote.RtdbCallSignalingRepository
 import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Receives high-priority data-only FCM wake messages when Mio is closed, killed,
@@ -30,7 +37,10 @@ import kotlinx.coroutines.tasks.await
  */
 class MioFirebaseMessagingService : FirebaseMessagingService() {
 
-  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+    Log.w(TAG, "Background push task failed safely: ${throwable.javaClass.simpleName}")
+  }
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
 
   override fun onNewToken(token: String) {
     val cleanToken = token.trim().take(MAX_TOKEN_LENGTH)
@@ -40,10 +50,10 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
       runCatching {
         MioPreferences(appCtx).setPendingFcmToken(cleanToken)
       }
-      val uid = runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
+      val uid = FirebaseAppGuard.safeAuthOrNull(appCtx)?.currentUser?.uid
       if (!uid.isNullOrBlank()) {
         runCatching {
-          val db = FirebaseFirestore.getInstance(appCtx.getString(R.string.firestore_database_id))
+          val db = FirebaseAppGuard.safeFirestoreOrNull(appCtx) ?: return@runCatching
           db.collection("users").document(uid).update(
             mapOf(
               "fcmToken" to cleanToken,
@@ -77,6 +87,9 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
       "call_ended" -> {
         handleCallEndedPush(data)
       }
+      "call_signal" -> {
+        handleCallSignalPush(data)
+      }
       "new_message" -> {
         handleNewMessagePush(data)
       }
@@ -94,7 +107,8 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
     ) {
       return
     }
-    val currentUid = runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
+    val appCtx = applicationContext
+    val currentUid = FirebaseAppGuard.safeAuthOrNull(appCtx)?.currentUser?.uid
     if (!currentUid.isNullOrBlank() && currentUid == callerId) return
 
     val createdAtMs = data["createdAtMs"]?.toLongOrNull() ?: System.currentTimeMillis()
@@ -114,7 +128,6 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
       transport = if (data["transport"] == "firestore") CallTransport.FIRESTORE else CallTransport.RTDB,
     )
 
-    val appCtx = applicationContext
     val manager = CallSessionHolder.activeManager
     if (manager != null && manager.activeCall.value != null) {
       // Already in an active call
@@ -133,7 +146,24 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
       return
     }
 
-    MioNotificationHelper.showIncomingCallNotification(appCtx, invite)
+    val shown = MioNotificationHelper.showIncomingCallNotification(appCtx, invite)
+    if (shown && !currentUid.isNullOrBlank()) {
+      runCatching {
+        runBlocking(Dispatchers.IO) {
+          withTimeoutOrNull(CALL_RING_ACK_TIMEOUT_MS) {
+            val db = FirebaseAppGuard.safeFirestoreOrNull(appCtx) ?: return@withTimeoutOrNull
+            val repo = RtdbCallSignalingRepository(
+              firestoreProvider = { db },
+            )
+            repo.registerIncomingCallContext(invite.callId, invite.chatId, invite.transport)
+            repo.acknowledgeRinging(invite.callId, currentUid)
+          }
+        }
+      }.onFailure { err ->
+        Log.w(TAG, "Background call ring ack skipped: ${err.javaClass.simpleName}")
+      }
+      manager?.acknowledgeIncomingInviteRinging(invite, currentUid)
+    }
   }
 
   private fun handleCallEndedPush(data: Map<String, String>) {
@@ -145,6 +175,40 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
     }
   }
 
+  private fun handleCallSignalPush(data: Map<String, String>) {
+    val callId = data["callId"].orEmpty()
+    val chatId = data["chatId"].orEmpty()
+    val senderUid = data["senderUid"].orEmpty()
+    val signalKind = CallSignalKind.fromWire(data["signalKind"]) ?: return
+    if (
+      !MioConstants.SAFE_ID_REGEX.matches(callId) ||
+      !MioConstants.SAFE_ID_REGEX.matches(chatId) ||
+      !MioConstants.SAFE_ID_REGEX.matches(senderUid)
+    ) {
+      return
+    }
+    val currentUid = FirebaseAppGuard.safeAuthOrNull(applicationContext)?.currentUser?.uid
+    if (!currentUid.isNullOrBlank() && currentUid == senderUid) return
+
+    val push = IncomingCallSignalPush(
+      callId = callId,
+      sessionId = data["sessionId"].orEmpty().take(128),
+      chatId = chatId,
+      senderUid = senderUid,
+      signalKind = signalKind,
+      sdpType = data["sdpType"].orEmpty().take(16),
+      sdp = data["sdp"].orEmpty().take(4096),
+      sdpOmitted = data["sdpOmitted"] == "1",
+      sdpMid = data["sdpMid"].orEmpty().take(64),
+      sdpMLineIndex = data["sdpMLineIndex"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+      candidate = data["candidate"].orEmpty().take(2048),
+      callStatus = data["callStatus"]?.takeIf { it.isNotBlank() }?.let { CallStatus.fromWire(it) },
+      transport = if (data["transport"] == "firestore") CallTransport.FIRESTORE else CallTransport.RTDB,
+      seq = data["seq"]?.toLongOrNull() ?: 0L,
+    )
+    CallSessionHolder.activeManager?.onIncomingCallSignalPush(push)
+  }
+
   private fun handleNewMessagePush(data: Map<String, String>) {
     val chatId = data["chatId"].orEmpty()
     val senderUid = data["senderUid"].orEmpty()
@@ -154,13 +218,57 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
     ) {
       return
     }
-    val currentUid = runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
+    val appCtx = applicationContext
+    val currentUid = FirebaseAppGuard.safeAuthOrNull(appCtx)?.currentUser?.uid
     if (!currentUid.isNullOrBlank() && currentUid == senderUid) return
+
+    // Acknowledge delivery even while the app is killed/backgrounded (and even if notifications are muted),
+    // without touching RTDB presence so the user is never falsely marked Active.
+    if (!currentUid.isNullOrBlank()) {
+      runCatching {
+        runBlocking(Dispatchers.IO) {
+          withTimeoutOrNull(DELIVERY_ACK_TIMEOUT_MS) {
+            val db = FirebaseAppGuard.safeFirestoreOrNull(appCtx) ?: return@withTimeoutOrNull
+            val chatSnap = db.collection("chats").document(chatId).get().await()
+            if (!chatSnap.exists()) return@withTimeoutOrNull
+            val status = chatSnap.getString("status")
+            val blockedBy = (chatSnap.get("blockedBy") as? List<*>).orEmpty()
+            val participants = (chatSnap.get("participantUids") as? List<*>)
+              ?.filterIsInstance<String>()
+              .orEmpty()
+            if (status != "accepted" || blockedBy.isNotEmpty() || currentUid !in participants) {
+              return@withTimeoutOrNull
+            }
+            val pubKeys = (chatSnap.get("participantPublicKeys") as? Map<*, *>)
+              ?.entries
+              ?.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }
+              ?.toMap()
+              .orEmpty()
+            val partnerPublicKey = pubKeys[senderUid].orEmpty()
+            val prefs = MioPreferences(appCtx)
+            val chatRepo = FirebaseChatRepository(
+              db = db,
+              cryptoService = EcdhAesCryptoService(appCtx),
+              localMessageDao = MioDatabase.getInstance(appCtx).localMessageDao(),
+              settingsStore = prefs,
+              filesDir = appCtx.filesDir,
+            )
+            chatRepo.acknowledgeIncomingDelivery(
+              chatId = chatId,
+              myUid = currentUid,
+              partnerPublicKey = partnerPublicKey,
+            )
+          }
+        }
+      }.onFailure { err ->
+        Log.w(TAG, "Background delivery ack skipped: ${err.javaClass.simpleName}")
+      }
+    }
+
     if (ActiveChatTracker.shouldSuppressMessageNotification(chatId)) return
 
-    val appCtx = applicationContext
     val settings = runCatching {
-      kotlinx.coroutines.runBlocking { MioPreferences(appCtx).settings.first() }
+      runBlocking { MioPreferences(appCtx).settings.first() }
     }.getOrNull()
     if (settings != null && !settings.notificationsEnabled) {
       return
@@ -168,7 +276,9 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
 
     val senderName = data["senderName"].orEmpty().trim().take(60)
       .ifBlank { data["senderUsername"].orEmpty().trim().take(32) }
-    val isMood = data["messageKind"] == "mood"
+    val messageKind = data["messageKind"]
+    val isMood = messageKind == "mood"
+    val isVoice = messageKind == "voice"
     val moodLabel = data["moodId"]?.let { CatMood.fromId(it)?.label }
 
     MioNotificationHelper.showIncomingMessageNotification(
@@ -177,6 +287,7 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
       senderName = senderName,
       isMood = isMood,
       moodLabel = moodLabel,
+      isVoice = isVoice,
     )
   }
 
@@ -188,5 +299,7 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
   private companion object {
     const val TAG = "MioFcmService"
     const val MAX_TOKEN_LENGTH = 512
+    const val CALL_RING_ACK_TIMEOUT_MS = 5_000L
+    const val DELIVERY_ACK_TIMEOUT_MS = 8_000L
   }
 }

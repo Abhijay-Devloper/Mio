@@ -1,7 +1,6 @@
 package com.example.ui.settings
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -289,14 +288,10 @@ fun MomentViewerDialog(
   isReadOnly: Boolean = false,
   onDelete: (() -> Unit)? = null,
 ) {
-  val bitmap = remember(moment.localImagePath) {
-    if (moment.localImagePath.isNotBlank()) {
-      runCatching {
-        val file = File(moment.localImagePath)
-        if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
-      }.getOrNull()
-    } else null
-  }
+  val bitmap = com.example.ui.components.rememberSampledLocalBitmap(
+    filePath = moment.localImagePath,
+    maxEdgePx = 1600,
+  )
   val formattedDate = remember(moment.createdAtMs) {
     SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault()).format(Date(moment.createdAtMs))
   }

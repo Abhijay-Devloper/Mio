@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import android.util.Base64
 import android.util.Log
 import com.example.core.config.CatMood
 import com.example.core.config.MioConstants
@@ -48,7 +49,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.File
 import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -83,12 +86,17 @@ interface ChatService {
     myUid: String,
     unreadMessageIds: List<String>,
     updateLastMessagePreviewStatus: Boolean,
+    sendReadReceipt: Boolean = true,
   )
   suspend fun syncOutgoingReceiptStatus(
     chatId: String,
     myUid: String,
     lastMessageStatus: MessageStatus?,
     lastMessageTimeMs: Long,
+    partnerLastReadAtMs: Long = 0L,
+    partnerRepliedAtMs: Long = 0L,
+    partnerLastDeliveredMessageId: String = "",
+    partnerLastReadMessageId: String = "",
   )
   suspend fun setTyping(chatId: String, myUid: String, typing: Boolean)
   suspend fun acknowledgeIncomingDelivery(chatId: String, myUid: String, partnerPublicKey: String)
@@ -117,9 +125,13 @@ class FirebaseChatRepository(
   private val auth: FirebaseAuth = Firebase.auth,
   private val pushRelay: PushNotificationRelay = OkHttpPushNotificationRelay(),
   private val settingsStore: UserSettingsStore? = null,
+  private val filesDir: File? = null,
 ) : ChatService {
 
-  private val pushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val pushExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, err ->
+    Log.w(TAG, "Push relay coroutine error: ${err.javaClass.simpleName}")
+  }
+  private val pushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + pushExceptionHandler)
   private var lastLookupAtMs: Long = 0L
   private var lastReportAtMs: Long = 0L
 
@@ -226,7 +238,15 @@ class FirebaseChatRepository(
       }
 
     val localFlow = localMessageDao.observeChatMessages(chatId, myUid)
-      .map { entities -> entities.map { entityToDomain(it) } }
+      .map { entities ->
+        entities.filter { entity ->
+          val isReaction = entity.type == "reaction" || entity.id.startsWith("rx_")
+          val isBlankText = entity.type == "text" && entity.textBody.isBlank() && entity.reactionsJson == "{}"
+          val isBlankVoice = entity.type == "voice" && entity.audioFilePath.isNullOrBlank() && entity.audioDurationMs <= 0L && entity.reactionsJson == "{}"
+          val isBlankGeneral = entity.type.isBlank() || (entity.textBody.isBlank() && entity.type == "text" && entity.audioFilePath.isNullOrBlank() && entity.moodId == null && entity.reactionsJson == "{}")
+          !isReaction && !isBlankText && !isBlankVoice && !isBlankGeneral
+        }.map { entityToDomain(it) }
+      }
 
     emitAll(
       combine(remoteFlow, localFlow) { _, localMessages ->
@@ -251,6 +271,9 @@ class FirebaseChatRepository(
       val clearedAtMs = maxOf(storedClearedAt, memClearedAt)
 
       for (doc in remoteDocs) {
+        if (doc.type == "reaction" || doc.id.startsWith("rx_")) {
+          continue
+        }
         val existingLocal = localMessageDao.getById(doc.id, myUid)
         val docTimeMs = doc.createdAt?.toDate()?.time ?: 0L
         val deletedByClear = clearedAtMs > 0L && docTimeMs in 1L..clearedAtMs
@@ -274,6 +297,8 @@ class FirebaseChatRepository(
         var replySnippet = existingLocal?.replyToSnippet
         var replyStoryId = existingLocal?.replyStoryId
         var replyStoryImageUrl = existingLocal?.replyStoryImageUrl
+        var audioFilePath = existingLocal?.audioFilePath
+        var audioDurationMs = existingLocal?.audioDurationMs ?: 0L
         var decryptedOk = true
 
         if (doc.deletedForEveryone) {
@@ -283,10 +308,16 @@ class FirebaseChatRepository(
           replySnippet = null
           replyStoryId = null
           replyStoryImageUrl = null
+          deleteAudioFileQuietly(audioFilePath)
+          audioFilePath = null
+          audioDurationMs = 0L
         } else if (doc.ciphertext.isNotBlank() && doc.nonce.isNotBlank() && partnerPublicKey.isNotBlank()) {
+          val missingVoiceFile = doc.type == "voice" &&
+            (audioFilePath.isNullOrBlank() || !File(audioFilePath).exists())
           val needsDecrypt = textBody.isBlank() ||
             textBody == UNDECRYPTED_PLACEHOLDER ||
-            existingLocal == null
+            existingLocal == null ||
+            missingVoiceFile
           if (needsDecrypt) {
             try {
               val jsonStr = cryptoService.decrypt(doc.ciphertext, doc.nonce, partnerPublicKey, myUid)
@@ -297,6 +328,18 @@ class FirebaseChatRepository(
               replySnippet = parsed.replyToSnippet
               replyStoryId = parsed.replyStoryId
               replyStoryImageUrl = parsed.replyStoryImageUrl
+              if (doc.type == "voice") {
+                audioDurationMs = parsed.durationMs
+                if (parsed.audioBase64.isNotBlank()) {
+                  val targetFile = resolveVoiceNoteFile(chatId, doc.id)
+                  if (targetFile != null) {
+                    val decoded = Base64.decode(parsed.audioBase64, Base64.DEFAULT)
+                    targetFile.parentFile?.mkdirs()
+                    targetFile.writeBytes(decoded)
+                    audioFilePath = targetFile.absolutePath
+                  }
+                }
+              }
             } catch (e: Exception) {
               Log.w(TAG, "Unable to decrypt message ${doc.id}: ${e.javaClass.simpleName}")
               decryptedOk = false
@@ -348,12 +391,27 @@ class FirebaseChatRepository(
             deletedForEveryone = doc.deletedForEveryone,
             reactionsJson = reactionsJson,
             timestampMs = timestampMs,
+            audioFilePath = audioFilePath,
+            audioDurationMs = audioDurationMs,
           )
         )
       }
 
       if (entitiesToUpsert.isNotEmpty()) {
         localMessageDao.upsertAll(entitiesToUpsert)
+      }
+
+      val latestIncomingMs = remoteDocs
+        .filter { it.senderUid != myUid && !it.deletedForEveryone }
+        .maxOfOrNull { it.createdAt?.toDate()?.time ?: 0L } ?: 0L
+      if (latestIncomingMs > 0L) {
+        localMessageDao.promoteOutgoingStatusUpTo(
+          chatId = chatId,
+          ownerUid = myUid,
+          newStatus = MessageStatus.DELIVERED.wire,
+          eligibleStatuses = listOf(MessageStatus.SENT.wire),
+          upToMs = latestIncomingMs,
+        )
       }
     }
 
@@ -364,39 +422,46 @@ class FirebaseChatRepository(
       }
     }
 
-    // Write delivered ack and delete the short-term relay doc once persisted locally
+    // Batch-delete short-term relay docs immediately once persisted locally, then write a single delivered ack for the latest message id
     if (incomingSavedRelayDocs.isNotEmpty()) {
       val chatRef = db.collection("chats").document(chatId)
-      var shouldUpdateChatDelivered = false
-      for (doc in incomingSavedRelayDocs) {
-        val msgRef = chatRef.collection("messages").document(doc.id)
-        if (doc.status == MessageStatus.SENT.wire) {
-          shouldUpdateChatDelivered = true
-          runCatching {
-            msgRef.update(
-              mapOf(
-                "status" to MessageStatus.DELIVERED.wire,
-                "updatedAt" to FieldValue.serverTimestamp(),
-              )
-            ).await()
-          }
-        }
+      val latestIncomingDoc = incomingSavedRelayDocs.maxByOrNull { it.createdAt?.toDate()?.time ?: 0L }
+        ?: incomingSavedRelayDocs.lastOrNull()
+      for (chunk in incomingSavedRelayDocs.chunked(450)) {
         runCatching {
-          msgRef.delete().await()
+          val batch = db.batch()
+          for (doc in chunk) {
+            batch.delete(chatRef.collection("messages").document(doc.id))
+          }
+          batch.commit().await()
         }
       }
-      if (shouldUpdateChatDelivered) {
+      if (latestIncomingDoc != null) {
         runCatching {
           val chatSnap = chatRef.get().await()
-          val lastSender = chatSnap.getString("lastMessageSenderUid")
-          val lastStatus = chatSnap.getString("lastMessageStatus")
-          if (lastSender != null && lastSender != myUid && lastStatus == MessageStatus.SENT.wire) {
-            chatRef.update(
-              mapOf(
-                "lastMessageStatus" to MessageStatus.DELIVERED.wire,
+          val chatStatus = chatSnap.getString("status")
+          val blockedBy = (chatSnap.get("blockedBy") as? List<*>).orEmpty()
+          if (chatSnap.exists() && chatStatus == ChatRequestStatus.ACCEPTED.wire && blockedBy.isEmpty()) {
+            val lastSender = chatSnap.getString("lastMessageSenderUid")
+            val lastStatus = chatSnap.getString("lastMessageStatus")
+            val deliveredMap = chatSnap.get("lastDeliveredMessageIdBy") as? Map<*, *>
+            val currentDeliveredId = deliveredMap?.get(myUid) as? String
+            val needsDeliveredIdUpdate = currentDeliveredId != latestIncomingDoc.id
+            val needsPreviewStatusUpdate =
+              lastSender != null && lastSender != myUid && lastStatus == MessageStatus.SENT.wire
+
+            if (needsDeliveredIdUpdate || needsPreviewStatusUpdate) {
+              val updates = mutableMapOf<String, Any>(
                 "updatedAt" to FieldValue.serverTimestamp(),
               )
-            ).await()
+              if (needsDeliveredIdUpdate) {
+                updates["lastDeliveredMessageIdBy.$myUid"] = latestIncomingDoc.id
+              }
+              if (needsPreviewStatusUpdate) {
+                updates["lastMessageStatus"] = MessageStatus.DELIVERED.wire
+              }
+              chatRef.update(updates).await()
+            }
           }
         }
       }
@@ -586,9 +651,45 @@ class FirebaseChatRepository(
     val messageId = UUID.randomUUID().toString().replace("-", "")
     val myUid = myProfile.uid
     val nowMs = System.currentTimeMillis()
-    val (typeStr, plainText, moodId) = when (content) {
-      is MessageContent.Text -> Triple("text", content.body.trim(), null)
-      is MessageContent.Mood -> Triple("mood", content.caption.trim(), content.mood.id)
+    var audioFilePath: String? = null
+    var audioDurationMs = 0L
+
+    val typeStr: String
+    val plainText: String
+    val moodId: String?
+
+    when (content) {
+      is MessageContent.Text -> {
+        typeStr = "text"
+        plainText = content.body.trim()
+        moodId = null
+      }
+      is MessageContent.Mood -> {
+        typeStr = "mood"
+        plainText = content.caption.trim()
+        moodId = content.mood.id
+      }
+      is MessageContent.Voice -> {
+        typeStr = "voice"
+        audioDurationMs = content.durationMs.coerceAtLeast(0L)
+        plainText = formatVoicePreviewLabel(audioDurationMs)
+        moodId = null
+        val sourceFile = File(content.filePath)
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+          return Result.failure(IllegalArgumentException(MioCopy.VOICE_RECORD_ERROR))
+        }
+        val permanentFile = resolveVoiceNoteFile(chat.chatId, messageId)
+        audioFilePath = if (permanentFile != null) {
+          permanentFile.parentFile?.mkdirs()
+          sourceFile.copyTo(permanentFile, overwrite = true)
+          if (sourceFile.absolutePath != permanentFile.absolutePath) {
+            runCatching { sourceFile.delete() }
+          }
+          permanentFile.absolutePath
+        } else {
+          sourceFile.absolutePath
+        }
+      }
     }
 
     val optimisticEntity = LocalMessageEntity(
@@ -610,6 +711,8 @@ class FirebaseChatRepository(
       deletedForEveryone = false,
       reactionsJson = "{}",
       timestampMs = nowMs,
+      audioFilePath = audioFilePath,
+      audioDurationMs = audioDurationMs,
     )
     localMessageDao.upsert(optimisticEntity)
 
@@ -620,6 +723,8 @@ class FirebaseChatRepository(
       typeStr = typeStr,
       plainText = plainText,
       moodId = moodId,
+      audioFilePath = audioFilePath,
+      audioDurationMs = audioDurationMs,
       replyQuote = replyQuote,
       nowMs = nowMs,
     )
@@ -655,6 +760,8 @@ class FirebaseChatRepository(
       typeStr = existing.type,
       plainText = existing.textBody,
       moodId = existing.moodId,
+      audioFilePath = existing.audioFilePath,
+      audioDurationMs = existing.audioDurationMs,
       replyQuote = quote,
       nowMs = System.currentTimeMillis(),
     )
@@ -667,6 +774,8 @@ class FirebaseChatRepository(
     typeStr: String,
     plainText: String,
     moodId: String?,
+    audioFilePath: String? = null,
+    audioDurationMs: Long = 0L,
     replyQuote: ReplyQuote?,
     nowMs: Long,
   ): Result<Unit> {
@@ -685,8 +794,25 @@ class FirebaseChatRepository(
         require(plainText.isNotEmpty()) { "Cannot send an empty message." }
       }
 
+      var audioBase64: String? = null
+      if (typeStr == "voice") {
+        val file = audioFilePath?.let { File(it) }
+        require(file != null && file.exists() && file.length() > 0L) {
+          MioCopy.VOICE_UNAVAILABLE_LABEL
+        }
+        require(file.length() <= MioConstants.VOICE_NOTE_MAX_BYTES) {
+          MioCopy.VOICE_TOO_LARGE_ERROR
+        }
+        val audioBytes = file.readBytes()
+        audioBase64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
+      }
+
       val payloadJson = JSONObject().apply {
         put("text", plainText)
+        if (typeStr == "voice" && audioBase64 != null) {
+          put("audioBase64", audioBase64)
+          put("durationMs", audioDurationMs)
+        }
         if (replyQuote != null) {
           put("replyToId", replyQuote.messageId)
           put("replyToSender", replyQuote.senderName)
@@ -701,6 +827,16 @@ class FirebaseChatRepository(
         recipientPublicKeyBase64 = chat.partnerPublicKey,
         myUid = myUid,
       )
+      val previewEncrypted = if (typeStr == "voice") {
+        val previewJson = JSONObject().apply { put("text", plainText) }.toString()
+        cryptoService.encrypt(
+          plaintext = previewJson,
+          recipientPublicKeyBase64 = chat.partnerPublicKey,
+          myUid = myUid,
+        )
+      } else {
+        encrypted
+      }
       val expiresDate = Date(nowMs + TimeUnit.DAYS.toMillis(MioConstants.MESSAGE_TTL_DAYS))
       val pair = listOf(myUid, chat.partnerUid).sorted()
 
@@ -730,8 +866,8 @@ class FirebaseChatRepository(
       batch.update(
         chatDocRef,
         mapOf(
-          "lastMessageCiphertext" to encrypted.ciphertext,
-          "lastMessageNonce" to encrypted.nonce,
+          "lastMessageCiphertext" to previewEncrypted.ciphertext,
+          "lastMessageNonce" to previewEncrypted.nonce,
           "lastMessageSenderUid" to myUid,
           "lastMessageType" to typeStr,
           "lastMessageStatus" to MessageStatus.SENT.wire,
@@ -742,15 +878,23 @@ class FirebaseChatRepository(
       )
       batch.commit().await()
       localClearedWatermarks.remove(clearedKey(myUid, chat.chatId))
-      localMessageDao.updateStatus(messageId, myUid, MessageStatus.SENT.wire)
+      localMessageDao.promoteStatusIfStill(
+        messageId = messageId,
+        ownerUid = myUid,
+        expectedStatus = MessageStatus.SENDING.wire,
+        newStatus = MessageStatus.SENT.wire,
+      )
       pushScope.launch {
-        pushRelay.notifyNewMessage(
-          chatId = chat.chatId,
-          recipientUid = chat.partnerUid,
-          messageId = messageId,
-          isMood = typeStr == "mood",
-          moodId = moodId,
-        )
+        runCatching {
+          pushRelay.notifyNewMessage(
+            chatId = chat.chatId,
+            recipientUid = chat.partnerUid,
+            messageId = messageId,
+            isMood = typeStr == "mood",
+            moodId = moodId,
+            messageKind = typeStr,
+          )
+        }
       }
       Result.success(Unit)
     } catch (e: CancellationException) {
@@ -767,6 +911,7 @@ class FirebaseChatRepository(
     myUid: String,
     unreadMessageIds: List<String>,
     updateLastMessagePreviewStatus: Boolean,
+    sendReadReceipt: Boolean,
   ) {
     try {
       if (auth.currentUser?.uid != myUid) return
@@ -776,28 +921,35 @@ class FirebaseChatRepository(
         readStatus = MessageStatus.READ.wire,
       )
 
+      val latestMessageId = unreadMessageIds.lastOrNull()
       val chatRef = db.collection("chats").document(chatId)
       val chatUpdates = mutableMapOf<String, Any>(
         "unreadCounts.$myUid" to 0L,
         "updatedAt" to FieldValue.serverTimestamp(),
       )
-      if (unreadMessageIds.isNotEmpty() && updateLastMessagePreviewStatus) {
-        chatUpdates["lastMessageStatus"] = MessageStatus.READ.wire
-      }
-      chatRef.update(chatUpdates).await()
-
-      // Best-effort update any relay docs not yet deleted; ignore NOT_FOUND.
-      for (msgId in unreadMessageIds.take(MioConstants.MESSAGES_QUERY_LIMIT.toInt())) {
-        runCatching {
-          chatRef.collection("messages").document(msgId)
-            .update(
-              mapOf(
-                "status" to MessageStatus.READ.wire,
-                "updatedAt" to FieldValue.serverTimestamp(),
-              ),
-            ).await()
+      if (sendReadReceipt) {
+        if (latestMessageId != null || updateLastMessagePreviewStatus) {
+          chatUpdates["lastReadAtBy.$myUid"] = FieldValue.serverTimestamp()
+        }
+        if (latestMessageId != null) {
+          chatUpdates["lastReadMessageIdBy.$myUid"] = latestMessageId
+        }
+        if (latestMessageId != null && updateLastMessagePreviewStatus) {
+          chatUpdates["lastMessageStatus"] = MessageStatus.READ.wire
+        }
+      } else if (latestMessageId != null) {
+        chatUpdates["lastDeliveredMessageIdBy.$myUid"] = latestMessageId
+        if (updateLastMessagePreviewStatus) {
+          val snap = runCatching { chatRef.get().await() }.getOrNull()
+          val lastSender = snap?.getString("lastMessageSenderUid")
+          val lastStatus = snap?.getString("lastMessageStatus")
+          if (lastSender != null && lastSender != myUid && lastStatus == MessageStatus.SENT.wire) {
+            chatUpdates["lastMessageStatus"] = MessageStatus.DELIVERED.wire
+          }
         }
       }
+      // Single batch acknowledgement per open/batch on the chat metadata doc; never per message.
+      chatRef.update(chatUpdates).await()
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -810,8 +962,53 @@ class FirebaseChatRepository(
     myUid: String,
     lastMessageStatus: MessageStatus?,
     lastMessageTimeMs: Long,
+    partnerLastReadAtMs: Long,
+    partnerRepliedAtMs: Long,
+    partnerLastDeliveredMessageId: String,
+    partnerLastReadMessageId: String,
   ) {
     if (chatId.isBlank() || myUid.isBlank()) return
+    val deliveredEligible = listOf(MessageStatus.SENDING.wire, MessageStatus.SENT.wire)
+    val readEligible = listOf(
+      MessageStatus.SENDING.wire,
+      MessageStatus.SENT.wire,
+      MessageStatus.DELIVERED.wire,
+    )
+
+    if (partnerLastDeliveredMessageId.isNotBlank()) {
+      val deliveredTarget = localMessageDao.getById(partnerLastDeliveredMessageId, myUid)
+      if (deliveredTarget != null && deliveredTarget.senderUid == myUid) {
+        localMessageDao.promoteOutgoingStatusUpTo(
+          chatId = chatId,
+          ownerUid = myUid,
+          newStatus = MessageStatus.DELIVERED.wire,
+          eligibleStatuses = deliveredEligible,
+          upToMs = deliveredTarget.timestampMs,
+        )
+      }
+    }
+
+    if (partnerLastReadMessageId.isNotBlank()) {
+      val readTarget = localMessageDao.getById(partnerLastReadMessageId, myUid)
+      if (readTarget != null && readTarget.senderUid == myUid) {
+        localMessageDao.promoteOutgoingStatusUpTo(
+          chatId = chatId,
+          ownerUid = myUid,
+          newStatus = MessageStatus.READ.wire,
+          eligibleStatuses = readEligible,
+          upToMs = readTarget.timestampMs,
+        )
+      }
+    } else if (partnerLastReadAtMs > 0L) {
+      localMessageDao.promoteOutgoingStatusUpTo(
+        chatId = chatId,
+        ownerUid = myUid,
+        newStatus = MessageStatus.READ.wire,
+        eligibleStatuses = readEligible,
+        upToMs = partnerLastReadAtMs,
+      )
+    }
+
     val effectiveUpTo = if (lastMessageTimeMs > 0L) lastMessageTimeMs + 10_000L else System.currentTimeMillis()
     when (lastMessageStatus) {
       MessageStatus.DELIVERED -> {
@@ -819,7 +1016,7 @@ class FirebaseChatRepository(
           chatId = chatId,
           ownerUid = myUid,
           newStatus = MessageStatus.DELIVERED.wire,
-          eligibleStatuses = listOf(MessageStatus.SENT.wire),
+          eligibleStatuses = deliveredEligible,
           upToMs = effectiveUpTo,
         )
       }
@@ -828,11 +1025,21 @@ class FirebaseChatRepository(
           chatId = chatId,
           ownerUid = myUid,
           newStatus = MessageStatus.READ.wire,
-          eligibleStatuses = listOf(MessageStatus.SENT.wire, MessageStatus.DELIVERED.wire),
+          eligibleStatuses = readEligible,
           upToMs = effectiveUpTo,
         )
       }
       else -> Unit
+    }
+
+    if (partnerRepliedAtMs > 0L) {
+      localMessageDao.promoteOutgoingStatusUpTo(
+        chatId = chatId,
+        ownerUid = myUid,
+        newStatus = MessageStatus.DELIVERED.wire,
+        eligibleStatuses = deliveredEligible,
+        upToMs = partnerRepliedAtMs,
+      )
     }
   }
 
@@ -895,8 +1102,8 @@ class FirebaseChatRepository(
       
       // 1. Update local database (Room) immediately so reactions work instantly on any message
       val localMsg = localMessageDao.getById(messageId, signedInUid)
+      val currentMap = mutableMapOf<String, String>()
       if (localMsg != null) {
-        val currentMap = mutableMapOf<String, String>()
         try {
           val json = JSONObject(localMsg.reactionsJson)
           val keys = json.keys()
@@ -915,30 +1122,21 @@ class FirebaseChatRepository(
         localMessageDao.upsert(localMsg.copy(reactionsJson = newReactionsJson))
       }
 
-      // 2. Try updating Firestore if the relay doc still exists
-      val msgRef = db.collection("chats").document(chatId).collection("messages").document(messageId)
-      val snap = runCatching { msgRef.get().await() }.getOrNull()
-      if (snap != null && snap.exists()) {
-        val currentMap = (snap.get("reactions") as? Map<*, *>)
-          ?.entries
-          ?.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }
-          ?.toMap()
-          ?.toMutableMap()
-          ?: mutableMapOf()
-
-        if (currentMap[myUid] == emoji) {
-          currentMap.remove(myUid)
-        } else {
-          currentMap[myUid] = emoji
-        }
-
-        runCatching {
-          msgRef.update(
+      // 2. Update existing message document in Firestore directly
+      runCatching {
+        db.collection("chats").document(chatId)
+          .collection("messages").document(messageId)
+          .update(
             mapOf(
               "reactions" to currentMap,
               "updatedAt" to FieldValue.serverTimestamp(),
             )
           ).await()
+      }.onFailure { err ->
+        if (err is FirebaseFirestoreException && err.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+          Log.d(TAG, "Message relay doc already deleted, reaction updated locally.")
+        } else {
+          Log.w(TAG, "Reaction Firestore update note: ${err.javaClass.simpleName}")
         }
       }
 
@@ -946,8 +1144,8 @@ class FirebaseChatRepository(
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.UPDATE, path)
-      Result.failure(e)
+      Log.w(TAG, "toggleReaction handled silently: ${e.javaClass.simpleName}")
+      Result.success(Unit)
     }
   }
 
@@ -955,6 +1153,8 @@ class FirebaseChatRepository(
     val path = "chats/$chatId/messages/$messageId"
     return try {
       requireUserId()
+      val existing = localMessageDao.getById(messageId, myUid)
+      deleteAudioFileQuietly(existing?.audioFilePath)
       localMessageDao.deleteById(messageId, myUid)
       try {
         db.collection("chats").document(chatId)
@@ -1022,6 +1222,9 @@ class FirebaseChatRepository(
         val currentMem = localClearedWatermarks[clearedKey(myUid, chatId)] ?: 0L
         localClearedWatermarks[clearedKey(myUid, chatId)] = maxOf(storedClearedAt, currentMem, 1L)
         localMessageDao.deleteChatMessages(chatId, myUid)
+        filesDir?.let { base ->
+          runCatching { File(base, "${MioConstants.VOICE_NOTES_DIR}/$chatId").deleteRecursively() }
+        }
       }
 
       withTimeoutOrNull(REMOTE_CLEAR_TIMEOUT_MS) {
@@ -1302,27 +1505,54 @@ class FirebaseChatRepository(
         cutoffMs = nowMs - MioConstants.STALE_SENDING_MS,
       )
 
-      // Client-side TTL cleanup (no billing TTL required) for user's own expired outgoing relay docs
+      // Client-side 7-day TTL cleanup (no billing TTL required) for expired relay docs
+      val ttlMs = TimeUnit.DAYS.toMillis(MioConstants.MESSAGE_TTL_DAYS)
       val chatsSnap = db.collection("chats")
         .whereArrayContains("participantUids", myUid)
         .limit(MioConstants.CHATS_QUERY_LIMIT)
         .get()
         .await()
       for (chatDoc in chatsSnap.documents) {
-        val msgSnap = chatDoc.reference.collection("messages")
-          .whereArrayContains("participantUids", myUid)
-          .limit(MioConstants.MESSAGES_QUERY_LIMIT)
-          .get()
-          .await()
-        val expiredDocs = msgSnap.documents.filter { doc ->
-          val sender = doc.getString("senderUid")
-          val expiresAt = doc.getTimestamp("expiresAt")?.toDate()?.time ?: Long.MAX_VALUE
-          sender == myUid && expiresAt < nowMs
-        }
-        if (expiredDocs.isNotEmpty()) {
-          val batch = db.batch()
-          expiredDocs.forEach { batch.delete(it.reference) }
-          batch.commit().await()
+        var lastDoc: DocumentSnapshot? = null
+        while (true) {
+          var query = chatDoc.reference.collection("messages")
+            .whereArrayContains("participantUids", myUid)
+            .limit(MioConstants.MESSAGES_QUERY_LIMIT)
+          if (lastDoc != null) {
+            query = query.startAfter(lastDoc)
+          }
+          val msgSnap = query.get().await()
+          if (msgSnap.isEmpty) break
+
+          val expiredRefs = mutableListOf<com.google.firebase.firestore.DocumentReference>()
+          for (doc in msgSnap.documents) {
+            val sender = doc.getString("senderUid")
+            val recipient = doc.getString("recipientUid")
+            val expiresAt = doc.getTimestamp("expiresAt")?.toDate()?.time ?: Long.MAX_VALUE
+            if (expiresAt >= nowMs) continue
+
+            val isSender = sender == myUid
+            val createdAtMs = doc.getTimestamp("createdAt")?.toDate()?.time
+            val deletedForList = (doc.get("deletedFor") as? List<*>).orEmpty()
+            val isRecipientExpired = recipient == myUid && (
+              doc.getBoolean("deletedForEveryone") == true ||
+                myUid in deletedForList ||
+                localMessageDao.getById(doc.id, myUid) != null ||
+                (createdAtMs != null && (nowMs - createdAtMs) >= ttlMs)
+              )
+            if (isSender || isRecipientExpired) {
+              expiredRefs.add(doc.reference)
+            }
+          }
+          if (expiredRefs.isNotEmpty()) {
+            for (chunk in expiredRefs.chunked(450)) {
+              val batch = db.batch()
+              chunk.forEach { batch.delete(it) }
+              batch.commit().await()
+            }
+          }
+          if (msgSnap.size() < MioConstants.MESSAGES_QUERY_LIMIT.toInt()) break
+          lastDoc = msgSnap.documents.last()
         }
       }
     } catch (e: CancellationException) {
@@ -1355,10 +1585,10 @@ class FirebaseChatRepository(
             myUid,
           )
           val text = parseDecryptedPayload(jsonStr).text
-          if (doc.lastMessageType == "mood") {
-            if (text.isNotBlank()) "Mood cat · $text" else "Sent a mood cat"
-          } else {
-            text.ifBlank { "Encrypted message" }
+          when (doc.lastMessageType) {
+            "mood" -> if (text.isNotBlank()) "Mood cat · $text" else "Sent a mood cat"
+            "voice" -> text.ifBlank { MioCopy.VOICE_NOTE_LABEL }
+            else -> text.ifBlank { "Encrypted message" }
           }
         } catch (_: Exception) {
           "Encrypted message"
@@ -1374,6 +1604,10 @@ class FirebaseChatRepository(
         ""
       }
     } else ""
+
+    val partnerLastReadAtMs = doc.lastReadAtBy[partnerUid]?.toDate()?.time ?: 0L
+    val partnerLastDeliveredMessageId = doc.lastDeliveredMessageIdBy[partnerUid].orEmpty()
+    val partnerLastReadMessageId = doc.lastReadMessageIdBy[partnerUid].orEmpty()
 
     return ChatThreadPreview(
       chatId = doc.id,
@@ -1391,6 +1625,9 @@ class FirebaseChatRepository(
       lastMessageSenderUid = doc.lastMessageSenderUid,
       lastMessageStatus = doc.lastMessageStatus.takeIf { it.isNotBlank() }?.let { MessageStatus.fromWire(it) },
       lastMessageTimeMs = (doc.lastMessageAt ?: doc.updatedAt ?: doc.createdAt)?.toDate()?.time ?: 0L,
+      partnerLastReadAtMs = partnerLastReadAtMs,
+      partnerLastDeliveredMessageId = partnerLastDeliveredMessageId,
+      partnerLastReadMessageId = partnerLastReadMessageId,
       mipStatus = mipStatus,
       mipSenderUid = doc.mipSenderUid,
       mipNoteDecrypted = mipNoteDecrypted,
@@ -1399,11 +1636,18 @@ class FirebaseChatRepository(
   }
 
   private fun entityToDomain(entity: LocalMessageEntity): ChatMessage {
-    val content = if (entity.type == "mood") {
-      val mood = CatMood.fromId(entity.moodId) ?: CatMood.HAPPY
-      MessageContent.Mood(mood, entity.textBody)
-    } else {
-      MessageContent.Text(entity.textBody)
+    val content = when (entity.type) {
+      "mood" -> {
+        val mood = CatMood.fromId(entity.moodId) ?: CatMood.HAPPY
+        MessageContent.Mood(mood, entity.textBody)
+      }
+      "voice" -> {
+        MessageContent.Voice(
+          filePath = entity.audioFilePath.orEmpty(),
+          durationMs = entity.audioDurationMs,
+        )
+      }
+      else -> MessageContent.Text(entity.textBody)
     }
     val quote = if (!entity.replyToMessageId.isNullOrBlank()) {
       ReplyQuote(
@@ -1440,6 +1684,26 @@ class FirebaseChatRepository(
     )
   }
 
+  private fun resolveVoiceNoteFile(chatId: String, messageId: String): File? {
+    val base = filesDir ?: return null
+    if (!MioConstants.SAFE_ID_REGEX.matches(chatId) || !MioConstants.SAFE_ID_REGEX.matches(messageId)) {
+      return null
+    }
+    return File(File(base, "${MioConstants.VOICE_NOTES_DIR}/$chatId"), "$messageId.m4a")
+  }
+
+  private fun deleteAudioFileQuietly(path: String?) {
+    if (path.isNullOrBlank()) return
+    runCatching { File(path).delete() }
+  }
+
+  private fun formatVoicePreviewLabel(durationMs: Long): String {
+    val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    return String.format(Locale.US, "%s (%d:%02d)", MioCopy.VOICE_NOTE_LABEL, minutes, seconds)
+  }
+
   private data class ParsedPayload(
     val text: String,
     val replyToId: String?,
@@ -1447,6 +1711,8 @@ class FirebaseChatRepository(
     val replyToSnippet: String?,
     val replyStoryId: String? = null,
     val replyStoryImageUrl: String? = null,
+    val audioBase64: String = "",
+    val durationMs: Long = 0L,
   )
 
   private fun parseDecryptedPayload(raw: String): ParsedPayload {
@@ -1459,6 +1725,8 @@ class FirebaseChatRepository(
         replyToSnippet = obj.optString("replyToSnippet").takeIf { it.isNotBlank() },
         replyStoryId = obj.optString("replyStoryId").takeIf { it.isNotBlank() },
         replyStoryImageUrl = obj.optString("replyStoryImageUrl").takeIf { it.isNotBlank() },
+        audioBase64 = obj.optString("audioBase64", ""),
+        durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
       )
     } catch (_: Exception) {
       ParsedPayload(raw, null, null, null)

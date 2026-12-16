@@ -104,6 +104,7 @@ fun ActiveCallScreen(
   callState: ActiveCallUiState,
   onToggleMic: () -> Unit,
   onToggleCamera: () -> Unit,
+  onUpgradeToVideo: () -> Unit,
   onFlipCamera: () -> Unit,
   onSelectAudioRoute: (CallAudioRoute) -> Unit,
   onMinimize: () -> Unit,
@@ -132,12 +133,13 @@ fun ActiveCallScreen(
 
   val statusLabel = when {
     callState.status == CallStatus.CONNECTED && callState.isReconnecting -> MioCopy.CALL_STATUS_RECONNECTING
-    callState.status == CallStatus.CONNECTING -> MioCopy.CALL_STATUS_CONNECTING
+    callState.status == CallStatus.CONNECTING -> if (callState.isOutgoing) MioCopy.CALL_STATUS_CALLING else MioCopy.CALL_STATUS_CONNECTING
     callState.status == CallStatus.RINGING -> if (callState.isOutgoing) MioCopy.CALL_STATUS_RINGING else MioCopy.CALL_STATUS_CONNECTING
-    callState.status == CallStatus.CONNECTED -> when (callState.connectionMode) {
-      CallConnectionMode.RELAY -> MioCopy.CALL_STATUS_CONNECTED_RELAY
-      CallConnectionMode.P2P -> MioCopy.CALL_STATUS_CONNECTED_P2P
-      CallConnectionMode.UNKNOWN -> MioCopy.CALL_STATUS_CONNECTED
+    callState.status == CallStatus.CONNECTED -> when {
+      callState.type == CallType.VIDEO && callState.isCameraEnabled -> "Camera on"
+      callState.connectionMode == CallConnectionMode.RELAY -> MioCopy.CALL_STATUS_CONNECTED_RELAY
+      callState.connectionMode == CallConnectionMode.P2P -> MioCopy.CALL_STATUS_CONNECTED_P2P
+      else -> MioCopy.CALL_STATUS_CONNECTED
     }
     callState.status == CallStatus.ENDED -> MioCopy.CALL_STATUS_ENDED
     callState.status == CallStatus.DECLINED -> MioCopy.CALL_STATUS_DECLINED
@@ -179,7 +181,7 @@ fun ActiveCallScreen(
       mutableFloatStateOf(topMarginPx)
     }
 
-    if (isVideoCall && callState.remoteVideoTrack != null && eglCtx != null) {
+    if (isVideoCall && callState.isRemoteCameraEnabled && callState.remoteVideoTrack != null && eglCtx != null) {
       WebRtcVideoSurface(
         videoTrack = callState.remoteVideoTrack,
         eglContext = eglCtx,
@@ -191,6 +193,7 @@ fun ActiveCallScreen(
       VoiceOrWaitingBackdrop(
         peerName = callState.peerName,
         peerUsername = callState.peerUsername,
+        peerAvatarUrl = callState.peerAvatarUrl,
         statusLabel = statusLabel,
         isConnected = callState.status == CallStatus.CONNECTED,
         elapsedSec = elapsedSec,
@@ -362,6 +365,34 @@ fun ActiveCallScreen(
           horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm),
           verticalAlignment = Alignment.CenterVertically,
         ) {
+          // 1. Video call's camera button (always available, upgrades to video call if on audio call)
+          CallControlCircleButton(
+            icon = if (isVideoCall && callState.isCameraEnabled) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
+            contentDescription = if (!isVideoCall) "Upgrade to video call" else if (callState.isCameraEnabled) "Turn camera off" else "Turn camera on",
+            active = isVideoCall && callState.isCameraEnabled,
+            onClick = {
+              if (!isVideoCall) {
+                onUpgradeToVideo()
+              } else {
+                onToggleCamera()
+              }
+            },
+            tag = "call_camera_toggle_button",
+          )
+
+          // 2. Camera switch button (appears ONLY when a video call is active AND camera is enabled)
+          if (isVideoCall && callState.isCameraEnabled) {
+            CallControlCircleButton(
+              icon = Icons.Outlined.FlipCameraAndroid,
+              contentDescription = "Switch camera",
+              active = false,
+              enabled = true,
+              onClick = onFlipCamera,
+              tag = "call_flip_camera_button",
+            )
+          }
+
+          // 3. Mute button
           CallControlCircleButton(
             icon = if (callState.isMicMuted) Icons.Outlined.MicOff else Icons.Outlined.Mic,
             contentDescription = if (callState.isMicMuted) "Unmute microphone" else "Mute microphone",
@@ -370,24 +401,7 @@ fun ActiveCallScreen(
             tag = "call_mute_button",
           )
 
-          if (isVideoCall) {
-            CallControlCircleButton(
-              icon = if (callState.isCameraEnabled) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
-              contentDescription = if (callState.isCameraEnabled) "Turn camera off" else "Turn camera on",
-              active = !callState.isCameraEnabled,
-              onClick = onToggleCamera,
-              tag = "call_camera_toggle_button",
-            )
-            CallControlCircleButton(
-              icon = Icons.Outlined.FlipCameraAndroid,
-              contentDescription = "Switch camera",
-              active = false,
-              enabled = callState.isCameraEnabled,
-              onClick = onFlipCamera,
-              tag = "call_flip_camera_button",
-            )
-          }
-
+          // 4. Speaker / Bluetooth audio route button
           val speakerButtonIcon = when (callState.audioRoute) {
             CallAudioRoute.BLUETOOTH -> Icons.Outlined.BluetoothAudio
             CallAudioRoute.SPEAKER -> Icons.Outlined.VolumeUp
@@ -407,6 +421,7 @@ fun ActiveCallScreen(
             tag = "call_speaker_button",
           )
 
+          // 5. End call button
           Surface(
             onClick = onEndCall,
             shape = CircleShape,
@@ -460,12 +475,19 @@ private fun AudioRouteSliderPanel(
   isVideoCall: Boolean,
   onSelectRoute: (CallAudioRoute) -> Unit,
 ) {
-  val routes = remember {
-    listOf(
-      CallAudioRoute.BLUETOOTH,
-      CallAudioRoute.EARPIECE,
-      CallAudioRoute.SPEAKER,
-    )
+  val routes = remember(isBluetoothAvailable) {
+    if (isBluetoothAvailable) {
+      listOf(
+        CallAudioRoute.BLUETOOTH,
+        CallAudioRoute.EARPIECE,
+        CallAudioRoute.SPEAKER,
+      )
+    } else {
+      listOf(
+        CallAudioRoute.EARPIECE,
+        CallAudioRoute.SPEAKER,
+      )
+    }
   }
   val selectedIndex = routes.indexOf(activeRoute).coerceAtLeast(0)
 
@@ -527,20 +549,18 @@ private fun AudioRouteSliderPanel(
           modifier = Modifier.fillMaxSize(),
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          AudioRouteSliderOption(
-            icon = Icons.Outlined.BluetoothAudio,
-            label = MioCopy.CALL_AUDIO_BLUETOOTH,
-            contentDescription = if (isBluetoothAvailable) {
-              MioCopy.CALL_AUDIO_SWITCH_BLUETOOTH
-            } else {
-              MioCopy.CALL_AUDIO_BLUETOOTH_UNAVAILABLE
-            },
-            selected = activeRoute == CallAudioRoute.BLUETOOTH,
-            enabled = isBluetoothAvailable,
-            tag = "audio_route_bluetooth",
-            onClick = { onSelectRoute(CallAudioRoute.BLUETOOTH) },
-            modifier = Modifier.weight(1f),
-          )
+          if (isBluetoothAvailable) {
+            AudioRouteSliderOption(
+              icon = Icons.Outlined.BluetoothAudio,
+              label = MioCopy.CALL_AUDIO_BLUETOOTH,
+              contentDescription = MioCopy.CALL_AUDIO_SWITCH_BLUETOOTH,
+              selected = activeRoute == CallAudioRoute.BLUETOOTH,
+              enabled = true,
+              tag = "audio_route_bluetooth",
+              onClick = { onSelectRoute(CallAudioRoute.BLUETOOTH) },
+              modifier = Modifier.weight(1f),
+            )
+          }
           AudioRouteSliderOption(
             icon = Icons.Outlined.PhoneInTalk,
             label = MioCopy.CALL_AUDIO_EARPIECE,
@@ -630,6 +650,7 @@ private fun AudioRouteSliderOption(
 private fun VoiceOrWaitingBackdrop(
   peerName: String,
   peerUsername: String,
+  peerAvatarUrl: String,
   statusLabel: String,
   isConnected: Boolean,
   elapsedSec: Long,
@@ -646,38 +667,53 @@ private fun VoiceOrWaitingBackdrop(
     label = "halo_scale",
   )
 
+  val avatarSize by animateDpAsState(
+    targetValue = if (isConnected) 128.dp else 96.dp,
+    animationSpec = spring(dampingRatio = 0.75f, stiffness = 300f),
+    label = "avatar_size_animation",
+  )
+
   Column(
     modifier = Modifier
       .fillMaxSize()
       .padding(horizontal = MioSpacing.lg),
     horizontalAlignment = Alignment.CenterHorizontally,
-    verticalArrangement = Arrangement.Center,
+    verticalArrangement = Arrangement.spacedBy(MioSpacing.md, Alignment.CenterVertically),
   ) {
     Box(contentAlignment = Alignment.Center) {
       Box(
         modifier = Modifier
-          .size(144.dp)
+          .size(avatarSize + 36.dp)
           .scale(if (isConnected) 1.04f else haloScale)
           .clip(CircleShape)
           .background(MioColors.RoseAccent.copy(alpha = 0.16f)),
       )
       Box(
         modifier = Modifier
-          .size(112.dp)
+          .size(avatarSize)
           .clip(CircleShape)
           .background(MioColors.RoseAccent),
         contentAlignment = Alignment.Center,
       ) {
-        Text(
-          text = peerName.take(1).uppercase(),
-          style = MaterialTheme.typography.displaySmall,
-          color = MioColors.PureBlack,
-          fontWeight = FontWeight.Bold,
-        )
+        if (peerAvatarUrl.isNotBlank()) {
+          coil.compose.AsyncImage(
+            model = peerAvatarUrl,
+            contentDescription = peerName,
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+          )
+        } else {
+          Text(
+            text = peerName.take(1).uppercase(),
+            style = MaterialTheme.typography.headlineLarge,
+            color = MioColors.PureBlack,
+            fontWeight = FontWeight.Bold,
+          )
+        }
       }
     }
 
-    Spacer(Modifier.height(MioSpacing.lg))
+    Spacer(Modifier.height(MioSpacing.sm))
 
     Text(
       text = peerName,
@@ -695,7 +731,7 @@ private fun VoiceOrWaitingBackdrop(
       )
     }
 
-    Spacer(Modifier.height(MioSpacing.md))
+    Spacer(Modifier.height(MioSpacing.sm))
 
     if (isConnected) {
       Text(
@@ -783,15 +819,17 @@ private fun WebRtcVideoSurface(
   val context = LocalContext.current
   val renderer = remember(eglContext, zOrderMediaOverlay) {
     SurfaceViewRenderer(context).apply {
-      init(eglContext, null)
-      setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-      setEnableHardwareScaler(true)
-      setZOrderMediaOverlay(zOrderMediaOverlay)
+      runCatching {
+        init(eglContext, null)
+        setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+        setEnableHardwareScaler(true)
+        setZOrderMediaOverlay(zOrderMediaOverlay)
+      }
     }
   }
 
   LaunchedEffect(renderer, mirror) {
-    renderer.setMirror(mirror)
+    runCatching { renderer.setMirror(mirror) }
   }
 
   DisposableEffect(renderer, videoTrack) {

@@ -29,6 +29,9 @@ interface LocalMessageDao {
   @Query("UPDATE local_messages SET status = :status WHERE id = :messageId AND ownerUid = :ownerUid")
   suspend fun updateStatus(messageId: String, ownerUid: String, status: String)
 
+  @Query("UPDATE local_messages SET status = :newStatus WHERE id = :messageId AND ownerUid = :ownerUid AND status = :expectedStatus")
+  suspend fun promoteStatusIfStill(messageId: String, ownerUid: String, expectedStatus: String, newStatus: String)
+
   @Query(
     """
     UPDATE local_messages

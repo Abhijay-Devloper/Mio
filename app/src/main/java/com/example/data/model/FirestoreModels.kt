@@ -26,8 +26,10 @@ data class UserProfile(
   val username: String = "",
   val displayName: String = "",
   val bio: String = "",
+  val category: String = "",
   val avatarUrl: String = "",
   val photoUrl: String = "",
+  val bannerUrl: String = "",
   val publicKey: String = "",
   val ageConfirmed: Boolean = false,
   val ageConfirmedAt: Timestamp? = null,
@@ -40,6 +42,9 @@ data class UserProfile(
   val muteAllUntilMs: Long = 0L,
   val isPrivate: Boolean = false,
   val saveToGalleryDefault: Boolean = true,
+  val activeNowEnabled: Boolean = true,
+  val lastActiveEnabled: Boolean = true,
+  val readReceiptsEnabled: Boolean = true,
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
@@ -74,6 +79,9 @@ data class ChatThreadDoc(
   val lastMessageType: String = "",
   val lastMessageStatus: String = "",
   val lastMessageAt: Timestamp? = null,
+  val lastReadAtBy: Map<String, Timestamp?> = emptyMap(),
+  val lastDeliveredMessageIdBy: Map<String, String> = emptyMap(),
+  val lastReadMessageIdBy: Map<String, String> = emptyMap(),
   val mipStatus: String = "none",
   val mipSenderUid: String = "",
   val mipCiphertext: String = "",
@@ -112,8 +120,10 @@ data class PublicProfileDoc(
   val username: String = "",
   val displayName: String = "",
   val bio: String = "",
+  val category: String = "",
   val avatarUrl: String = "",
   val photoUrl: String = "",
+  val bannerUrl: String = "",
   val publicKey: String = "",
   val connectionsCount: Int = 0,
   val mipActive: Boolean = false,
@@ -158,4 +168,15 @@ data class StoryDoc(
   @ServerTimestamp val createdAt: Timestamp? = null,
   val expiresAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class StoryViewDoc(
+  @DocumentId val id: String = "",
+  val viewerUid: String = "",
+  val viewerUsername: String = "",
+  val viewerDisplayName: String = "",
+  val viewerAvatarUrl: String = "",
+  @ServerTimestamp val viewedAt: Timestamp? = null,
 )

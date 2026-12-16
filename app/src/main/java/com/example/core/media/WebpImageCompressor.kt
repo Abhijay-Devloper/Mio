@@ -104,7 +104,16 @@ object WebpImageCompressor {
     uri: Uri,
     maxEdgePx: Int,
   ): Bitmap? = withContext(Dispatchers.IO) {
-    runCatching {
+    decodeSampledUriBlocking(context, uri, maxEdgePx)
+  }
+
+  fun decodeSampledUriBlocking(
+    context: Context,
+    uri: Uri,
+    maxEdgePx: Int,
+  ): Bitmap? {
+    if (maxEdgePx <= 0) return null
+    return runCatching {
       val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
       context.contentResolver.openInputStream(uri)?.use { stream ->
         BitmapFactory.decodeStream(stream, null, bounds)
@@ -112,7 +121,10 @@ object WebpImageCompressor {
       if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
 
       val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxEdgePx)
-      val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+      val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
       val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
         BitmapFactory.decodeStream(stream, null, decodeOpts)
       } ?: return@runCatching null
@@ -126,8 +138,54 @@ object WebpImageCompressor {
         } ?: ExifInterface.ORIENTATION_NORMAL
       }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-      applyExifOrientation(decoded, orientation)
+      scaleDownToMaxEdge(applyExifOrientation(decoded, orientation), maxEdgePx)
     }.getOrNull()
+  }
+
+  fun decodeSampledFile(
+    filePath: String?,
+    maxEdgePx: Int,
+  ): Bitmap? {
+    if (filePath.isNullOrBlank() || maxEdgePx <= 0) return null
+    return runCatching {
+      val file = File(filePath)
+      if (!file.exists() || !file.isFile || file.length() <= 0L) return@runCatching null
+
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(file.absolutePath, bounds)
+      if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+
+      val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxEdgePx)
+      val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
+      val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return@runCatching null
+      val orientation = runCatching {
+        ExifInterface(file.absolutePath).getAttributeInt(
+          ExifInterface.TAG_ORIENTATION,
+          ExifInterface.ORIENTATION_NORMAL,
+        )
+      }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+      scaleDownToMaxEdge(applyExifOrientation(decoded, orientation), maxEdgePx)
+    }.getOrNull()
+  }
+
+  private fun scaleDownToMaxEdge(bitmap: Bitmap, maxEdgePx: Int): Bitmap {
+    val (targetWidth, targetHeight) = computeTargetDimensions(
+      width = bitmap.width,
+      height = bitmap.height,
+      maxEdgePx = maxEdgePx,
+    )
+    if (targetWidth == bitmap.width && targetHeight == bitmap.height) return bitmap
+    return runCatching {
+      val scaled = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+      if (scaled !== bitmap) {
+        bitmap.recycle()
+      }
+      scaled
+    }.getOrDefault(bitmap)
   }
 
   internal fun compressOriginalFileWithFallback(

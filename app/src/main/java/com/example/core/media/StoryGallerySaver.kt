@@ -17,17 +17,16 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Validates story photo selections (.png, .jpg, .jpeg, .gif) and saves posted story
- * photos to the user's device gallery under Pictures/Mio without broad storage permissions.
+ * Validates story photo selections (all standard image formats including .png, .jpg, .jpeg, .gif, .webp, .heic, .heif)
+ * and saves posted story photos to the user's device gallery under Pictures/Mio without broad storage permissions.
  *
  * Future update note: Audio-with-photos and video stories will be supported in a later update;
- * Phase 1 Story creation strictly limits selection to static/animated image files (.png, .jpg, .jpeg, .gif).
+ * Phase 1 Story creation strictly limits selection to image files.
  */
 object StoryGallerySaver {
 
   /**
-   * Ensures the picked URI is strictly an image in .png, .jpg, .jpeg, or .gif format.
-   * Rejects videos, audio files, or unsupported image containers cleanly.
+   * Ensures the picked URI is a valid image (rejects videos, audio files, or unreadable non-image URIs).
    */
   suspend fun validateStoryImageFormat(context: Context, uri: Uri): Result<Unit> =
     withContext(Dispatchers.IO) {
@@ -47,18 +46,27 @@ object StoryGallerySaver {
           else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(rawMime)?.lowercase().orEmpty()
         }
 
-        val mimeAllowed = rawMime in MioConstants.ALLOWED_STORY_MIME_TYPES
+        val forbiddenVideoAudioExts = setOf("mp4", "m4v", "mov", "avi", "mkv", "webm", "3gp", "mp3", "wav", "m4a", "aac", "ogg", "flac")
+        if (resolvedExt in forbiddenVideoAudioExts) {
+          return@withContext Result.failure(IllegalArgumentException(MioCopy.STORY_INVALID_FORMAT_ERROR))
+        }
+
+        val mimeAllowed = rawMime.startsWith("image/") || rawMime in MioConstants.ALLOWED_STORY_MIME_TYPES
         val extAllowed = resolvedExt in MioConstants.ALLOWED_STORY_EXTENSIONS
 
-        // If the MIME type is explicitly another image format (e.g. heic/bmp/svg), reject unless allowed
-        if (rawMime.isNotBlank() && !mimeAllowed) {
-          return@withContext Result.failure(IllegalArgumentException(MioCopy.STORY_INVALID_FORMAT_ERROR))
-        }
-        if (!mimeAllowed && !extAllowed) {
-          return@withContext Result.failure(IllegalArgumentException(MioCopy.STORY_INVALID_FORMAT_ERROR))
+        if (mimeAllowed || extAllowed) {
+          return@withContext Result.success(Unit)
         }
 
-        Result.success(Unit)
+        // Verify the stream is readable as an image when providers omit MIME type, requiring a valid allowed extension
+        val isOpenable = resolver.openInputStream(uri)?.use { stream ->
+          stream.read() != -1
+        } ?: false
+        if (rawMime.isBlank() && isOpenable && resolvedExt in MioConstants.ALLOWED_STORY_EXTENSIONS) {
+          Result.success(Unit)
+        } else {
+          Result.failure(IllegalArgumentException(MioCopy.STORY_INVALID_FORMAT_ERROR))
+        }
       } catch (e: CancellationException) {
         throw e
       } catch (_: Exception) {

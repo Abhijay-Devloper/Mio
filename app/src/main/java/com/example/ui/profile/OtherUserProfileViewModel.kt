@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
+import com.example.data.local.MioUserSettings
+import com.example.data.local.UserSettingsStore
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
 import com.example.data.model.FriendConnectionStatus
@@ -34,7 +36,9 @@ data class ResolvedPublicProfile(
   val username: String,
   val displayName: String,
   val bio: String,
+  val category: String = "",
   val avatarUrl: String,
+  val bannerUrl: String = "",
   val publicKey: String,
   val connectionsCount: Int,
   val mipActive: Boolean,
@@ -48,6 +52,7 @@ data class OtherUserProfileUiState(
   val connectionStatus: FriendConnectionStatus = FriendConnectionStatus.NONE,
   val chatId: String = "",
   val isOnline: Boolean = false,
+  val lastActiveMs: Long = 0L,
   val blockedByMe: Boolean = false,
   val isFriendActionInFlight: Boolean = false,
   val actionError: String? = null,
@@ -67,6 +72,7 @@ class OtherUserProfileViewModel(
   private val targetUid: String,
   private val fallbackUsername: String = "",
   private val fallbackDisplayName: String = "",
+  private val preferences: UserSettingsStore? = null,
 ) : ViewModel() {
 
   private val pairChatId: String = if (targetUid.isNotBlank() && myProfile.uid.isNotBlank()) {
@@ -146,13 +152,16 @@ class OtherUserProfileViewModel(
     flowOf(null)
   }
 
+  private val settingsFlow = (preferences?.settings ?: flowOf(MioUserSettings()))
+    .catch { emit(MioUserSettings()) }
+
   val uiState: StateFlow<OtherUserProfileUiState> = combine(
     publicProfileFlow,
     momentsFlow,
     chatFlow,
-    presenceFlow,
+    combine(presenceFlow, settingsFlow) { presence, userSettings -> presence to userSettings },
     combine(isActionInFlight, actionError) { inFlight, err -> inFlight to err },
-  ) { pubState, momState, chat, presence, (inFlight, err) ->
+  ) { pubState, momState, chat, (presence, userSettings), (inFlight, err) ->
     val connectionStatus = deriveConnectionStatus(chat, myProfile.uid)
     val resolvedProfileState: UiState<ResolvedPublicProfile> = when (pubState) {
       is UiState.Loading -> UiState.Loading
@@ -185,7 +194,9 @@ class OtherUserProfileViewModel(
             username = doc.username.ifBlank { chat?.partnerUsername ?: fallbackUsername },
             displayName = doc.displayName.ifBlank { chat?.partnerDisplayName ?: fallbackDisplayName.ifBlank { doc.username } },
             bio = doc.bio,
+            category = doc.category,
             avatarUrl = doc.resolvedAvatarUrl(),
+            bannerUrl = doc.bannerUrl,
             publicKey = doc.publicKey.ifBlank { chat?.partnerPublicKey.orEmpty() },
             connectionsCount = doc.connectionsCount.coerceAtLeast(
               if (connectionStatus == FriendConnectionStatus.FRIENDS) 1 else 0
@@ -223,8 +234,16 @@ class OtherUserProfileViewModel(
       }
     }
 
-    val isVisibleOnline = (presence?.isOnline == true) &&
+    val allowOnline = userSettings.activeNowEnabled && userSettings.showOnlineStatus
+    val allowLastActive = userSettings.lastActiveEnabled
+    val isVisibleOnline = allowOnline &&
+      (presence?.isOnline == true) &&
       connectionStatus != FriendConnectionStatus.BLOCKED
+    val visibleLastActiveMs = if (allowLastActive && connectionStatus != FriendConnectionStatus.BLOCKED) {
+      presence?.lastActiveMs ?: 0L
+    } else {
+      0L
+    }
 
     val isPrivateAccount = when (resolvedProfileState) {
       is UiState.Success -> resolvedProfileState.data.isPrivate
@@ -243,6 +262,7 @@ class OtherUserProfileViewModel(
       connectionStatus = connectionStatus,
       chatId = pairChatId,
       isOnline = isVisibleOnline,
+      lastActiveMs = visibleLastActiveMs,
       blockedByMe = chat?.blockedByMe == true,
       isFriendActionInFlight = inFlight,
       actionError = err,

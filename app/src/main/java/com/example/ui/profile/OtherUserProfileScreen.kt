@@ -1,7 +1,6 @@
 package com.example.ui.profile
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,7 +28,6 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Schedule
@@ -56,15 +54,11 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
-import com.example.R
 import com.example.core.config.MioCopy
 import com.example.data.model.FriendConnectionStatus
 import com.example.data.model.MomentItem
@@ -73,6 +67,8 @@ import com.example.ui.components.ImageCardData
 import com.example.ui.components.LocalMomentOverlayController
 import com.example.ui.components.MioErrorState
 import com.example.ui.components.MioLoadingState
+import com.example.ui.components.ProfileCardBannerBackground
+import com.example.ui.components.ProfileCardCircularAvatar
 import com.example.ui.components.WigglingCards
 import com.example.ui.settings.MomentViewerDialog
 import com.example.ui.theme.MioColors
@@ -229,10 +225,10 @@ fun OtherUserProfileScreen(
               .padding(horizontal = MioSpacing.md),
             verticalArrangement = Arrangement.spacedBy(MioSpacing.md),
           ) {
-            // 1. Hero Profile Card matching own Profile screen
+            // 1. Layered Profile Card matching own Profile screen
             Surface(
-              shape = RoundedCornerShape(32.dp),
-              color = MioColors.PureBlack,
+              shape = RoundedCornerShape(MioRadii.profileCard),
+              color = MioColors.CardSurface,
               border = BorderStroke(
                 1.dp,
                 Brush.linearGradient(
@@ -241,51 +237,39 @@ fun OtherUserProfileScreen(
               ),
               modifier = Modifier
                 .fillMaxWidth()
-                .height(440.dp),
+                .heightIn(min = 390.dp),
             ) {
-              Box(modifier = Modifier.fillMaxSize()) {
-                if (profile.avatarUrl.isNotBlank()) {
-                  AsyncImage(
-                    model = profile.avatarUrl,
-                    contentDescription = profile.displayName,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                  )
-                } else {
-                  Image(
-                    painter = painterResource(id = R.drawable.auth_bg),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                  )
-                }
-
-                // Smooth bottom gradient scrim
-                Box(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .height(280.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                      Brush.verticalGradient(
-                        colors = listOf(
-                          Color.Transparent,
-                          MioColors.PureBlack.copy(alpha = 0.7f),
-                          MioColors.PureBlack.copy(alpha = 0.95f),
-                          MioColors.PureBlack,
-                        )
-                      )
-                    ),
+              Box(modifier = Modifier.fillMaxWidth()) {
+                // Card cover/banner photo filling top/upper-middle portion and fading smoothly into dark card surface
+                ProfileCardBannerBackground(
+                  localBannerPath = null,
+                  remoteBannerUrl = profile.bannerUrl,
+                  contentDescription = null,
+                  bannerHeight = 250.dp,
+                  modifier = Modifier.align(Alignment.TopCenter),
                 )
 
-                // Content at bottom
+                // Foreground layout: circular avatar on left in upper-middle area + profile identity & actions below
                 Column(
                   modifier = Modifier
                     .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .padding(MioSpacing.lg),
+                    .padding(
+                      start = MioSpacing.lg,
+                      end = MioSpacing.lg,
+                      top = 120.dp,
+                      bottom = MioSpacing.lg,
+                    ),
                   verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                  ProfileCardCircularAvatar(
+                    localAvatarPath = null,
+                    remoteAvatarUrl = profile.avatarUrl,
+                    contentDescription = profile.displayName.ifBlank { profile.username.ifBlank { MioCopy.APP_NAME } },
+                    size = 96.dp,
+                    modifier = Modifier.testTag("other_profile_circular_avatar"),
+                  )
+
+                  Spacer(Modifier.height(8.dp))
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -339,30 +323,22 @@ fun OtherUserProfileScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                   ) {
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(4.dp),
-                      modifier = Modifier.weight(1f),
+                    val hasCategory = profile.category.isNotBlank()
+                    Box(
+                      modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 40.dp)
+                        .padding(end = MioSpacing.sm),
+                      contentAlignment = Alignment.CenterStart,
                     ) {
-                      Icon(
-                        imageVector = Icons.Outlined.Favorite,
-                        contentDescription = null,
-                        tint = MioColors.RoseAccent,
-                        modifier = Modifier.size(16.dp),
-                      )
                       Text(
-                        text = when {
-                          profile.mipActive && profile.mipPartnerName.isNotBlank() ->
-                            "Sealed with ${profile.mipPartnerName}"
-                          uiState.connectionStatus == FriendConnectionStatus.FRIENDS ->
-                            "Connected"
-                          else -> "Private Space"
-                        },
+                        text = if (hasCategory) profile.category else MioCopy.PROFILE_CATEGORY_PLACEHOLDER_OTHER,
                         style = MaterialTheme.typography.labelMedium,
-                        color = MioColors.PrimaryText,
-                        fontWeight = FontWeight.SemiBold,
+                        color = if (hasCategory) MioColors.PrimaryText else MioColors.MutedText,
+                        fontWeight = if (hasCategory) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("other_profile_category_label"),
                       )
                     }
 

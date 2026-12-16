@@ -52,7 +52,7 @@ fun LegalScreen(
       "End-to-end encryption & your device" to
         "Your private ECDH encryption key is wrapped using the hardware/OS-backed Android Keystore and stored solely on your phone. Mio does not upload your private key or plaintext messages to cloud logs, analytics, ad networks, or push notifications. Message history lives locally on your device.",
       "Retention & automatic relay cleanup" to
-        "Encrypted message relay documents carry a 30-day expiry and are automatically purged by the client on launch. Mio includes zero third-party advertising SDKs or behavioral tracking.",
+        "Encrypted message relay documents carry a 7-day expiry, are deleted right after delivery to the recipient's device, and are automatically purged after 7 days if undelivered. Mio includes zero third-party advertising SDKs or behavioral tracking.",
       "18+ confirmation & safety reports" to
         "We store only your 18+ confirmation flag and its timestamp—never a birth date or phone number. If you submit a safety report, we store the selected reason and any excerpt you choose to attach.",
       "Account deletion & security contact" to

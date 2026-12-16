@@ -18,6 +18,7 @@ import com.example.data.model.OwnerStoryGroup
 import com.example.data.model.PresenceStatus
 import com.example.data.model.ReplyQuote
 import com.example.data.model.StoryItem
+import com.example.data.model.StoryViewRecord
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.model.UsernameClaim
@@ -29,6 +30,7 @@ import com.example.data.remote.unwrapFirestoreError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -58,33 +60,10 @@ class ChatListViewModel(
 ) : ViewModel() {
 
   private val lastAckedTimestamps = ConcurrentHashMap<String, Long>()
+  private val lastSyncedReceiptKeys = ConcurrentHashMap<String, String>()
   private val rawLastMessageTimestamps = ConcurrentHashMap<String, Long>()
 
-  init {
-    viewModelScope.launch {
-      try {
-        chatService.cleanupExpiredRelayDocs(currentUserId)
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-        // Best-effort relay cleanup must never crash startup
-      }
-    }
-    viewModelScope.launch {
-      chatsState
-        .mapNotNull { (it as? UiState.Success)?.data }
-        .map { chats ->
-          (listOf(currentUserId) + chats.filter {
-            it.status == ChatRequestStatus.ACCEPTED && !it.isBlockedAny
-          }.map { it.partnerUid }).distinct().sorted()
-        }
-        .distinctUntilChanged()
-        .catch { /* Chat errors are surfaced via chatsState UiState.Error */ }
-        .collect { ownerUids ->
-          loadStoriesForOwners(ownerUids)
-        }
-    }
-  }
+
 
   private val baseChatsFlow = combine(
     chatService.observeChats(currentUserId),
@@ -112,6 +91,7 @@ class ChatListViewModel(
       }
     }
     acknowledgePendingDeliveries(adjusted)
+    syncOutgoingReceipts(adjusted)
     adjusted
   }
 
@@ -145,22 +125,42 @@ class ChatListViewModel(
   val chatsState: StateFlow<UiState<List<ChatThreadPreview>>> = combine(
     baseChatsFlow,
     rtdbOverlayFlow,
-  ) { chats, overlayMap ->
+    preferences.settings,
+  ) { chats, overlayMap, userSettings ->
+    val allowOnline = userSettings.activeNowEnabled && userSettings.showOnlineStatus
+    val allowLastActive = userSettings.lastActiveEnabled
+    val allowReadReceipts = userSettings.readReceiptsEnabled
     val enriched = chats.map { chat ->
       val overlay = overlayMap[chat.chatId]
+      val effectivePreviewStatus = if (chat.lastMessageSenderUid == currentUserId) {
+        when {
+          !allowReadReceipts && chat.lastMessageStatus == MessageStatus.READ -> MessageStatus.DELIVERED
+          allowReadReceipts &&
+            chat.partnerLastReadAtMs > 0L &&
+            chat.lastMessageTimeMs > 0L &&
+            chat.partnerLastReadAtMs >= chat.lastMessageTimeMs &&
+            chat.lastMessageStatus != MessageStatus.FAILED &&
+            chat.lastMessageStatus != MessageStatus.SENDING -> MessageStatus.READ
+          else -> chat.lastMessageStatus
+        }
+      } else {
+        chat.lastMessageStatus
+      }
       if (overlay != null && chat.status == ChatRequestStatus.ACCEPTED && !chat.isBlockedAny) {
         val status = overlay.first
         val typing = overlay.second
         chat.copy(
           partnerTyping = chat.partnerTyping || typing,
-          partnerOnline = status?.isOnline == true,
-          partnerLastActiveMs = status?.lastActiveMs ?: 0L,
+          partnerOnline = allowOnline && (status?.isOnline == true),
+          partnerLastActiveMs = if (allowLastActive) (status?.lastActiveMs ?: 0L) else 0L,
+          lastMessageStatus = effectivePreviewStatus,
         )
       } else {
         chat.copy(
           partnerTyping = false,
           partnerOnline = false,
           partnerLastActiveMs = 0L,
+          lastMessageStatus = effectivePreviewStatus,
         )
       }
     }
@@ -191,11 +191,163 @@ class ChatListViewModel(
   private val _storyGroups = MutableStateFlow<List<OwnerStoryGroup>>(emptyList())
   val storyGroups: StateFlow<List<OwnerStoryGroup>> = _storyGroups.asStateFlow()
 
+  private val _storyViews = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
+  val storyViews: StateFlow<Map<String, Set<String>>> = _storyViews.asStateFlow()
+
+  private val _storyViewRecords = MutableStateFlow<Map<String, List<StoryViewRecord>>>(emptyMap())
+  val storyViewRecords: StateFlow<Map<String, List<StoryViewRecord>>> = _storyViewRecords.asStateFlow()
+
+  private val _storyViewerProfiles = MutableStateFlow<Map<String, UserProfile>>(emptyMap())
+  val storyViewerProfiles: StateFlow<Map<String, UserProfile>> = _storyViewerProfiles.asStateFlow()
+
   private val _storyUploadStage = MutableStateFlow(ImageUploadStage.IDLE)
   val storyUploadStage: StateFlow<ImageUploadStage> = _storyUploadStage.asStateFlow()
 
+  private val _storyUploadError = MutableStateFlow<String?>(null)
+  val storyUploadError: StateFlow<String?> = _storyUploadError.asStateFlow()
+
   private val _storyViewerNotice = MutableStateFlow<String?>(null)
   val storyViewerNotice: StateFlow<String?> = _storyViewerNotice.asStateFlow()
+
+  private val storyRefreshTrigger = MutableStateFlow(0)
+
+  init {
+    viewModelScope.launch {
+      try {
+        chatService.cleanupExpiredRelayDocs(currentUserId)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        // Best-effort relay cleanup must never crash startup
+      }
+    }
+    viewModelScope.launch {
+      val storyOwnerUidsFlow = chatsState
+        .mapNotNull { (it as? UiState.Success)?.data }
+        .map { chats ->
+          (listOf(currentUserId) + chats.filter {
+            it.status == ChatRequestStatus.ACCEPTED && !it.isBlockedAny
+          }.map { it.partnerUid }).distinct().sorted()
+        }
+        .distinctUntilChanged()
+
+      combine(storyOwnerUidsFlow, storyRefreshTrigger) { ownerUids, _ -> ownerUids }
+        .flatMapLatest { ownerUids ->
+          lastKnownOwnerUids = ownerUids
+          val service = storiesService ?: return@flatMapLatest flowOf(emptyList())
+          service.observeActiveStoriesForOwners(ownerUids, currentUserId)
+            .catch { /* Never crash main scope if stories listener fails */ }
+        }
+        .collect { freshGroups ->
+          val pruned = pruneExpiredGroups(freshGroups, System.currentTimeMillis())
+          _storyGroups.value = pruned
+          syncOwnStoryViewsObservers(pruned)
+        }
+    }
+  }
+
+  private var activeStoryObserverJob: Job? = null
+  private val ownStoryViewsJobs = ConcurrentHashMap<String, Job>()
+
+  private fun syncOwnStoryViewsObservers(groups: List<OwnerStoryGroup>) {
+    val service = storiesService ?: return
+    val ownStories = groups.firstOrNull { it.ownerUid == currentUserId }?.stories.orEmpty()
+    val activeIds = ownStories.map { it.id }.toSet()
+
+    val toRemove = ownStoryViewsJobs.keys.filter { it !in activeIds }
+    for (staleId in toRemove) {
+      ownStoryViewsJobs.remove(staleId)?.cancel()
+    }
+
+    for (story in ownStories) {
+      if (story.likes.isNotEmpty()) {
+        resolveMissingViewerProfiles(story.likes.filter { it != currentUserId })
+      }
+      if (ownStoryViewsJobs.containsKey(story.id)) continue
+      ownStoryViewsJobs[story.id] = viewModelScope.launch {
+        service.observeStoryViews(story.id, story.ownerUid, currentUserId)
+          .catch { /* Fallback gracefully on permission issues */ }
+          .collect { records ->
+            val currentRecords = _storyViewRecords.value.toMutableMap()
+            currentRecords[story.id] = records
+            _storyViewRecords.value = currentRecords
+
+            if (records.isNotEmpty()) {
+              val currentViews = _storyViews.value.toMutableMap()
+              val existing = currentViews[story.id] ?: emptySet()
+              currentViews[story.id] = existing + records.map { it.viewerUid }
+              _storyViews.value = currentViews
+
+              val missingAvatarUids = records
+                .filter { it.viewerAvatarUrl.isBlank() }
+                .map { it.viewerUid }
+              if (missingAvatarUids.isNotEmpty()) {
+                resolveMissingViewerProfiles(missingAvatarUids)
+              }
+            }
+          }
+      }
+    }
+  }
+
+  private fun resolveMissingViewerProfiles(uids: List<String>) {
+    val service = storiesService ?: return
+    val existing = _storyViewerProfiles.value
+    val missing = uids
+      .filter { it.isNotBlank() && it != currentUserId && !existing.containsKey(it) }
+      .distinct()
+    if (missing.isEmpty()) return
+
+    viewModelScope.launch {
+      runCatching { service.fetchViewerProfiles(missing) }
+        .onSuccess { fetched ->
+          if (fetched.isNotEmpty()) {
+            _storyViewerProfiles.value = _storyViewerProfiles.value + fetched
+          }
+        }
+    }
+  }
+
+  fun observeActiveStory(story: StoryItem?) {
+    activeStoryObserverJob?.cancel()
+    if (story == null) return
+    val service = storiesService ?: return
+
+    activeStoryObserverJob = viewModelScope.launch {
+      service.observeStory(story.id)
+        .catch { /* Keep latest state if listener closes */ }
+        .collect { fresh ->
+          if (fresh != null) {
+            updateStoryInState(fresh.id) { fresh }
+            if (fresh.ownerUid == currentUserId && fresh.likes.isNotEmpty()) {
+              resolveMissingViewerProfiles(fresh.likes)
+            }
+          }
+        }
+    }
+
+    if (story.ownerUid == currentUserId) {
+      syncOwnStoryViewsObservers(_storyGroups.value)
+    }
+  }
+
+  fun recordStoryView(story: StoryItem, viewerProfile: UserProfile) {
+    val storyId = story.id
+    val viewerUid = viewerProfile.uid
+    if (storyId.isBlank() || viewerUid.isBlank() || story.ownerUid == viewerUid) return
+
+    val current = _storyViews.value.toMutableMap()
+    val existing = current[storyId] ?: emptySet()
+    if (!existing.contains(viewerUid)) {
+      current[storyId] = existing + viewerUid
+      _storyViews.value = current
+    }
+
+    val service = storiesService ?: return
+    viewModelScope.launch {
+      service.recordStoryView(story, viewerProfile)
+    }
+  }
 
   private var lastKnownOwnerUids: List<String> = listOf(currentUserId)
 
@@ -212,11 +364,27 @@ class ChatListViewModel(
     _actionMessage.value = message
   }
 
+  private val _storyToastMessage = MutableStateFlow<String?>(null)
+  val storyToastMessage: StateFlow<String?> = _storyToastMessage.asStateFlow()
+
+  fun clearStoryToast() {
+    _storyToastMessage.value = null
+  }
+
+  fun showStoryToast(message: String) {
+    _storyToastMessage.value = message
+  }
+
   fun clearStoryViewerNotice() {
     _storyViewerNotice.value = null
   }
 
+  fun clearStoryUploadError() {
+    _storyUploadError.value = null
+  }
+
   fun refreshStories() {
+    storyRefreshTrigger.value += 1
     viewModelScope.launch {
       loadStoriesForOwners(lastKnownOwnerUids)
     }
@@ -231,7 +399,9 @@ class ChatListViewModel(
     try {
       service.fetchActiveStoriesForOwners(ownerUids, currentUserId)
         .onSuccess { freshGroups ->
-          _storyGroups.value = pruneExpiredGroups(freshGroups, System.currentTimeMillis())
+          val pruned = pruneExpiredGroups(freshGroups, System.currentTimeMillis())
+          _storyGroups.value = pruned
+          syncOwnStoryViewsObservers(pruned)
         }
     } catch (e: CancellationException) {
       throw e
@@ -259,12 +429,13 @@ class ChatListViewModel(
   ) {
     val service = storiesService ?: return
     if (_storyUploadStage.value != ImageUploadStage.IDLE) return
+    _storyUploadError.value = null
     viewModelScope.launch {
       try {
         _storyUploadStage.value = ImageUploadStage.COMPRESSING
         val formatCheck = StoryGallerySaver.validateStoryImageFormat(context, imageUri)
         if (formatCheck.isFailure) {
-          _actionMessage.value = formatCheck.exceptionOrNull()?.message ?: MioCopy.STORY_INVALID_FORMAT_ERROR
+          _storyUploadError.value = MioCopy.STORY_INVALID_FORMAT_ERROR
           _storyUploadStage.value = ImageUploadStage.IDLE
           return@launch
         }
@@ -277,7 +448,9 @@ class ChatListViewModel(
           maxEdgePx = MioConstants.STORY_IMAGE_MAX_DIM,
         )
         if (prepResult.isFailure) {
-          _actionMessage.value = MioCopy.IMAGE_COMPRESS_ERROR
+          _storyUploadError.value = prepResult.exceptionOrNull()?.let {
+            toHumanMessage(it, MioCopy.IMAGE_COMPRESS_ERROR)
+          } ?: MioCopy.IMAGE_COMPRESS_ERROR
           _storyUploadStage.value = ImageUploadStage.IDLE
           return@launch
         }
@@ -306,7 +479,9 @@ class ChatListViewModel(
             val ownIdx = currentList.indexOfFirst { it.ownerUid == currentUserId }
             if (ownIdx >= 0) {
               val existing = currentList[ownIdx]
-              currentList[ownIdx] = existing.copy(stories = existing.stories + created)
+              val updatedStories = (existing.stories.filterNot { it.id == created.id } + created)
+                .sortedBy { it.createdAtMs }
+              currentList[ownIdx] = existing.copy(stories = updatedStories)
             } else {
               currentList.add(
                 0,
@@ -320,25 +495,29 @@ class ChatListViewModel(
               )
             }
             _storyGroups.value = currentList
-            if (saveToGalleryDefault) {
-              _actionMessage.value = MioCopy.STORY_SAVED_TO_GALLERY
-            }
+            syncOwnStoryViewsObservers(currentList)
+            _storyUploadError.value = null
+            _storyToastMessage.value = if (saveToGalleryDefault) "Shared and saved." else "Shared !"
             onDone()
           }.onFailure { err ->
-            _actionMessage.value = toHumanMessage(err, MioCopy.STORY_UPLOAD_ERROR)
+            _storyUploadError.value = toHumanMessage(err, MioCopy.STORY_UPLOAD_ERROR)
           }
         } finally {
           withContext(Dispatchers.IO) { prepared.cleanup() }
           _storyUploadStage.value = ImageUploadStage.IDLE
         }
+      } catch (e: CancellationException) {
+        _storyUploadStage.value = ImageUploadStage.IDLE
+        throw e
       } catch (e: Exception) {
         _storyUploadStage.value = ImageUploadStage.IDLE
-        _actionMessage.value = toHumanMessage(e, MioCopy.STORY_UPLOAD_ERROR)
+        _storyUploadError.value = toHumanMessage(e, MioCopy.STORY_UPLOAD_ERROR)
       }
     }
   }
 
   fun toggleStoryLike(story: StoryItem) {
+    if (story.ownerUid == currentUserId) return
     val service = storiesService ?: return
     val currentGroups = _storyGroups.value
     // Optimistically update UI state while guarding against duplicate UIDs
@@ -421,6 +600,7 @@ class ChatListViewModel(
   }
 
   private fun removeStoryFromState(storyId: String) {
+    ownStoryViewsJobs.remove(storyId)?.cancel()
     _storyGroups.value = _storyGroups.value.mapNotNull { group ->
       val remaining = group.stories.filter { it.id != storyId }
       if (remaining.isEmpty()) null else group.copy(stories = remaining)
@@ -502,6 +682,38 @@ class ChatListViewModel(
             chatId = chat.chatId,
             myUid = currentUserId,
             partnerPublicKey = chat.partnerPublicKey,
+          )
+        }
+      }
+    }
+  }
+
+  private fun syncOutgoingReceipts(chats: List<ChatThreadPreview>) {
+    for (chat in chats) {
+      if (chat.status != ChatRequestStatus.ACCEPTED || chat.isBlockedAny) continue
+      val isMine = chat.lastMessageSenderUid == currentUserId
+      val effectiveStatus = if (isMine) chat.lastMessageStatus else null
+      val partnerRepliedAtMs = if (chat.lastMessageSenderUid.isNotBlank() && !isMine) {
+        chat.lastMessageTimeMs
+      } else {
+        0L
+      }
+      val shouldSync = (isMine && (effectiveStatus == MessageStatus.DELIVERED || effectiveStatus == MessageStatus.READ)) ||
+        chat.partnerLastReadAtMs > 0L ||
+        partnerRepliedAtMs > 0L
+      if (!shouldSync) continue
+
+      val syncKey = "${effectiveStatus?.wire.orEmpty()}_${chat.lastMessageTimeMs}_${chat.partnerLastReadAtMs}_$partnerRepliedAtMs"
+      if (lastSyncedReceiptKeys[chat.chatId] != syncKey) {
+        lastSyncedReceiptKeys[chat.chatId] = syncKey
+        viewModelScope.launch {
+          chatService.syncOutgoingReceiptStatus(
+            chatId = chat.chatId,
+            myUid = currentUserId,
+            lastMessageStatus = effectiveStatus,
+            lastMessageTimeMs = chat.lastMessageTimeMs,
+            partnerLastReadAtMs = chat.partnerLastReadAtMs,
+            partnerRepliedAtMs = partnerRepliedAtMs,
           )
         }
       }

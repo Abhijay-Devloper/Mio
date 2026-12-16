@@ -92,6 +92,7 @@ fun MinimizedCallBanner(
   val subtitle = when (callState.status) {
     CallStatus.CONNECTED -> "${formatBannerDuration(elapsedSec)} • ${MioCopy.CALL_RETURN_TO_CALL}"
     CallStatus.RINGING -> "${MioCopy.CALL_BANNER_RINGING} • ${MioCopy.CALL_RETURN_TO_CALL}"
+    CallStatus.CONNECTING -> "${if (callState.isOutgoing) MioCopy.CALL_BANNER_CALLING else MioCopy.CALL_BANNER_CONNECTING} • ${MioCopy.CALL_RETURN_TO_CALL}"
     else -> "${MioCopy.CALL_BANNER_CONNECTING} • ${MioCopy.CALL_RETURN_TO_CALL}"
   }
 

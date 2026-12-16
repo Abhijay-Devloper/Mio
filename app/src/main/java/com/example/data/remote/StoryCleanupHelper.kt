@@ -46,11 +46,20 @@ class StoryCleanupHelper(
       return Result.success(Unit)
     }
     return try {
-      // 1. Delete Firestore document immediately when the caller owns it
+      // 1. Delete Firestore document (and its views subcollection) immediately when the caller owns it
       var firestoreErr: Throwable? = null
       if (isOwner) {
         try {
-          db.collection("stories").document(storyId).delete().await()
+          val storyRef = db.collection("stories").document(storyId)
+          val viewsSnap = runCatching {
+            storyRef.collection("views").limit(MioConstants.MAX_STORY_VIEWS_QUERY).get().await()
+          }.getOrNull()
+          if (viewsSnap != null && !viewsSnap.isEmpty) {
+            val batch = db.batch()
+            viewsSnap.documents.forEach { batch.delete(it.reference) }
+            runCatching { batch.commit().await() }
+          }
+          storyRef.delete().await()
         } catch (e: CancellationException) {
           throw e
         } catch (t: Throwable) {

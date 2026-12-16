@@ -71,6 +71,7 @@ class MoodFeedbackManager(private val context: Context) {
   }
 
   private fun playSound(mood: CatMood) {
+    var player: MediaPlayer? = null
     try {
       val rawResId = appContext.resources.getIdentifier(
         mood.soundAssetKey,
@@ -78,27 +79,38 @@ class MoodFeedbackManager(private val context: Context) {
         appContext.packageName,
       )
       if (rawResId != 0) {
-        val player = MediaPlayer.create(appContext, rawResId)
-        if (player != null) {
-          player.setAudioAttributes(
+        val openedPlayer = MediaPlayer().also { mp ->
+          player = mp
+          mp.setAudioAttributes(
             AudioAttributes.Builder()
               .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
               .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
               .build()
           )
-          player.setOnCompletionListener { it.release() }
-          player.setOnErrorListener { mp, _, _ ->
-            mp.release()
+          mp.setOnCompletionListener { completed ->
+            runCatching { completed.release() }
+          }
+          mp.setOnErrorListener { failed, _, _ ->
+            runCatching { failed.release() }
             true
           }
-          player.start()
+          appContext.resources.openRawResourceFd(rawResId)?.use { afd ->
+            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+          } ?: throw IllegalStateException("Missing raw audio descriptor")
+          mp.prepare()
+          mp.start()
+        }
+        if (openedPlayer.isPlaying) {
           return
         }
+        return
       }
       // Graceful non-crashing fallback chime when supplied raw cat audio assets are absent
       playSoftFallbackTone(mood)
     } catch (e: Exception) {
+      runCatching { player?.release() }
       Log.w(TAG, "Mood audio skipped safely for ${mood.soundAssetKey}: ${e.message}")
+      playSoftFallbackTone(mood)
     }
   }
 

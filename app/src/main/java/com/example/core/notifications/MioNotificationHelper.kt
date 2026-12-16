@@ -57,6 +57,8 @@ object MioNotificationHelper {
   const val EXTRA_CALL_TRANSPORT = "extra_notif_call_transport"
   const val EXTRA_CALL_CREATED_AT_MS = "extra_notif_call_created_at_ms"
 
+  @Volatile private var activeIncomingCallId: String? = null
+
   fun ensureChannels(context: Context) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val appCtx = context.applicationContext
@@ -183,10 +185,11 @@ object MioNotificationHelper {
   }
 
   @SuppressLint("MissingPermission")
-  fun showIncomingCallNotification(context: Context, invite: IncomingCallInvite) {
+  fun showIncomingCallNotification(context: Context, invite: IncomingCallInvite): Boolean {
     val appCtx = context.applicationContext
     ensureChannels(appCtx)
-    if (!canPostNotifications(appCtx)) return
+    if (!canPostNotifications(appCtx)) return false
+    if (activeIncomingCallId == invite.callId) return true
 
     val safeName = invite.callerName.ifBlank {
       invite.callerUsername.ifBlank { MioCopy.APP_NAME }
@@ -249,18 +252,21 @@ object MioNotificationHelper {
       .setTimeoutAfter(MioConstants.CALL_RING_TIMEOUT_MS)
       .setStyle(NotificationCompat.CallStyle.forIncomingCall(callerPerson, declinePending, answerPending))
       .setContentIntent(viewPending)
-      .setFullScreenIntent(viewPending, true)
+      .setFullScreenIntent(viewPending, canUseFullScreenIntent(appCtx))
       .build()
       .apply {
         flags = flags or Notification.FLAG_INSISTENT
       }
 
-    runCatching {
+    return runCatching {
       NotificationManagerCompat.from(appCtx).notify(INCOMING_CALL_NOTIFICATION_ID, notification)
-    }
+      activeIncomingCallId = invite.callId
+      true
+    }.getOrDefault(false)
   }
 
   fun cancelIncomingCallNotification(context: Context) {
+    activeIncomingCallId = null
     runCatching {
       NotificationManagerCompat.from(context.applicationContext)
         .cancel(INCOMING_CALL_NOTIFICATION_ID)
@@ -274,6 +280,7 @@ object MioNotificationHelper {
     senderName: String,
     isMood: Boolean,
     moodLabel: String?,
+    isVoice: Boolean = false,
   ) {
     val appCtx = context.applicationContext
     ensureChannels(appCtx)
@@ -281,11 +288,13 @@ object MioNotificationHelper {
     if (!MioConstants.SAFE_ID_REGEX.matches(chatId)) return
 
     val safeSender = senderName.trim().ifBlank { MioCopy.APP_NAME }
-    val body = if (isMood) {
-      val label = moodLabel?.trim().orEmpty()
-      if (label.isNotEmpty()) "${MioCopy.NOTIF_NEW_MOOD_TEXT} ($label)" else MioCopy.NOTIF_NEW_MOOD_TEXT
-    } else {
-      MioCopy.NOTIF_NEW_MESSAGE_TEXT
+    val body = when {
+      isVoice -> MioCopy.NOTIF_NEW_VOICE_TEXT
+      isMood -> {
+        val label = moodLabel?.trim().orEmpty()
+        if (label.isNotEmpty()) "${MioCopy.NOTIF_NEW_MOOD_TEXT} ($label)" else MioCopy.NOTIF_NEW_MOOD_TEXT
+      }
+      else -> MioCopy.NOTIF_NEW_MESSAGE_TEXT
     }
 
     val notificationId = MESSAGE_NOTIFICATION_ID_BASE + (chatId.hashCode() and 0x0FFF)

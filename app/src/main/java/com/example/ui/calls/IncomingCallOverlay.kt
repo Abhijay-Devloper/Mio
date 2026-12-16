@@ -125,12 +125,21 @@ fun IncomingCallOverlay(
               .background(MioColors.RoseAccent),
             contentAlignment = Alignment.Center,
           ) {
-            Text(
-              text = invite.callerName.take(1).uppercase(),
-              style = MaterialTheme.typography.headlineMedium,
-              color = MioColors.PureBlack,
-              fontWeight = FontWeight.Bold,
-            )
+            if (invite.callerAvatarUrl.isNotBlank()) {
+              coil.compose.AsyncImage(
+                model = invite.callerAvatarUrl,
+                contentDescription = invite.callerName,
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+              )
+            } else {
+              Text(
+                text = invite.callerName.take(1).uppercase(),
+                style = MaterialTheme.typography.headlineMedium,
+                color = MioColors.PureBlack,
+                fontWeight = FontWeight.Bold,
+              )
+            }
           }
         }
 

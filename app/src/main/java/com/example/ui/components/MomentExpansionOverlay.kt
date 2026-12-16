@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -245,16 +244,10 @@ fun MomentExpansionOverlay(
     triggerCompact()
   }
 
-  val imageBitmap = remember(card.imagePath) {
-    if (!card.imagePath.isNullOrBlank()) {
-      runCatching {
-        val file = File(card.imagePath)
-        if (file.exists()) {
-          BitmapFactory.decodeFile(file.absolutePath)
-        } else null
-      }.getOrNull()
-    } else null
-  }
+  val imageBitmap = rememberSampledLocalBitmap(
+    filePath = card.imagePath,
+    maxEdgePx = 1600,
+  )
   val fallbackPainter =
     if (imageBitmap == null && card.imageRes != 0) {
       painterResource(id = card.imageRes)
@@ -496,17 +489,10 @@ fun MomentExpansionOverlay(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              val avatarBitmap = remember(card.avatarPath) {
-                if (!card.avatarPath.isNullOrBlank()) {
-                  runCatching {
-                    val file = File(card.avatarPath)
-                    if (file.exists()) {
-                      val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                      BitmapFactory.decodeFile(file.absolutePath, opts)
-                    } else null
-                  }.getOrNull()
-                } else null
-              }
+              val avatarBitmap = rememberSampledLocalBitmap(
+                filePath = card.avatarPath,
+                maxEdgePx = 256,
+              )
               if (avatarBitmap != null) {
                 Image(
                   bitmap = avatarBitmap.asImageBitmap(),

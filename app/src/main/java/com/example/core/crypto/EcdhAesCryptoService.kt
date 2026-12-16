@@ -123,15 +123,29 @@ class EcdhAesCryptoService(
     val existingPub = prefs[publicKeyPref(uid)]
     val existingPriv = prefs[privateKeyPref(uid)]
     if (!existingPub.isNullOrBlank() && !existingPriv.isNullOrBlank()) {
-      // Ensure legacy unwrapped entries are transparently re-wrapped into Android Keystore
-      if (!existingPriv.startsWith(WRAPPED_PREFIX)) {
-        val rawBytes = Base64.decode(existingPriv, Base64.NO_WRAP)
-        val wrapped = keyProtector.wrap(keystoreAlias(uid), rawBytes)
-        context.cryptoDataStore.edit { mutable ->
-          mutable[privateKeyPref(uid)] = wrapped
+      val recoveredOk = runCatching {
+        if (!existingPriv.startsWith(WRAPPED_PREFIX)) {
+          val rawBytes = Base64.decode(existingPriv, Base64.NO_WRAP)
+          KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(rawBytes))
+          val wrapped = keyProtector.wrap(keystoreAlias(uid), rawBytes)
+          context.cryptoDataStore.edit { mutable ->
+            mutable[privateKeyPref(uid)] = wrapped
+          }
+        } else {
+          val unwrappedBytes = keyProtector.unwrap(keystoreAlias(uid), existingPriv)
+          KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(unwrappedBytes))
         }
+        decodePublicKey(existingPub)
+      }.isSuccess
+      if (recoveredOk) {
+        return@withContext existingPub
       }
-      return@withContext existingPub
+      // Keystore key invalidated after reboot/lock-screen/OS change; purge stale pair and regenerate.
+      runCatching { keyProtector.deleteKey(keystoreAlias(uid)) }
+      context.cryptoDataStore.edit { mutable ->
+        mutable.remove(privateKeyPref(uid))
+        mutable.remove(publicKeyPref(uid))
+      }
     }
 
     val kpg = KeyPairGenerator.getInstance("EC")

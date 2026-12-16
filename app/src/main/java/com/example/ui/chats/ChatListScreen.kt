@@ -1,6 +1,5 @@
 package com.example.ui.chats
 
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -12,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -58,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,11 +76,16 @@ import androidx.compose.ui.res.painterResource
 import com.example.R
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import coil.compose.AsyncImage
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
 import com.example.core.media.ImageUploadStage
@@ -89,6 +95,7 @@ import com.example.data.model.ChatThreadPreview
 import com.example.data.model.MessageStatus
 import com.example.data.model.OwnerStoryGroup
 import com.example.data.model.StoryItem
+import com.example.data.model.StoryViewRecord
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.model.UsernameClaim
@@ -111,8 +118,16 @@ fun ChatListScreen(
   myProfile: UserProfile,
   chatsState: UiState<List<ChatThreadPreview>>,
   storyGroups: List<OwnerStoryGroup> = emptyList(),
+  partnerAvatarUrls: Map<String, String> = emptyMap(),
+  storyViews: Map<String, Set<String>> = emptyMap(),
+  storyViewRecords: Map<String, List<StoryViewRecord>> = emptyMap(),
+  storyViewerProfiles: Map<String, UserProfile> = emptyMap(),
+  onRecordStoryView: (StoryItem) -> Unit = {},
+  onObserveActiveStory: (StoryItem?) -> Unit = {},
   storyUploadStage: ImageUploadStage = ImageUploadStage.IDLE,
+  storyUploadError: String? = null,
   storyViewerNotice: String? = null,
+  storyToastMessage: String? = null,
   saveToGalleryDefault: Boolean = true,
   searchResult: UsernameClaim?,
   searchError: String?,
@@ -135,11 +150,15 @@ fun ChatListScreen(
   onDeleteStory: (StoryItem) -> Unit = {},
   onSendStoryReply: (StoryItem, String) -> Unit = { _, _ -> },
   onClearStoryViewerNotice: () -> Unit = {},
+  onClearStoryToast: () -> Unit = {},
+  onClearStoryUploadError: () -> Unit = {},
   onRefreshStories: () -> Unit = {},
+  onOpenStoryGroup: ((String) -> Unit)? = null,
   onRetry: () -> Unit,
   onDismissActionMessage: () -> Unit,
 ) {
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   val scope = androidx.compose.runtime.rememberCoroutineScope()
   var showConnectDialog by rememberSaveable(initialOpenConnectDialog) { mutableStateOf(initialOpenConnectDialog) }
   var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -147,6 +166,7 @@ fun ChatListScreen(
   var confirmDeleteChatId by rememberSaveable { mutableStateOf<String?>(null) }
   var pendingStoryUri by remember { mutableStateOf<Uri?>(null) }
   var viewingStoryOwnerUid by rememberSaveable { mutableStateOf<String?>(null) }
+  var viewedStoryIds by rememberSaveable { mutableStateOf(setOf<String>()) }
   val listState = rememberLazyListState()
 
   // Zero-permission Photo Picker restricted to images only (excludes video & audio completely).
@@ -158,6 +178,7 @@ fun ChatListScreen(
       scope.launch {
         val valid = StoryGallerySaver.validateStoryImageFormat(context, uri)
         if (valid.isSuccess) {
+          onClearStoryUploadError()
           pendingStoryUri = uri
         } else {
           onInvalidStoryFormat(valid.exceptionOrNull()?.message ?: MioCopy.STORY_INVALID_FORMAT_ERROR)
@@ -170,26 +191,39 @@ fun ChatListScreen(
     onRefreshStories()
   }
 
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        onRefreshStories()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
+
   LaunchedEffect(initialOpenConnectDialog) {
     if (initialOpenConnectDialog) {
       showConnectDialog = true
     }
   }
 
-  val wallpaperBitmap = remember(chatWallpaperPath) {
-    if (!chatWallpaperPath.isNullOrBlank()) {
-      runCatching {
-        val file = File(chatWallpaperPath)
-        if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
-      }.getOrNull()
-    } else null
-  }
+  val wallpaperBitmap = com.example.ui.components.rememberSampledLocalBitmap(
+    filePath = chatWallpaperPath,
+    maxEdgePx = 1600,
+  )
 
-  Box(
+  BoxWithConstraints(
     modifier = Modifier
       .fillMaxSize()
       .background(MioColors.PureBlack),
   ) {
+    val targetHeaderHeight = if (constraints.hasBoundedHeight) {
+      (maxHeight * 0.40f).coerceAtLeast(216.dp)
+    } else {
+      366.dp
+    }
     Column(
       modifier = Modifier.fillMaxSize(),
       horizontalAlignment = Alignment.CenterHorizontally,
@@ -201,6 +235,10 @@ fun ChatListScreen(
           .fillMaxWidth(),
       ) {
         if (actionMessage != null) {
+          LaunchedEffect(actionMessage) {
+            kotlinx.coroutines.delay(4000L)
+            onDismissActionMessage()
+          }
           Surface(
             shape = RoundedCornerShape(MioRadii.md),
             color = MioColors.CardSurface,
@@ -211,12 +249,29 @@ fun ChatListScreen(
               .padding(horizontal = MioSpacing.md, vertical = MioSpacing.xs)
               .clickable { onDismissActionMessage() },
           ) {
-            Text(
-              text = actionMessage,
-              style = MaterialTheme.typography.bodyMedium,
-              color = MioColors.PrimaryText,
-              modifier = Modifier.padding(MioSpacing.sm),
-            )
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+              modifier = Modifier.padding(start = MioSpacing.sm, top = MioSpacing.xs, bottom = MioSpacing.xs, end = MioSpacing.xs),
+            ) {
+              Text(
+                text = actionMessage,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MioColors.PrimaryText,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(
+                onClick = onDismissActionMessage,
+                modifier = Modifier.size(36.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Outlined.Close,
+                  contentDescription = "Dismiss",
+                  tint = MioColors.MutedText,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
           }
         }
 
@@ -246,31 +301,37 @@ fun ChatListScreen(
 
             LazyColumn(
               state = listState,
-              modifier = Modifier.fillMaxSize(),
+              modifier = Modifier
+                .fillMaxSize()
+                .testTag("chat_list_lazy_column"),
               contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding() + 24.dp),
             ) {
-              // Top Rounded Header Card matching reference design ("Let's Stay Connected")
+              // Top Rounded Header Card covering 40% of the screen ("Let's Stay Connected")
               item(key = "top_header_card") {
-                val hasWallpaper = wallpaperBitmap != null
                 Box(
                   modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = if (hasWallpaper) 388.dp else 230.dp)
-                    .clip(RoundedCornerShape(bottomStart = 32.dp, bottomEnd = 32.dp))
-                    .background(MioColors.CardSurface),
+                    .height(targetHeaderHeight)
+                    .background(
+                      color = MioColors.CardSurface,
+                      shape = RoundedCornerShape(bottomStart = 32.dp, bottomEnd = 32.dp),
+                    )
+                    .testTag("chat_list_top_header_card"),
                 ) {
                   if (wallpaperBitmap != null) {
                     androidx.compose.foundation.Image(
                       bitmap = wallpaperBitmap.asImageBitmap(),
                       contentDescription = null,
                       contentScale = ContentScale.Crop,
-                      modifier = Modifier.matchParentSize(),
+                      modifier = Modifier
+                        .matchParentSize()
+                        .clip(RoundedCornerShape(bottomStart = 32.dp, bottomEnd = 32.dp)),
                     )
                     // Subtle upper fade for status bar legibility without covering the middle
                     Box(
                       modifier = Modifier
                         .fillMaxWidth()
-                        .height(84.dp)
+                        .height((targetHeaderHeight * 0.24f).coerceAtMost(84.dp))
                         .align(Alignment.TopCenter)
                         .background(
                           Brush.verticalGradient(
@@ -282,8 +343,9 @@ fun ChatListScreen(
                     Box(
                       modifier = Modifier
                         .fillMaxWidth()
-                        .height(225.dp)
+                        .height(targetHeaderHeight * 0.65f)
                         .align(Alignment.BottomCenter)
+                        .clip(RoundedCornerShape(bottomStart = 32.dp, bottomEnd = 32.dp))
                         .background(
                           Brush.verticalGradient(
                             colors = listOf(
@@ -299,73 +361,97 @@ fun ChatListScreen(
 
                   Column(
                     modifier = Modifier
-                      .fillMaxWidth()
+                      .fillMaxSize()
                       .statusBarsPadding()
-                      .padding(
-                        top = if (hasWallpaper) MioSpacing.wallpaperHeaderTopOffset else MioSpacing.md,
-                        start = MioSpacing.md,
-                        end = MioSpacing.md,
-                        bottom = MioSpacing.lg,
-                      ),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                      .padding(bottom = 16.dp),
+                    verticalArrangement = Arrangement.Top,
                   ) {
-                    // Large Bold Heading: "Let's Stay Connected" + top-right Connect action
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    // Large Bold Heading: "Let's Stay Connected" (~0.5cm above the story circles)
                     Row(
-                      modifier = Modifier.fillMaxWidth(),
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
                       verticalAlignment = Alignment.Top,
                       horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                       Text(
-                        text = "Let's Stay\nConnected",
+                        text = "Let's Stay\nConnected !",
                         style = MaterialTheme.typography.headlineLarge.copy(
                           fontSize = 32.sp,
                           fontWeight = FontWeight.Bold,
                           lineHeight = 36.sp,
                         ),
                         color = MioColors.PrimaryText,
+                        modifier = Modifier.testTag("chat_list_header_title"),
                       )
-
-                      IconButton(
-                        onClick = { showConnectDialog = true },
-                        modifier = Modifier
-                          .size(44.dp)
-                          .clip(CircleShape)
-                          .background(MioColors.PureBlack.copy(alpha = 0.45f))
-                          .testTag("chat_list_connect_button"),
-                      ) {
-                        Icon(
-                          imageVector = Icons.Outlined.PersonAdd,
-                          contentDescription = MioCopy.CONNECT_CTA,
-                          tint = Color.White,
-                          modifier = Modifier.size(22.dp),
-                        )
-                      }
                     }
 
-                    // Horizontal 24-Hour Stories Row: dashed "+" button first, followed by active stories
-                    LazyRow(
-                      horizontalArrangement = Arrangement.spacedBy(MioSpacing.md),
-                      modifier = Modifier.fillMaxWidth(),
-                    ) {
-                      item(key = "add_story_dashed_circle") {
-                        DashedAddStoryButton(
-                          uploadStage = storyUploadStage,
-                          onClick = {
-                            // Photo-only picker (.png, .jpg, .jpeg, .gif); video/audio excluded in Phase 1
-                            storyPhotoPickerLauncher.launch(
-                              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                          },
-                        )
-                      }
+                    // 13dp spacer + 6dp top inset inside the 78dp circle item = 19dp (~0.3 cm) above the 66dp circle
+                    Spacer(modifier = Modifier.height(13.dp))
 
-                      items(storyGroups, key = { "story_${it.ownerUid}" }) { group ->
-                        StoryOwnerAvatarItem(
-                          group = group,
-                          isOwn = group.ownerUid == myProfile.uid,
+                    val myStoryGroup = storyGroups.firstOrNull { it.ownerUid == myProfile.uid }
+                    val sortedAcceptedChats = acceptedChats.sortedByDescending { chat ->
+                      val group = storyGroups.firstOrNull { it.ownerUid == chat.partnerUid }
+                      group != null && group.stories.isNotEmpty()
+                    }
+
+                    // Horizontal 24-Hour Stories Row: own story item first, followed by chat partners sorted with active stories at the start
+                    LazyRow(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .wrapContentHeight(),
+                      contentPadding = PaddingValues(horizontal = 16.dp),
+                      horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        item(key = "own_story_item") {
+                          OwnStoryStripItem(
+                            myProfile = myProfile,
+                            myStoryGroup = myStoryGroup,
+                            uploadStage = storyUploadStage,
+                            viewedStoryIds = viewedStoryIds,
+                            onClickAdd = {
+                              storyPhotoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                              )
+                            },
+                            onClickView = {
+                              if (myStoryGroup != null) {
+                                viewedStoryIds = viewedStoryIds + myStoryGroup.stories.map { it.id }
+                                onRefreshStories()
+                                onClearStoryViewerNotice()
+                                if (onOpenStoryGroup != null) {
+                                  onOpenStoryGroup(myStoryGroup.ownerUid)
+                                } else {
+                                  viewingStoryOwnerUid = myStoryGroup.ownerUid
+                                }
+                              }
+                            },
+                          )
+                        }
+
+                      items(sortedAcceptedChats, key = { "chat_partner_story_${it.chatId}" }) { chat ->
+                        val group = storyGroups.firstOrNull { it.ownerUid == chat.partnerUid }
+                        val hasStory = group != null && group.stories.isNotEmpty()
+                        val isViewed = hasStory && group != null && group.stories.all { viewedStoryIds.contains(it.id) }
+                        ChatPartnerStoryItem(
+                          chat = chat,
+                          storyGroup = group,
+                          partnerAvatarUrl = partnerAvatarUrls[chat.partnerUid].orEmpty(),
+                          isViewed = isViewed,
                           onClick = {
-                            onClearStoryViewerNotice()
-                            viewingStoryOwnerUid = group.ownerUid
+                            if (hasStory && group != null) {
+                              viewedStoryIds = viewedStoryIds + group.stories.map { it.id }
+                              onClearStoryViewerNotice()
+                              if (onOpenStoryGroup != null) {
+                                onOpenStoryGroup(group.ownerUid)
+                              } else {
+                                viewingStoryOwnerUid = group.ownerUid
+                              }
+                            } else {
+                              onOpenChat(chat.chatId, false)
+                            }
                           },
                         )
                       }
@@ -421,9 +507,12 @@ fun ChatListScreen(
                 }
 
                 items(activeAndOutgoing, key = { it.chatId }) { chat ->
+                  val resolvedPartnerAvatar = partnerAvatarUrls[chat.partnerUid].orEmpty()
+                    .ifBlank { storyGroups.firstOrNull { it.ownerUid == chat.partnerUid }?.ownerAvatarUrl.orEmpty() }
                   ChatListRow(
                     chat = chat,
                     myUid = myProfile.uid,
+                    partnerAvatarUrl = resolvedPartnerAvatar,
                     onClick = { onOpenChat(chat.chatId, false) },
                     onAvatarClick = {
                       onOpenUserProfile(chat.partnerUid, chat.partnerUsername, chat.partnerDisplayName)
@@ -576,17 +665,26 @@ fun ChatListScreen(
       imageUri = uri,
       saveToGalleryDefault = saveToGalleryDefault,
       uploadStage = storyUploadStage,
-      onDismiss = { pendingStoryUri = null },
+      uploadError = storyUploadError,
+      onDismiss = {
+        onClearStoryUploadError()
+        pendingStoryUri = null
+      },
       onConfirmPost = {
         onPostStory(uri) {
+          onClearStoryUploadError()
           pendingStoryUri = null
         }
       },
     )
   }
 
-  val activeStoryGroup = viewingStoryOwnerUid?.let { uid ->
-    storyGroups.firstOrNull { it.ownerUid == uid }
+  val activeStoryGroup = if (onOpenStoryGroup == null) {
+    viewingStoryOwnerUid?.let { uid ->
+      storyGroups.firstOrNull { it.ownerUid == uid }
+    }
+  } else {
+    null
   }
   if (activeStoryGroup != null) {
     val canReply = allSuccessChats.any {
@@ -599,14 +697,60 @@ fun ChatListScreen(
       myUid = myProfile.uid,
       canReplyInChat = canReply,
       replyStatusNotice = storyViewerNotice,
+      allStoryViews = storyViews,
+      allStoryViewRecords = storyViewRecords,
+      viewerProfiles = storyViewerProfiles,
+      onRecordStoryView = onRecordStoryView,
+      onObserveActiveStory = onObserveActiveStory,
+      allChats = allSuccessChats,
+      myProfile = myProfile,
+      onOpenViewerProfile = onOpenUserProfile,
       onDismiss = {
+        onObserveActiveStory(null)
         onClearStoryViewerNotice()
         viewingStoryOwnerUid = null
       },
       onToggleLike = onToggleStoryLike,
       onDeleteStory = onDeleteStory,
       onSendReply = onSendStoryReply,
+      allGroups = storyGroups,
+      onSwitchGroup = { nextGroup ->
+        onClearStoryViewerNotice()
+        viewingStoryOwnerUid = nextGroup.ownerUid
+      },
     )
+  }
+
+  storyToastMessage?.let { msg ->
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Transparent),
+      contentAlignment = Alignment.Center,
+    ) {
+      Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Color.Black.copy(alpha = 0.75f),
+        modifier = Modifier
+          .padding(16.dp)
+          .testTag("story_toast_overlay"),
+      ) {
+        Text(
+          text = msg,
+          style = MaterialTheme.typography.bodySmall.copy(
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+          ),
+          color = Color.White,
+          textAlign = TextAlign.Center,
+          modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+        )
+      }
+    }
+    LaunchedEffect(msg) {
+      kotlinx.coroutines.delay(1750L)
+      onClearStoryToast()
+    }
   }
 }
 
@@ -680,6 +824,7 @@ private fun IncomingRequestCard(
 private fun ChatListRow(
   chat: ChatThreadPreview,
   myUid: String,
+  partnerAvatarUrl: String = "",
   onClick: () -> Unit,
   onAvatarClick: () -> Unit = {},
   onLongClick: () -> Unit,
@@ -717,18 +862,35 @@ private fun ChatListRow(
       Box(
         modifier = Modifier
           .size(48.dp)
-          .clip(CircleShape)
-          .clickable(onClick = onAvatarClick)
           .testTag("chat_row_avatar_${chat.chatId}"),
       ) {
         Box(
           modifier = Modifier
             .size(48.dp)
             .clip(CircleShape)
-            .background(MioColors.PureBlack),
+            .background(MioColors.PureBlack)
+            .clickable(onClick = onAvatarClick),
           contentAlignment = Alignment.Center,
         ) {
-          if (chat.isMipActive) {
+          if (partnerAvatarUrl.isNotBlank()) {
+            var imageLoaded by remember(partnerAvatarUrl) { mutableStateOf(false) }
+            if (!imageLoaded) {
+              Icon(
+                painter = painterResource(id = R.drawable.ic_chat_avatar),
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(24.dp),
+              )
+            }
+            AsyncImage(
+              model = partnerAvatarUrl,
+              contentDescription = chat.partnerDisplayName,
+              contentScale = ContentScale.Crop,
+              onSuccess = { imageLoaded = true },
+              onError = { imageLoaded = false },
+              modifier = Modifier.fillMaxSize(),
+            )
+          } else if (chat.isMipActive) {
             WaxSealEmblem(size = 36.dp)
           } else {
             Icon(
@@ -737,6 +899,11 @@ private fun ChatListRow(
               tint = Color.White,
               modifier = Modifier.size(24.dp),
             )
+          }
+        }
+        if (partnerAvatarUrl.isNotBlank() && chat.isMipActive) {
+          Box(modifier = Modifier.align(Alignment.TopEnd)) {
+            WaxSealEmblem(size = 16.dp)
           }
         }
         // Green online status dot from RTDB /status/{partnerUid}
@@ -776,15 +943,52 @@ private fun ChatListRow(
 
         Spacer(Modifier.height(2.dp))
 
-        Text(
-          text = previewText,
-          style = MaterialTheme.typography.bodyMedium.copy(
-            fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal,
-          ),
-          color = if (chat.partnerTyping) MioColors.RoseAccent else MioColors.MutedText,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        val statusToShow = chat.lastMessageStatus?.takeIf {
+          isMe &&
+            chat.status == ChatRequestStatus.ACCEPTED &&
+            !chat.isBlockedAny &&
+            !chat.partnerTyping &&
+            chat.lastMessageTimeMs > 0L
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          Text(
+            text = previewText,
+            style = MaterialTheme.typography.bodyMedium.copy(
+              fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal,
+            ),
+            color = if (chat.partnerTyping) MioColors.RoseAccent else MioColors.MutedText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+          )
+          if (statusToShow != null) {
+            val status = statusToShow
+            if (previewText.isNotBlank()) {
+              Text(
+                text = "·",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MioColors.MutedText,
+              )
+            }
+            Text(
+              text = status.label,
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.sp,
+                fontWeight = if (status == MessageStatus.READ) FontWeight.SemiBold else FontWeight.Normal,
+              ),
+              color = when (status) {
+                MessageStatus.READ -> MioColors.TwilightBlue
+                MessageStatus.FAILED -> MioColors.DangerEmber
+                else -> MioColors.MutedText
+              },
+              modifier = Modifier.testTag("chat_list_status_${chat.chatId}"),
+            )
+          }
+        }
       }
 
       // Right-aligned column: timestamp top, unread pill below
