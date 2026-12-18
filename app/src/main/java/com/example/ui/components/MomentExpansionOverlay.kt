@@ -502,7 +502,7 @@ fun MomentExpansionOverlay(
                 )
               } else if (!card.avatarUrl.isNullOrBlank()) {
                 AsyncImage(
-                  model = card.avatarUrl,
+                  model = rememberCachedAvatarRequest(url = card.avatarUrl.orEmpty(), sizeDp = 32.dp),
                   contentDescription = null,
                   contentScale = ContentScale.Crop,
                   modifier = Modifier.size(32.dp).clip(CircleShape),
@@ -576,7 +576,7 @@ fun MomentExpansionOverlay(
               )
             } else if (!card.imageUrl.isNullOrBlank()) {
               AsyncImage(
-                model = card.imageUrl,
+                model = rememberCachedMediaRequest(url = card.imageUrl.orEmpty(), maxEdgePx = 1440),
                 contentDescription = card.contentDescription,
                 contentScale = imageScale,
                 modifier = Modifier.fillMaxSize(),

@@ -125,6 +125,9 @@ import com.example.data.model.OwnerStoryGroup
 import com.example.data.model.StoryItem
 import com.example.data.model.StoryViewRecord
 import com.example.data.model.UserProfile
+import com.example.ui.components.rememberCachedAvatarRequest
+import com.example.ui.components.rememberCachedMediaRequest
+import com.example.ui.components.rememberCachedThumbnailRequest
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
@@ -383,7 +386,6 @@ private fun StoryAvatarCircle(
   contentDescription: String,
   size: androidx.compose.ui.unit.Dp = 66.dp,
 ) {
-  var imageLoaded by remember(avatarUrl) { mutableStateOf(false) }
   Box(
     modifier = Modifier
       .size(size)
@@ -393,20 +395,17 @@ private fun StoryAvatarCircle(
   ) {
     val iconSize = (size.value * 0.52f).coerceAtLeast(14f).dp
     if (avatarUrl.isNotBlank()) {
-      if (!imageLoaded) {
-        Icon(
-          painter = painterResource(id = R.drawable.ic_chat_avatar),
-          contentDescription = null,
-          tint = Color.White,
-          modifier = Modifier.size(iconSize),
-        )
-      }
+      val avatarRequest = rememberCachedAvatarRequest(url = avatarUrl, sizeDp = size)
+      Icon(
+        painter = painterResource(id = R.drawable.ic_chat_avatar),
+        contentDescription = null,
+        tint = Color.White,
+        modifier = Modifier.size(iconSize),
+      )
       AsyncImage(
-        model = avatarUrl,
+        model = avatarRequest,
         contentDescription = contentDescription,
         contentScale = ContentScale.Crop,
-        onSuccess = { imageLoaded = true },
-        onError = { imageLoaded = false },
         modifier = Modifier.fillMaxSize().clip(CircleShape),
       )
     } else {
@@ -886,10 +885,11 @@ fun StoryViewerDialog(
           contentAlignment = Alignment.Center,
         ) {
           // 3. CENTER STORY MEDIA
+          val storyMediaRequest = rememberCachedMediaRequest(url = currentStory.imageUrl, maxEdgePx = 1440)
           val isNineSixteen = imageAspectRatio in 0.50f..0.62f
           if (isNineSixteen) {
             AsyncImage(
-              model = currentStory.imageUrl,
+              model = storyMediaRequest,
               contentDescription = "${group.ownerDisplayName}'s story",
               contentScale = ContentScale.Crop,
               onSuccess = { state ->
@@ -908,7 +908,7 @@ fun StoryViewerDialog(
               contentAlignment = Alignment.Center,
             ) {
               AsyncImage(
-                model = currentStory.imageUrl,
+                model = storyMediaRequest,
                 contentDescription = "${group.ownerDisplayName}'s story",
                 contentScale = ContentScale.Fit,
                 onSuccess = { state ->
@@ -1003,8 +1003,9 @@ fun StoryViewerDialog(
                     contentAlignment = Alignment.Center,
                   ) {
                     if (group.ownerAvatarUrl.isNotBlank()) {
+                      val viewerHeaderAvatarRequest = rememberCachedAvatarRequest(url = group.ownerAvatarUrl, sizeDp = 32.dp)
                       AsyncImage(
-                        model = group.ownerAvatarUrl,
+                        model = viewerHeaderAvatarRequest,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize().clip(CircleShape),
@@ -2161,8 +2162,13 @@ private fun InstagramStoryViewersSheetContent(
             .clickable { onSelectSlide(idx) }
             .testTag("story_activity_slide_thumb_$idx"),
         ) {
+          val thumbRequest = rememberCachedThumbnailRequest(
+            url = slide.imageUrl,
+            widthDp = 54.dp,
+            heightDp = 84.dp,
+          )
           AsyncImage(
-            model = slide.imageUrl,
+            model = thumbRequest,
             contentDescription = "Story ${idx + 1}",
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),

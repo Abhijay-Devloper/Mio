@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -101,6 +102,12 @@ interface ChatService {
   suspend fun setTyping(chatId: String, myUid: String, typing: Boolean)
   suspend fun acknowledgeIncomingDelivery(chatId: String, myUid: String, partnerPublicKey: String)
   suspend fun toggleReaction(chatId: String, messageId: String, myUid: String, emoji: String): Result<Unit>
+  suspend fun editMessage(
+    chatId: String,
+    messageId: String,
+    myUid: String,
+    newText: String,
+  ): Result<Unit> = Result.success(Unit)
   suspend fun deleteMessageForMe(chatId: String, messageId: String, myUid: String): Result<Unit>
   suspend fun deleteMessageForEveryone(chatId: String, messageId: String, myUid: String): Result<Unit>
   suspend fun clearChatMessages(chatId: String, myUid: String): Result<Unit>
@@ -234,17 +241,26 @@ class FirebaseChatRepository(
         if (auth.currentUser?.uid == myUid) {
           handleFirestoreError(root, OperationType.LIST, path)
         }
-        throw error
+        if (isOfflineOrNetworkError(root)) {
+          emit(Unit)
+        } else {
+          throw error
+        }
       }
+      .onStart { emit(Unit) }
 
     val localFlow = localMessageDao.observeChatMessages(chatId, myUid)
       .map { entities ->
         entities.filter { entity ->
           val isReaction = entity.type == "reaction" || entity.id.startsWith("rx_")
+          val isDeleteEvent = entity.id.startsWith("del_")
+          val isEditEvent = entity.id.startsWith("edit_")
+          if (isReaction || isDeleteEvent || isEditEvent) return@filter false
+          if (entity.deletedForEveryone) return@filter true
           val isBlankText = entity.type == "text" && entity.textBody.isBlank() && entity.reactionsJson == "{}"
           val isBlankVoice = entity.type == "voice" && entity.audioFilePath.isNullOrBlank() && entity.audioDurationMs <= 0L && entity.reactionsJson == "{}"
           val isBlankGeneral = entity.type.isBlank() || (entity.textBody.isBlank() && entity.type == "text" && entity.audioFilePath.isNullOrBlank() && entity.moodId == null && entity.reactionsJson == "{}")
-          !isReaction && !isBlankText && !isBlankVoice && !isBlankGeneral
+          !isBlankText && !isBlankVoice && !isBlankGeneral
         }.map { entityToDomain(it) }
       }
 
@@ -270,13 +286,25 @@ class FirebaseChatRepository(
       val memClearedAt = localClearedWatermarks[clearedKey(myUid, chatId)] ?: 0L
       val clearedAtMs = maxOf(storedClearedAt, memClearedAt)
 
+      val regularDocs = mutableListOf<ChatMessageDoc>()
+      val reactionEventDocs = mutableListOf<ChatMessageDoc>()
+      val editEventDocs = mutableListOf<ChatMessageDoc>()
+      val deleteEventDocs = mutableListOf<ChatMessageDoc>()
       for (doc in remoteDocs) {
-        if (doc.type == "reaction" || doc.id.startsWith("rx_")) {
-          continue
+        when {
+          doc.type == "reaction" || doc.id.startsWith("rx_") -> reactionEventDocs.add(doc)
+          doc.id.startsWith("edit_") -> editEventDocs.add(doc)
+          doc.id.startsWith("del_") -> deleteEventDocs.add(doc)
+          else -> regularDocs.add(doc)
         }
+      }
+
+      // Pass 1: Sync regular chat messages first so any same-batch rx_/del_ events find their target in Room
+      for (doc in regularDocs.sortedBy { it.createdAt?.toDate()?.time ?: 0L }) {
         val existingLocal = localMessageDao.getById(doc.id, myUid)
         val docTimeMs = doc.createdAt?.toDate()?.time ?: 0L
         val deletedByClear = clearedAtMs > 0L && docTimeMs in 1L..clearedAtMs
+        val isDeletedForEveryone = doc.deletedForEveryone || (existingLocal?.deletedForEveryone == true)
         val deletedForMe = (myUid in doc.deletedFor) ||
           (existingLocal?.deletedForMe == true) ||
           deletedByClear
@@ -284,7 +312,7 @@ class FirebaseChatRepository(
           if (existingLocal != null) {
             localMessageDao.deleteById(doc.id, myUid)
           }
-          if (deletedByClear && doc.recipientUid == myUid && !doc.deletedForEveryone) {
+          if (deletedByClear && doc.recipientUid == myUid && !isDeletedForEveryone) {
             staleClearedIncomingIds.add(doc.id)
           }
           continue
@@ -299,10 +327,13 @@ class FirebaseChatRepository(
         var replyStoryImageUrl = existingLocal?.replyStoryImageUrl
         var audioFilePath = existingLocal?.audioFilePath
         var audioDurationMs = existingLocal?.audioDurationMs ?: 0L
+        var editedAtMs = existingLocal?.editedAtMs ?: 0L
         var decryptedOk = true
+        var handledAsControlEvent = false
 
-        if (doc.deletedForEveryone) {
+        if (isDeletedForEveryone) {
           textBody = ""
+          editedAtMs = 0L
           replyId = null
           replySender = null
           replySnippet = null
@@ -322,21 +353,57 @@ class FirebaseChatRepository(
             try {
               val jsonStr = cryptoService.decrypt(doc.ciphertext, doc.nonce, partnerPublicKey, myUid)
               val parsed = parseDecryptedPayload(jsonStr)
-              textBody = parsed.text
-              replyId = parsed.replyToId
-              replySender = parsed.replyToSender
-              replySnippet = parsed.replyToSnippet
-              replyStoryId = parsed.replyStoryId
-              replyStoryImageUrl = parsed.replyStoryImageUrl
-              if (doc.type == "voice") {
-                audioDurationMs = parsed.durationMs
-                if (parsed.audioBase64.isNotBlank()) {
-                  val targetFile = resolveVoiceNoteFile(chatId, doc.id)
-                  if (targetFile != null) {
-                    val decoded = Base64.decode(parsed.audioBase64, Base64.DEFAULT)
-                    targetFile.parentFile?.mkdirs()
-                    targetFile.writeBytes(decoded)
-                    audioFilePath = targetFile.absolutePath
+              if (parsed.eventType == DELETE_FOR_EVERYONE_EVENT && !parsed.targetMessageId.isNullOrBlank()) {
+                handledAsControlEvent = true
+                if (doc.recipientUid == myUid) {
+                  val targetLocal = localMessageDao.getById(parsed.targetMessageId, myUid)
+                  if (targetLocal != null && targetLocal.senderUid == doc.senderUid) {
+                    deleteAudioFileQuietly(targetLocal.audioFilePath)
+                    localMessageDao.markDeletedForEveryone(parsed.targetMessageId, myUid)
+                  }
+                  incomingSavedRelayDocs.add(doc)
+                }
+              } else if (parsed.eventType == REACTION_TOGGLE_EVENT && !parsed.targetMessageId.isNullOrBlank()) {
+                handledAsControlEvent = true
+                if (doc.recipientUid == myUid) {
+                  applyIncomingReaction(
+                    targetMessageId = parsed.targetMessageId,
+                    myUid = myUid,
+                    reactorUid = doc.senderUid,
+                    emoji = parsed.emoji,
+                  )
+                  incomingSavedRelayDocs.add(doc)
+                }
+              } else if (parsed.eventType == EDIT_MESSAGE_EVENT && !parsed.targetMessageId.isNullOrBlank()) {
+                handledAsControlEvent = true
+                if (doc.recipientUid == myUid && parsed.text.isNotBlank()) {
+                  val editTs = parsed.eventTimestampMs.takeIf { it > 0L } ?: timestampMs
+                  applyIncomingEdit(
+                    targetMessageId = parsed.targetMessageId,
+                    myUid = myUid,
+                    editorUid = doc.senderUid,
+                    newText = parsed.text.take(MioConstants.MAX_MESSAGE_LENGTH),
+                    editedAtMs = editTs,
+                  )
+                  incomingSavedRelayDocs.add(doc)
+                }
+              } else {
+                textBody = parsed.text
+                replyId = parsed.replyToId
+                replySender = parsed.replyToSender
+                replySnippet = parsed.replyToSnippet
+                replyStoryId = parsed.replyStoryId
+                replyStoryImageUrl = parsed.replyStoryImageUrl
+                if (doc.type == "voice") {
+                  audioDurationMs = parsed.durationMs
+                  if (parsed.audioBase64.isNotBlank()) {
+                    val targetFile = resolveVoiceNoteFile(chatId, doc.id)
+                    if (targetFile != null) {
+                      val decoded = Base64.decode(parsed.audioBase64, Base64.DEFAULT)
+                      targetFile.parentFile?.mkdirs()
+                      targetFile.writeBytes(decoded)
+                      audioFilePath = targetFile.absolutePath
+                    }
                   }
                 }
               }
@@ -350,10 +417,14 @@ class FirebaseChatRepository(
           }
         }
 
+        if (handledAsControlEvent) {
+          continue
+        }
+
         val resolvedStatus = if (
           doc.recipientUid == myUid &&
           decryptedOk &&
-          !doc.deletedForEveryone &&
+          !isDeletedForEveryone &&
           doc.status == MessageStatus.SENT.wire
         ) {
           MessageStatus.DELIVERED.wire
@@ -361,14 +432,14 @@ class FirebaseChatRepository(
           doc.status
         }
 
-        if (doc.recipientUid == myUid && decryptedOk && !doc.deletedForEveryone) {
+        if (doc.recipientUid == myUid && decryptedOk && !isDeletedForEveryone) {
           incomingSavedRelayDocs.add(doc)
         }
 
-        val reactionsJson = if (doc.deletedForEveryone) {
+        val reactionsJson = if (isDeletedForEveryone) {
           "{}"
         } else {
-          JSONObject(doc.reactions).toString()
+          mergeReactionsJson(existingLocal?.reactionsJson, doc.reactions, myUid)
         }
 
         entitiesToUpsert.add(
@@ -388,11 +459,12 @@ class FirebaseChatRepository(
             replyStoryImageUrl = replyStoryImageUrl,
             status = resolvedStatus,
             deletedForMe = deletedForMe,
-            deletedForEveryone = doc.deletedForEveryone,
+            deletedForEveryone = isDeletedForEveryone,
             reactionsJson = reactionsJson,
             timestampMs = timestampMs,
             audioFilePath = audioFilePath,
             audioDurationMs = audioDurationMs,
+            editedAtMs = editedAtMs,
           )
         )
       }
@@ -401,7 +473,133 @@ class FirebaseChatRepository(
         localMessageDao.upsertAll(entitiesToUpsert)
       }
 
-      val latestIncomingMs = remoteDocs
+      // Pass 2: Decrypt and apply incoming encrypted reaction events (rx_*) in chronological order
+      if (reactionEventDocs.isNotEmpty()) {
+        data class PendingReaction(
+          val doc: ChatMessageDoc,
+          val createdAtMs: Long,
+          val parsed: ParsedPayload,
+        )
+        val pendingReactions = mutableListOf<PendingReaction>()
+        for (doc in reactionEventDocs) {
+          if (doc.recipientUid != myUid) continue
+          if (myUid in doc.deletedFor) {
+            incomingSavedRelayDocs.add(doc)
+            continue
+          }
+          if (doc.ciphertext.isBlank() || doc.nonce.isBlank() || partnerPublicKey.isBlank()) {
+            continue
+          }
+          runCatching {
+            val jsonStr = cryptoService.decrypt(doc.ciphertext, doc.nonce, partnerPublicKey, myUid)
+            parseDecryptedPayload(jsonStr)
+          }.onSuccess { parsed ->
+            pendingReactions.add(
+              PendingReaction(
+                doc = doc,
+                createdAtMs = doc.createdAt?.toDate()?.time ?: 0L,
+                parsed = parsed,
+              )
+            )
+            incomingSavedRelayDocs.add(doc)
+          }.onFailure { err ->
+            Log.w(TAG, "Unable to process reaction event ${doc.id}: ${err.javaClass.simpleName}")
+            incomingSavedRelayDocs.add(doc)
+          }
+        }
+        pendingReactions
+          .sortedWith(compareBy<PendingReaction>({ it.createdAtMs }, { it.parsed.eventTimestampMs }))
+          .forEach { entry ->
+            val targetId = entry.parsed.targetMessageId
+            if (entry.parsed.eventType == REACTION_TOGGLE_EVENT && !targetId.isNullOrBlank()) {
+              applyIncomingReaction(
+                targetMessageId = targetId,
+                myUid = myUid,
+                reactorUid = entry.doc.senderUid,
+                emoji = entry.parsed.emoji,
+              )
+            }
+          }
+      }
+
+      // Pass 3: Decrypt and apply incoming encrypted edit events (edit_*) in chronological order
+      if (editEventDocs.isNotEmpty()) {
+        data class PendingEdit(
+          val doc: ChatMessageDoc,
+          val createdAtMs: Long,
+          val parsed: ParsedPayload,
+        )
+        val pendingEdits = mutableListOf<PendingEdit>()
+        for (doc in editEventDocs) {
+          if (doc.recipientUid != myUid) continue
+          if (myUid in doc.deletedFor) {
+            incomingSavedRelayDocs.add(doc)
+            continue
+          }
+          if (doc.ciphertext.isBlank() || doc.nonce.isBlank() || partnerPublicKey.isBlank()) {
+            continue
+          }
+          runCatching {
+            val jsonStr = cryptoService.decrypt(doc.ciphertext, doc.nonce, partnerPublicKey, myUid)
+            parseDecryptedPayload(jsonStr)
+          }.onSuccess { parsed ->
+            pendingEdits.add(
+              PendingEdit(
+                doc = doc,
+                createdAtMs = doc.createdAt?.toDate()?.time ?: 0L,
+                parsed = parsed,
+              )
+            )
+            incomingSavedRelayDocs.add(doc)
+          }.onFailure { err ->
+            Log.w(TAG, "Unable to process edit event ${doc.id}: ${err.javaClass.simpleName}")
+            incomingSavedRelayDocs.add(doc)
+          }
+        }
+        pendingEdits
+          .sortedWith(compareBy<PendingEdit>({ it.createdAtMs }, { it.parsed.eventTimestampMs }))
+          .forEach { entry ->
+            val targetId = entry.parsed.targetMessageId
+            if (
+              entry.parsed.eventType == EDIT_MESSAGE_EVENT &&
+              !targetId.isNullOrBlank() &&
+              entry.parsed.text.isNotBlank()
+            ) {
+              val editTs = entry.parsed.eventTimestampMs.takeIf { it > 0L }
+                ?: entry.createdAtMs.takeIf { it > 0L }
+                ?: System.currentTimeMillis()
+              applyIncomingEdit(
+                targetMessageId = targetId,
+                myUid = myUid,
+                editorUid = entry.doc.senderUid,
+                newText = entry.parsed.text.take(MioConstants.MAX_MESSAGE_LENGTH),
+                editedAtMs = editTs,
+              )
+            }
+          }
+      }
+
+      // Pass 4: Decrypt and apply incoming encrypted delete-for-everyone events (del_*)
+      for (doc in deleteEventDocs.sortedBy { it.createdAt?.toDate()?.time ?: 0L }) {
+        if (doc.recipientUid == myUid && doc.ciphertext.isNotBlank() && doc.nonce.isNotBlank() && partnerPublicKey.isNotBlank()) {
+          runCatching {
+            val jsonStr = cryptoService.decrypt(doc.ciphertext, doc.nonce, partnerPublicKey, myUid)
+            val parsed = parseDecryptedPayload(jsonStr)
+            if (parsed.eventType == DELETE_FOR_EVERYONE_EVENT && !parsed.targetMessageId.isNullOrBlank()) {
+              val targetLocal = localMessageDao.getById(parsed.targetMessageId, myUid)
+              if (targetLocal != null && targetLocal.senderUid == doc.senderUid) {
+                deleteAudioFileQuietly(targetLocal.audioFilePath)
+                localMessageDao.markDeletedForEveryone(parsed.targetMessageId, myUid)
+              }
+            }
+          }.onFailure { err ->
+            Log.w(TAG, "Unable to process delete event ${doc.id}: ${err.javaClass.simpleName}")
+          }
+          incomingSavedRelayDocs.add(doc)
+        }
+      }
+
+      val latestIncomingMs = regularDocs
         .filter { it.senderUid != myUid && !it.deletedForEveryone }
         .maxOfOrNull { it.createdAt?.toDate()?.time ?: 0L } ?: 0L
       if (latestIncomingMs > 0L) {
@@ -425,8 +623,9 @@ class FirebaseChatRepository(
     // Batch-delete short-term relay docs immediately once persisted locally, then write a single delivered ack for the latest message id
     if (incomingSavedRelayDocs.isNotEmpty()) {
       val chatRef = db.collection("chats").document(chatId)
-      val latestIncomingDoc = incomingSavedRelayDocs.maxByOrNull { it.createdAt?.toDate()?.time ?: 0L }
-        ?: incomingSavedRelayDocs.lastOrNull()
+      val latestIncomingDoc = incomingSavedRelayDocs
+        .filter { !it.id.startsWith("rx_") && !it.id.startsWith("del_") && !it.id.startsWith("edit_") && it.type != "reaction" }
+        .maxByOrNull { it.createdAt?.toDate()?.time ?: 0L }
       for (chunk in incomingSavedRelayDocs.chunked(450)) {
         runCatching {
           val batch = db.batch()
@@ -1096,47 +1295,267 @@ class FirebaseChatRepository(
     myUid: String,
     emoji: String,
   ): Result<Unit> {
-    val path = "chats/$chatId/messages/$messageId"
+    var path = "chats/$chatId/messages/$messageId"
+    var previousMyReaction: String? = null
+    var didMutateLocal = false
+
+    suspend fun rollbackMyReaction() {
+      if (!didMutateLocal) return
+      runCatching {
+        mutexForChat(chatId).withLock {
+          val latest = localMessageDao.getById(messageId, myUid) ?: return@withLock
+          val map = parseReactionsJson(latest.reactionsJson)
+          val prev = previousMyReaction
+          if (prev.isNullOrBlank()) {
+            map.remove(myUid)
+          } else {
+            map[myUid] = prev
+          }
+          localMessageDao.upsert(latest.copy(reactionsJson = JSONObject(map as Map<*, *>).toString()))
+        }
+      }
+    }
+
     return try {
       val signedInUid = requireUserId()
-      
-      // 1. Update local database (Room) immediately so reactions work instantly on any message
-      val localMsg = localMessageDao.getById(messageId, signedInUid)
-      val currentMap = mutableMapOf<String, String>()
-      if (localMsg != null) {
-        try {
-          val json = JSONObject(localMsg.reactionsJson)
-          val keys = json.keys()
-          while (keys.hasNext()) {
-            val k = keys.next()
-            currentMap[k] = json.optString(k)
-          }
-        } catch (_: Exception) {}
+      check(signedInUid == myUid) { "User mismatch" }
+      val cleanEmoji = emoji.trim().take(16)
+      require(cleanEmoji.isNotEmpty()) { "Reaction cannot be empty." }
 
-        if (currentMap[myUid] == emoji) {
+      var nextEmoji = ""
+      var recipientFromLocal = ""
+      mutexForChat(chatId).withLock {
+        val localMsg = localMessageDao.getById(messageId, myUid)
+          ?: throw IllegalStateException("Message is no longer available.")
+        if (localMsg.deletedForEveryone || localMsg.status == MessageStatus.FAILED.wire) {
+          throw IllegalStateException("Cannot react to this message.")
+        }
+        recipientFromLocal = localMsg.recipientUid.takeIf { it.isNotBlank() && it != myUid }
+          ?: localMsg.senderUid.takeIf { it.isNotBlank() && it != myUid }
+          ?: ""
+        val currentMap = parseReactionsJson(localMsg.reactionsJson)
+        previousMyReaction = currentMap[myUid]
+        nextEmoji = if (previousMyReaction == cleanEmoji) "" else cleanEmoji
+        if (nextEmoji.isEmpty()) {
           currentMap.remove(myUid)
         } else {
-          currentMap[myUid] = emoji
+          currentMap[myUid] = nextEmoji
         }
-        val newReactionsJson = JSONObject(currentMap as Map<*, *>).toString()
-        localMessageDao.upsert(localMsg.copy(reactionsJson = newReactionsJson))
+        localMessageDao.upsert(localMsg.copy(reactionsJson = JSONObject(currentMap as Map<*, *>).toString()))
+        didMutateLocal = true
       }
 
-      // 2. Update existing message document in Firestore directly
+      val chatDocRef = db.collection("chats").document(chatId)
+      val chatSnap = chatDocRef.get().await()
+      if (!chatSnap.exists()) {
+        rollbackMyReaction()
+        return Result.failure(IllegalStateException("Chat is no longer available."))
+      }
+      val chatStatus = chatSnap.getString("status")
+      val blockedBy = (chatSnap.get("blockedBy") as? List<*>).orEmpty()
+      val participants = (chatSnap.get("participantUids") as? List<*>)
+        ?.filterIsInstance<String>()
+        .orEmpty()
+      val recipientUid = recipientFromLocal.ifBlank {
+        participants.firstOrNull { it != myUid }.orEmpty()
+      }
+      val pubKeys = chatSnap.get("participantPublicKeys") as? Map<*, *>
+      val partnerPublicKey = (pubKeys?.get(recipientUid) as? String).orEmpty()
+
+      if (chatStatus != ChatRequestStatus.ACCEPTED.wire || blockedBy.isNotEmpty()) {
+        rollbackMyReaction()
+        return Result.failure(IllegalStateException("Messaging is currently paused for this chat."))
+      }
+      if (recipientUid.isBlank() || partnerPublicKey.isBlank()) {
+        rollbackMyReaction()
+        return Result.failure(IllegalStateException("Unable to encrypt reaction for partner."))
+      }
+
+      val eventId = "rx_${UUID.randomUUID().toString().replace("-", "")}"
+      path = "chats/$chatId/messages/$eventId"
+      val eventJson = JSONObject().apply {
+        put("eventType", REACTION_TOGGLE_EVENT)
+        put("targetMessageId", messageId)
+        put("emoji", nextEmoji)
+        put("ts", System.currentTimeMillis())
+      }.toString()
+      val encryptedEvent = cryptoService.encrypt(
+        plaintext = eventJson,
+        recipientPublicKeyBase64 = partnerPublicKey,
+        myUid = myUid,
+      )
+      val expiresDate = Date(System.currentTimeMillis() + TimeUnit.DAYS.toMillis(MioConstants.MESSAGE_TTL_DAYS))
+      val pair = listOf(myUid, recipientUid).sorted()
+      val eventPayload = mapOf(
+        "chatId" to chatId,
+        "senderUid" to myUid,
+        "recipientUid" to recipientUid,
+        "participantUids" to pair,
+        "type" to "text",
+        "ciphertext" to encryptedEvent.ciphertext,
+        "nonce" to encryptedEvent.nonce,
+        "status" to MessageStatus.SENT.wire,
+        "deletedFor" to emptyList<String>(),
+        "deletedForEveryone" to false,
+        "reactions" to emptyMap<String, String>(),
+        "createdAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp(),
+        "expiresAt" to Timestamp(expiresDate),
+      )
+      chatDocRef.collection("messages").document(eventId).set(eventPayload).await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      rollbackMyReaction()
+      handleFirestoreError(e, OperationType.CREATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun editMessage(
+    chatId: String,
+    messageId: String,
+    myUid: String,
+    newText: String,
+  ): Result<Unit> {
+    var path = "chats/$chatId/messages/$messageId"
+    var previousText: String? = null
+    var previousEditedAtMs = 0L
+    var didMutateLocal = false
+
+    suspend fun rollbackLocalEdit() {
+      if (!didMutateLocal) return
+      val prev = previousText ?: return
       runCatching {
-        db.collection("chats").document(chatId)
-          .collection("messages").document(messageId)
-          .update(
+        mutexForChat(chatId).withLock {
+          val latest = localMessageDao.getById(messageId, myUid) ?: return@withLock
+          localMessageDao.upsert(latest.copy(textBody = prev, editedAtMs = previousEditedAtMs))
+        }
+      }
+    }
+
+    return try {
+      val signedInUid = requireUserId()
+      check(signedInUid == myUid) { "User mismatch" }
+      val trimmed = newText.trim()
+      require(trimmed.isNotEmpty()) { "Message cannot be empty." }
+      require(trimmed.length <= MioConstants.MAX_MESSAGE_LENGTH) {
+        "Message exceeds ${MioConstants.MAX_MESSAGE_LENGTH} characters."
+      }
+
+      val editTsMs = System.currentTimeMillis()
+      var recipientFromLocal = ""
+      var wasLatestLocal = false
+      var unchanged = false
+
+      mutexForChat(chatId).withLock {
+        val localMsg = localMessageDao.getById(messageId, myUid)
+          ?: throw IllegalStateException("Message is no longer available.")
+        if (localMsg.senderUid != myUid) {
+          throw IllegalStateException("Only your own sent messages can be edited.")
+        }
+        if (localMsg.type != "text" || localMsg.deletedForEveryone ||
+          localMsg.status == MessageStatus.FAILED.wire || localMsg.status == MessageStatus.SENDING.wire
+        ) {
+          throw IllegalStateException("This message cannot be edited.")
+        }
+        if ((editTsMs - localMsg.timestampMs) > MioConstants.MESSAGE_EDIT_WINDOW_MS) {
+          throw IllegalStateException("Messages can only be edited within 15 minutes of sending.")
+        }
+        if (localMsg.textBody == trimmed) {
+          unchanged = true
+          return@withLock
+        }
+        previousText = localMsg.textBody
+        previousEditedAtMs = localMsg.editedAtMs
+        recipientFromLocal = localMsg.recipientUid
+        wasLatestLocal = localMessageDao.getLatestMessageId(chatId, myUid) == messageId
+        localMessageDao.upsert(localMsg.copy(textBody = trimmed, editedAtMs = editTsMs))
+        didMutateLocal = true
+      }
+
+      if (unchanged) {
+        return Result.success(Unit)
+      }
+
+      val chatDocRef = db.collection("chats").document(chatId)
+      val chatSnap = chatDocRef.get().await()
+      if (!chatSnap.exists()) {
+        rollbackLocalEdit()
+        return Result.failure(IllegalStateException("Chat is no longer available."))
+      }
+      val chatStatus = chatSnap.getString("status")
+      val blockedBy = (chatSnap.get("blockedBy") as? List<*>).orEmpty()
+      val participants = (chatSnap.get("participantUids") as? List<*>)
+        ?.filterIsInstance<String>()
+        .orEmpty()
+      val recipientUid = recipientFromLocal.ifBlank {
+        participants.firstOrNull { it != myUid }.orEmpty()
+      }
+      val pubKeys = chatSnap.get("participantPublicKeys") as? Map<*, *>
+      val partnerPublicKey = (pubKeys?.get(recipientUid) as? String).orEmpty()
+
+      if (chatStatus != ChatRequestStatus.ACCEPTED.wire || blockedBy.isNotEmpty()) {
+        rollbackLocalEdit()
+        return Result.failure(IllegalStateException("Messaging is currently paused for this chat."))
+      }
+      if (recipientUid.isBlank() || partnerPublicKey.isBlank()) {
+        rollbackLocalEdit()
+        return Result.failure(IllegalStateException("Unable to encrypt edit for partner."))
+      }
+
+      val eventId = "edit_${UUID.randomUUID().toString().replace("-", "")}"
+      path = "chats/$chatId/messages/$eventId"
+      val eventJson = JSONObject().apply {
+        put("eventType", EDIT_MESSAGE_EVENT)
+        put("targetMessageId", messageId)
+        put("text", trimmed)
+        put("ts", editTsMs)
+      }.toString()
+      val encryptedEvent = cryptoService.encrypt(
+        plaintext = eventJson,
+        recipientPublicKeyBase64 = partnerPublicKey,
+        myUid = myUid,
+      )
+      val expiresDate = Date(editTsMs + TimeUnit.DAYS.toMillis(MioConstants.MESSAGE_TTL_DAYS))
+      val pair = listOf(myUid, recipientUid).sorted()
+      val eventPayload = mapOf(
+        "chatId" to chatId,
+        "senderUid" to myUid,
+        "recipientUid" to recipientUid,
+        "participantUids" to pair,
+        "type" to "text",
+        "ciphertext" to encryptedEvent.ciphertext,
+        "nonce" to encryptedEvent.nonce,
+        "status" to MessageStatus.SENT.wire,
+        "deletedFor" to emptyList<String>(),
+        "deletedForEveryone" to false,
+        "reactions" to emptyMap<String, String>(),
+        "createdAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp(),
+        "expiresAt" to Timestamp(expiresDate),
+      )
+      chatDocRef.collection("messages").document(eventId).set(eventPayload).await()
+
+      if (wasLatestLocal && chatSnap.getString("lastMessageSenderUid") == myUid) {
+        runCatching {
+          val previewJson = JSONObject().apply {
+            put("text", trimmed)
+          }.toString()
+          val previewEncrypted = cryptoService.encrypt(
+            plaintext = previewJson,
+            recipientPublicKeyBase64 = partnerPublicKey,
+            myUid = myUid,
+          )
+          chatDocRef.update(
             mapOf(
-              "reactions" to currentMap,
+              "lastMessageCiphertext" to previewEncrypted.ciphertext,
+              "lastMessageNonce" to previewEncrypted.nonce,
+              "lastMessageType" to "text",
               "updatedAt" to FieldValue.serverTimestamp(),
-            )
+            ),
           ).await()
-      }.onFailure { err ->
-        if (err is FirebaseFirestoreException && err.code == FirebaseFirestoreException.Code.NOT_FOUND) {
-          Log.d(TAG, "Message relay doc already deleted, reaction updated locally.")
-        } else {
-          Log.w(TAG, "Reaction Firestore update note: ${err.javaClass.simpleName}")
         }
       }
 
@@ -1144,30 +1563,55 @@ class FirebaseChatRepository(
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      Log.w(TAG, "toggleReaction handled silently: ${e.javaClass.simpleName}")
-      Result.success(Unit)
+      rollbackLocalEdit()
+      handleFirestoreError(e, OperationType.CREATE, path)
+      Result.failure(e)
     }
   }
 
   override suspend fun deleteMessageForMe(chatId: String, messageId: String, myUid: String): Result<Unit> {
     val path = "chats/$chatId/messages/$messageId"
     return try {
-      requireUserId()
+      val signedInUid = requireUserId()
+      check(signedInUid == myUid) { "User mismatch" }
       val existing = localMessageDao.getById(messageId, myUid)
       deleteAudioFileQuietly(existing?.audioFilePath)
       localMessageDao.deleteById(messageId, myUid)
+      val msgRef = db.collection("chats").document(chatId)
+        .collection("messages").document(messageId)
+      val remoteSnap = msgRef.get().await()
+      if (!remoteSnap.exists()) {
+        return Result.success(Unit)
+      }
+      val participants = (remoteSnap.get("participantUids") as? List<*>)
+        ?.filterIsInstance<String>()
+        .orEmpty()
+      val otherUid = participants.firstOrNull { it != myUid }
+      val deletedFor = (remoteSnap.get("deletedFor") as? List<*>)
+        ?.filterIsInstance<String>()
+        .orEmpty()
       try {
-        db.collection("chats").document(chatId)
-          .collection("messages").document(messageId)
-          .update(
+        if (otherUid != null && otherUid in deletedFor) {
+          msgRef.delete().await()
+        } else if (myUid !in deletedFor) {
+          msgRef.update(
             mapOf(
               "deletedFor" to FieldValue.arrayUnion(myUid),
               "updatedAt" to FieldValue.serverTimestamp(),
             )
           ).await()
+        }
       } catch (e: FirebaseFirestoreException) {
-        // Local-only failed messages have no remote doc; treat NOT_FOUND as cleanly deleted
-        if (e.code != FirebaseFirestoreException.Code.NOT_FOUND) throw e
+        if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+          return Result.success(Unit)
+        }
+        if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+          val recheck = runCatching { msgRef.get().await() }.getOrNull()
+          if (recheck != null && !recheck.exists()) {
+            return Result.success(Unit)
+          }
+        }
+        throw e
       }
       Result.success(Unit)
     } catch (e: CancellationException) {
@@ -1181,25 +1625,141 @@ class FirebaseChatRepository(
   override suspend fun deleteMessageForEveryone(chatId: String, messageId: String, myUid: String): Result<Unit> {
     val path = "chats/$chatId/messages/$messageId"
     return try {
-      requireUserId()
-      val msgRef = db.collection("chats").document(chatId)
-        .collection("messages").document(messageId)
-      try {
-        msgRef.update(
-          mapOf(
-            "deletedForEveryone" to true,
-            "ciphertext" to "",
-            "nonce" to "",
-            "updatedAt" to FieldValue.serverTimestamp(),
-          )
-        ).await()
-      } catch (e: FirebaseFirestoreException) {
-        if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
-          localMessageDao.markDeletedForMe(messageId, myUid)
+      val signedInUid = requireUserId()
+      check(signedInUid == myUid) { "User mismatch" }
+
+      val existingLocal = localMessageDao.getById(messageId, myUid)
+      if (existingLocal != null && existingLocal.senderUid != myUid) {
+        return Result.failure(IllegalStateException("Only the sender can delete a message for everyone."))
+      }
+
+      val wasLatestLocal = localMessageDao.getLatestMessageId(chatId, myUid) == messageId
+      deleteAudioFileQuietly(existingLocal?.audioFilePath)
+      localMessageDao.markDeletedForEveryone(messageId, myUid)
+
+      if (existingLocal?.status == MessageStatus.FAILED.wire) {
+        return Result.success(Unit)
+      }
+
+      val chatDocRef = db.collection("chats").document(chatId)
+      val msgRef = chatDocRef.collection("messages").document(messageId)
+      val remoteSnap = msgRef.get().await()
+
+      var updatedInPlace = false
+      if (remoteSnap.exists()) {
+        val remoteSender = remoteSnap.getString("senderUid").orEmpty()
+        if (remoteSender.isNotBlank() && remoteSender != myUid) {
+          return Result.failure(IllegalStateException("Only the sender can delete a message for everyone."))
+        }
+        if (remoteSnap.getBoolean("deletedForEveryone") == true) {
+          updatedInPlace = true
         } else {
-          throw e
+          try {
+            msgRef.update(
+              mapOf(
+                "deletedForEveryone" to true,
+                "ciphertext" to "",
+                "nonce" to "",
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            ).await()
+            updatedInPlace = true
+          } catch (e: FirebaseFirestoreException) {
+            if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+              updatedInPlace = false
+            } else if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+              val recheck = runCatching { msgRef.get().await() }.getOrNull()
+              if (recheck != null && !recheck.exists()) {
+                updatedInPlace = false
+              } else {
+                throw e
+              }
+            } else {
+              throw e
+            }
+          }
         }
       }
+
+      // Partner already saved & deleted the original relay doc: send an encrypted delete-event through the relay.
+      val chatSnap = runCatching { chatDocRef.get().await() }.getOrNull()
+      if (chatSnap != null && chatSnap.exists()) {
+        val chatStatus = chatSnap.getString("status")
+        val blockedBy = (chatSnap.get("blockedBy") as? List<*>).orEmpty()
+        val participants = (chatSnap.get("participantUids") as? List<*>)
+          ?.filterIsInstance<String>()
+          .orEmpty()
+        val recipientUid = existingLocal?.recipientUid?.takeIf { it.isNotBlank() }
+          ?: participants.firstOrNull { it != myUid }.orEmpty()
+        val pubKeys = chatSnap.get("participantPublicKeys") as? Map<*, *>
+        val partnerPublicKey = (pubKeys?.get(recipientUid) as? String).orEmpty()
+
+        if (
+          chatStatus == ChatRequestStatus.ACCEPTED.wire &&
+          blockedBy.isEmpty() &&
+          recipientUid.isNotBlank() &&
+          partnerPublicKey.isNotBlank()
+        ) {
+          if (!updatedInPlace) {
+            val eventId = "del_${UUID.randomUUID().toString().replace("-", "")}"
+            val eventJson = JSONObject().apply {
+              put("eventType", DELETE_FOR_EVERYONE_EVENT)
+              put("targetMessageId", messageId)
+            }.toString()
+            val encryptedEvent = cryptoService.encrypt(
+              plaintext = eventJson,
+              recipientPublicKeyBase64 = partnerPublicKey,
+              myUid = myUid,
+            )
+            val expiresDate = Date(System.currentTimeMillis() + TimeUnit.DAYS.toMillis(MioConstants.MESSAGE_TTL_DAYS))
+            val pair = listOf(myUid, recipientUid).sorted()
+            val eventPayload = mapOf(
+              "chatId" to chatId,
+              "senderUid" to myUid,
+              "recipientUid" to recipientUid,
+              "participantUids" to pair,
+              "type" to "text",
+              "ciphertext" to encryptedEvent.ciphertext,
+              "nonce" to encryptedEvent.nonce,
+              "status" to MessageStatus.SENT.wire,
+              "deletedFor" to emptyList<String>(),
+              "deletedForEveryone" to false,
+              "reactions" to emptyMap<String, String>(),
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+              "expiresAt" to Timestamp(expiresDate),
+            )
+            try {
+              chatDocRef.collection("messages").document(eventId).set(eventPayload).await()
+            } catch (e: FirebaseFirestoreException) {
+              if (e.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) throw e
+              Log.w(TAG, "Delete-for-everyone relay skipped due to block/permission state")
+            }
+          }
+
+          if (wasLatestLocal && chatSnap.getString("lastMessageSenderUid") == myUid) {
+            runCatching {
+              val previewJson = JSONObject().apply {
+                put("text", MioCopy.DELETED_FOR_EVERYONE_LABEL)
+              }.toString()
+              val previewEncrypted = cryptoService.encrypt(
+                plaintext = previewJson,
+                recipientPublicKeyBase64 = partnerPublicKey,
+                myUid = myUid,
+              )
+              chatDocRef.update(
+                mapOf(
+                  "lastMessageCiphertext" to previewEncrypted.ciphertext,
+                  "lastMessageNonce" to previewEncrypted.nonce,
+                  "lastMessageType" to "text",
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+              ).await()
+            }
+          }
+        }
+      }
+
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -1301,7 +1861,9 @@ class FirebaseChatRepository(
             try {
               batch.commit().await()
             } catch (e: FirebaseFirestoreException) {
-              if (e.code != FirebaseFirestoreException.Code.NOT_FOUND) throw e
+              if (e.code != FirebaseFirestoreException.Code.NOT_FOUND &&
+                e.code != FirebaseFirestoreException.Code.PERMISSION_DENIED
+              ) throw e
               // Partner concurrently deleted one of the relay docs; apply remaining updates individually
               for ((doc, shouldDelete) in pendingOps) {
                 try {
@@ -1316,7 +1878,12 @@ class FirebaseChatRepository(
                     ).await()
                   }
                 } catch (inner: FirebaseFirestoreException) {
-                  if (inner.code != FirebaseFirestoreException.Code.NOT_FOUND) throw inner
+                  if (inner.code == FirebaseFirestoreException.Code.NOT_FOUND) continue
+                  if (inner.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    val stillExists = runCatching { doc.reference.get().await().exists() }.getOrDefault(false)
+                    if (!stillExists) continue
+                  }
+                  throw inner
                 }
               }
             }
@@ -1659,16 +2226,7 @@ class FirebaseChatRepository(
       )
     } else null
 
-    val reactionsMap = mutableMapOf<String, String>()
-    try {
-      val json = JSONObject(entity.reactionsJson)
-      val keys = json.keys()
-      while (keys.hasNext()) {
-        val k = keys.next()
-        reactionsMap[k] = json.optString(k)
-      }
-    } catch (_: Exception) {
-    }
+    val reactionsMap = parseReactionsJson(entity.reactionsJson)
 
     return ChatMessage(
       id = entity.id,
@@ -1681,6 +2239,49 @@ class FirebaseChatRepository(
       deletedForEveryone = entity.deletedForEveryone,
       reactions = reactionsMap,
       timestampMs = entity.timestampMs,
+      editedAtMs = entity.editedAtMs,
+    )
+  }
+
+  private suspend fun applyIncomingReaction(
+    targetMessageId: String,
+    myUid: String,
+    reactorUid: String,
+    emoji: String,
+  ) {
+    if (reactorUid.isBlank()) return
+    val targetLocal = localMessageDao.getById(targetMessageId, myUid) ?: return
+    if (targetLocal.deletedForEveryone) return
+    val map = parseReactionsJson(targetLocal.reactionsJson)
+    val cleanEmoji = emoji.trim().take(16)
+    if (cleanEmoji.isEmpty()) {
+      map.remove(reactorUid)
+    } else {
+      map[reactorUid] = cleanEmoji
+    }
+    localMessageDao.upsert(
+      targetLocal.copy(reactionsJson = JSONObject(map as Map<*, *>).toString())
+    )
+  }
+
+  private suspend fun applyIncomingEdit(
+    targetMessageId: String,
+    myUid: String,
+    editorUid: String,
+    newText: String,
+    editedAtMs: Long,
+  ) {
+    if (editorUid.isBlank()) return
+    val cleanText = newText.trim().take(MioConstants.MAX_MESSAGE_LENGTH)
+    if (cleanText.isEmpty()) return
+    val targetLocal = localMessageDao.getById(targetMessageId, myUid) ?: return
+    if (targetLocal.senderUid != editorUid || targetLocal.type != "text" || targetLocal.deletedForEveryone) return
+    if (editedAtMs > 0L && targetLocal.editedAtMs > editedAtMs) return
+    localMessageDao.upsert(
+      targetLocal.copy(
+        textBody = cleanText,
+        editedAtMs = editedAtMs.coerceAtLeast(1L),
+      )
     )
   }
 
@@ -1713,6 +2314,10 @@ class FirebaseChatRepository(
     val replyStoryImageUrl: String? = null,
     val audioBase64: String = "",
     val durationMs: Long = 0L,
+    val eventType: String? = null,
+    val targetMessageId: String? = null,
+    val emoji: String = "",
+    val eventTimestampMs: Long = 0L,
   )
 
   private fun parseDecryptedPayload(raw: String): ParsedPayload {
@@ -1727,15 +2332,22 @@ class FirebaseChatRepository(
         replyStoryImageUrl = obj.optString("replyStoryImageUrl").takeIf { it.isNotBlank() },
         audioBase64 = obj.optString("audioBase64", ""),
         durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
+        eventType = obj.optString("eventType").takeIf { it.isNotBlank() },
+        targetMessageId = obj.optString("targetMessageId").takeIf { it.isNotBlank() },
+        emoji = obj.optString("emoji", ""),
+        eventTimestampMs = obj.optLong("ts", 0L).coerceAtLeast(0L),
       )
     } catch (_: Exception) {
       ParsedPayload(raw, null, null, null)
     }
   }
 
-  private companion object {
+  internal companion object {
     const val TAG = "ChatRepo"
     const val UNDECRYPTED_PLACEHOLDER = "[Encrypted on another device]"
+    const val DELETE_FOR_EVERYONE_EVENT = "delete_for_everyone"
+    const val REACTION_TOGGLE_EVENT = "reaction_toggle"
+    const val EDIT_MESSAGE_EVENT = "edit_message"
     const val REMOTE_CLEAR_TIMEOUT_MS = 8_000L
 
     private val chatMutexes = ConcurrentHashMap<String, Mutex>()
@@ -1745,5 +2357,45 @@ class FirebaseChatRepository(
       chatMutexes.computeIfAbsent(chatId) { Mutex() }
 
     private fun clearedKey(uid: String, chatId: String): String = "$uid|$chatId"
+
+    internal fun parseReactionsJson(raw: String?): MutableMap<String, String> {
+      val reactionsMap = mutableMapOf<String, String>()
+      if (raw.isNullOrBlank()) return reactionsMap
+      try {
+        val json = JSONObject(raw)
+        val keys = json.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          val v = json.optString(k)
+          if (k.isNotBlank() && v.isNotBlank()) {
+            reactionsMap[k] = v
+          }
+        }
+      } catch (_: Exception) {
+      }
+      return reactionsMap
+    }
+
+    internal fun mergeReactionsJson(
+      existingJson: String?,
+      remoteReactions: Map<String, String>,
+      myUid: String,
+    ): String {
+      val merged = parseReactionsJson(existingJson)
+      if (existingJson == null) {
+        for ((uid, emoji) in remoteReactions) {
+          if (uid.isNotBlank() && emoji.isNotBlank()) {
+            merged[uid] = emoji
+          }
+        }
+      } else {
+        for ((uid, emoji) in remoteReactions) {
+          if (uid.isNotBlank() && uid != myUid && emoji.isNotBlank()) {
+            merged[uid] = emoji
+          }
+        }
+      }
+      return JSONObject(merged as Map<*, *>).toString()
+    }
   }
 }

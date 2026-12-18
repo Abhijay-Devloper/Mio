@@ -36,7 +36,7 @@ import java.security.GeneralSecurityException
 import java.util.Base64
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [36])
 class CrashFixRegressionTest {
 
   private class RebootInvalidatingProtector : DeviceKeyProtector {

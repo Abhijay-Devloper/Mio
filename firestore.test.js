@@ -498,6 +498,96 @@ test("Chat lifecycle: lookup, pre-check missing chat, invite, receiver accept, b
   );
   await assertSucceeds(msg2Ref.delete());
   await assertSucceeds(bobMsgRef.delete());
+
+  // Participant pre-check get() on already-deleted relay doc succeeds cleanly with exists === false
+  const deletedSnap = await assertSucceeds(msg2Ref.get());
+  if (deletedSnap.exists) {
+    throw new Error("Expected deleted relay doc to not exist");
+  }
+
+  // Delete-for-me on an existing relay doc succeeds for participant, denied for non-participant
+  const msg3Ref = aliceDb.collection("chats").doc(CHAT_ID).collection("messages").doc("msg_3");
+  await assertSucceeds(
+    msg3Ref.set({
+      chatId: CHAT_ID,
+      senderUid: ALICE_UID,
+      recipientUid: BOB_UID,
+      participantUids: [ALICE_UID, BOB_UID],
+      type: "text",
+      ciphertext: "base64ciphertext3==",
+      nonce: "base64nonce3==",
+      status: "sent",
+      deletedFor: [],
+      deletedForEveryone: false,
+      reactions: {},
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: futureDate(),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("chats").doc(CHAT_ID).collection("messages").doc("msg_3").update({
+      deletedFor: [BOB_UID],
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(
+    eveDb.collection("chats").doc(CHAT_ID).collection("messages").doc("msg_3").update({
+      deletedFor: [EVE_UID],
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Encrypted delete-for-everyone relay event (del_*) succeeds for sender and can be deleted by recipient
+  const delEventRef = aliceDb.collection("chats").doc(CHAT_ID).collection("messages").doc("del_msg_2_event");
+  await assertSucceeds(
+    delEventRef.set({
+      chatId: CHAT_ID,
+      senderUid: ALICE_UID,
+      recipientUid: BOB_UID,
+      participantUids: [ALICE_UID, BOB_UID],
+      type: "text",
+      ciphertext: "encrypted_delete_event_cipher==",
+      nonce: "encrypted_delete_event_nonce==",
+      status: "sent",
+      deletedFor: [],
+      deletedForEveryone: false,
+      reactions: {},
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+      expiresAt: futureDate(),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("chats").doc(CHAT_ID).collection("messages").doc("del_msg_2_event").delete()
+  );
+
+  // Encrypted reaction relay event (rx_*) succeeds for either participant and can be deleted by recipient
+  const rxEventRef = bobDb.collection("chats").doc(CHAT_ID).collection("messages").doc("rx_msg_2_event");
+  await assertSucceeds(
+    rxEventRef.set({
+      chatId: CHAT_ID,
+      senderUid: BOB_UID,
+      recipientUid: ALICE_UID,
+      participantUids: [ALICE_UID, BOB_UID],
+      type: "text",
+      ciphertext: "encrypted_reaction_event_cipher==",
+      nonce: "encrypted_reaction_event_nonce==",
+      status: "sent",
+      deletedFor: [],
+      deletedForEveryone: false,
+      reactions: {},
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+      expiresAt: futureDate(),
+    })
+  );
+  await assertFails(
+    eveDb.collection("chats").doc(CHAT_ID).collection("messages").doc("rx_msg_2_event").delete()
+  );
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(CHAT_ID).collection("messages").doc("rx_msg_2_event").delete()
+  );
 });
 
 test("Blocked user cannot request chat, send messages, or send MIP letters", async () => {
@@ -1148,5 +1238,274 @@ test("Call sessions: participants can create, update resume/heartbeat fields, to
   await assertSucceeds(callRefAlice.delete());
 });
 
+test("Presence: owner writes online/offline/lastActive, accepted unblocked friend reads, non-friends/blocked/list/spoofers denied", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const now = pastDate(2000);
 
+  await seedAcceptedChat();
 
+  const alicePresence = aliceDb.collection("presence").doc(ALICE_UID);
+  const bobReadsAlice = bobDb.collection("presence").doc(ALICE_UID);
+  const eveReadsAlice = eveDb.collection("presence").doc(ALICE_UID);
+  const unauthReadsAlice = unauthDb.collection("presence").doc(ALICE_UID);
+
+  // Spoofing another user's presence or bad state/unknown field fails
+  await assertFails(
+    bobDb.collection("presence").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      state: "online",
+      lastActiveAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    alicePresence.set({
+      uid: ALICE_UID,
+      state: "away",
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    alicePresence.set({
+      uid: ALICE_UID,
+      state: "online",
+      extraField: "disallowed",
+      updatedAt: now,
+    })
+  );
+
+  // Owner Alice publishes online + lastActiveAt
+  await assertSucceeds(
+    alicePresence.set({
+      uid: ALICE_UID,
+      state: "online",
+      lastActiveAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Owner and accepted friend Bob can get; unauth, non-friend Eve, and collection list are denied
+  await assertSucceeds(alicePresence.get());
+  await assertSucceeds(bobReadsAlice.get());
+  await assertFails(eveReadsAlice.get());
+  await assertFails(unauthReadsAlice.get());
+  await assertFails(bobDb.collection("presence").get());
+
+  // Owner can overwrite without lastActiveAt when lastActive toggle is off
+  await assertSucceeds(
+    alicePresence.set({
+      uid: ALICE_UID,
+      state: "online",
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Owner can transition to offline with lastActiveAt
+  await assertSucceeds(
+    alicePresence.set({
+      uid: ALICE_UID,
+      state: "offline",
+      lastActiveAt: pastDate(500),
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Blocking Bob revokes Bob's read access immediately
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("blocks").doc(BOB_UID).set({
+      blockedUid: BOB_UID,
+      blockedUsername: "bob_k",
+      createdAt: now,
+    });
+  });
+  await assertFails(bobReadsAlice.get());
+
+  // Other users cannot delete Alice's presence doc; owner Alice can delete it
+  await assertFails(bobReadsAlice.delete());
+  await assertSucceeds(alicePresence.delete());
+});
+
+test("Notifications: story like/comment creation, cross-user isolation, and blocked denial", async () => {
+  await seedAcceptedChat();
+  const now = pastDate(5000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("stories").doc("story_alice_1").set({
+      ownerUid: ALICE_UID,
+      ownerUsername: "alice_m",
+      ownerDisplayName: "Alice",
+      imageUrl: "https://res.cloudinary.com/demo/image/upload/v1/story.jpg",
+      cloudinaryPublicId: "story_alice_1",
+      likes: [],
+      createdAt: now,
+      expiresAt: futureDate(86400000),
+      updatedAt: now,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+
+  // Bob can create a story_like notification for Alice
+  const likeRef = bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("storylike_story_alice_1_bob_uid_002");
+  await assertSucceeds(
+    likeRef.set({
+      recipientUid: ALICE_UID,
+      type: "story_like",
+      actorUid: BOB_UID,
+      actorUsername: "bob_m",
+      actorDisplayName: "Bob",
+      storyId: "story_alice_1",
+      storyImageUrl: "https://res.cloudinary.com/demo/image/upload/v1/story.jpg",
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob can create a story_comment notification for Alice (accepted chat exists)
+  const commentRef = bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("storycomment_story_alice_1_1");
+  await assertSucceeds(
+    commentRef.set({
+      recipientUid: ALICE_UID,
+      type: "story_comment",
+      actorUid: BOB_UID,
+      actorUsername: "bob_m",
+      actorDisplayName: "Bob",
+      storyId: "story_alice_1",
+      storyImageUrl: "https://res.cloudinary.com/demo/image/upload/v1/story.jpg",
+      commentText: "Love this photo!",
+      chatId: CHAT_ID,
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Eve cannot read Alice's notifications or spoof a story comment
+  await assertFails(eveDb.collection("users").doc(ALICE_UID).collection("notifications").get());
+  await assertFails(
+    eveDb.collection("users").doc(ALICE_UID).collection("notifications").doc("fake_comment").set({
+      recipientUid: ALICE_UID,
+      type: "story_comment",
+      actorUid: EVE_UID,
+      storyId: "story_alice_1",
+      chatId: CHAT_ID,
+      commentText: "Spoof",
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Owner Alice can list and mark story_like read; Bob can delete his own story_like notification on unlike
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("notifications").get());
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("storylike_story_alice_1_bob_uid_002").update({
+      read: true,
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertSucceeds(likeRef.delete());
+});
+
+test("Login alerts & device sessions: pending anytime, 1-hour reopen after Okay, and session revoke", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const created = pastDate(3 * 60 * 60 * 1000); // 3 hours ago
+
+  // Register device session for Alice's new device
+  const sessionRef = aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc("dev_new_phone");
+  await assertSucceeds(
+    sessionRef.set({
+      uid: ALICE_UID,
+      deviceId: "dev_new_phone",
+      deviceModel: "Google Pixel 9",
+      osVersion: "Android 15",
+      locationLabel: "Mumbai, India",
+      status: "active",
+      loginAt: created,
+      lastActiveAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Bob cannot read or revoke Alice's session
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("sessions").doc("dev_new_phone").get());
+
+  // Pending login alert created 3h ago can still be marked Okay (no deadline before first click)
+  const alertRef = aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("login_dev_new_phone");
+  await assertSucceeds(
+    alertRef.set({
+      recipientUid: ALICE_UID,
+      type: "new_device_login",
+      actorUid: ALICE_UID,
+      targetDeviceId: "dev_new_phone",
+      deviceModel: "Google Pixel 9",
+      osVersion: "Android 15",
+      locationLabel: "Mumbai, India",
+      loginDecision: "pending",
+      read: false,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Alice clicks Okay -> succeeds even after 3 hours
+  await assertSucceeds(
+    alertRef.update({
+      read: true,
+      loginDecision: "okay",
+      loginDecidedAt: pastDate(10000),
+      updatedAt: pastDate(10000),
+    })
+  );
+
+  // Within 1 hour of Okay, Alice can reopen and click Log out it
+  await assertSucceeds(
+    sessionRef.update({
+      status: "revoked",
+      revokedByDeviceId: "dev_old_phone",
+      revokedAt: pastDate(1000),
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertSucceeds(
+    alertRef.update({
+      read: true,
+      loginDecision: "logged_out",
+      loginDecidedAt: pastDate(1000),
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Expired Okay window (>1 hour) rejects switching to logged_out
+  const expiredAlertRef = aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("login_dev_expired");
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("notifications").doc("login_dev_expired").set({
+      recipientUid: ALICE_UID,
+      type: "new_device_login",
+      actorUid: ALICE_UID,
+      targetDeviceId: "dev_expired",
+      deviceModel: "Samsung S24",
+      osVersion: "Android 14",
+      locationLabel: "Delhi, India",
+      loginDecision: "okay",
+      loginDecidedAt: pastDate(2 * 60 * 60 * 1000), // 2 hours ago
+      read: true,
+      createdAt: pastDate(3 * 60 * 60 * 1000),
+      updatedAt: pastDate(2 * 60 * 60 * 1000),
+    });
+  });
+  await assertFails(
+    expiredAlertRef.update({
+      loginDecision: "logged_out",
+      loginDecidedAt: pastDate(1000),
+      updatedAt: pastDate(1000),
+    })
+  );
+});

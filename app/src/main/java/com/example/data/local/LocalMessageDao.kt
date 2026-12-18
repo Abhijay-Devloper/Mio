@@ -26,6 +26,35 @@ interface LocalMessageDao {
   @Query("UPDATE local_messages SET deletedForMe = 1 WHERE id = :messageId AND ownerUid = :ownerUid")
   suspend fun markDeletedForMe(messageId: String, ownerUid: String)
 
+  @Query(
+    """
+    UPDATE local_messages
+    SET deletedForEveryone = 1,
+        textBody = '',
+        editedAtMs = 0,
+        replyToMessageId = NULL,
+        replyToSenderName = NULL,
+        replyToSnippet = NULL,
+        replyStoryId = NULL,
+        replyStoryImageUrl = NULL,
+        reactionsJson = '{}',
+        audioFilePath = NULL,
+        audioDurationMs = 0
+    WHERE id = :messageId AND ownerUid = :ownerUid
+    """
+  )
+  suspend fun markDeletedForEveryone(messageId: String, ownerUid: String)
+
+  @Query(
+    """
+    SELECT id FROM local_messages
+    WHERE chatId = :chatId AND ownerUid = :ownerUid AND deletedForMe = 0
+    ORDER BY timestampMs DESC
+    LIMIT 1
+    """
+  )
+  suspend fun getLatestMessageId(chatId: String, ownerUid: String): String?
+
   @Query("UPDATE local_messages SET status = :status WHERE id = :messageId AND ownerUid = :ownerUid")
   suspend fun updateStatus(messageId: String, ownerUid: String, status: String)
 

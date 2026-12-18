@@ -195,6 +195,64 @@
         "viewedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of first view" }
       },
       "required": ["viewerUid", "viewerUsername", "viewerDisplayName", "viewedAt"]
+    },
+    "PresenceRecord": {
+      "title": "PresenceRecord",
+      "description": "Real-time online presence and optional last-active timestamp for a user, readable only by the owner and accepted unblocked contacts.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID of the owner" },
+        "state": { "type": "string", "enum": ["online", "offline"], "description": "Current foreground presence state" },
+        "lastActiveAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp of last active heartbeat or go-offline event" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest presence update" }
+      },
+      "required": ["uid", "state", "updatedAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Per-user in-app notification for story likes, story comments, and new device login alerts with a 1-hour reopen window after marking Okay.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "description": "Owner UID receiving the notification" },
+        "type": { "type": "string", "enum": ["story_like", "story_comment", "new_device_login"] },
+        "actorUid": { "type": "string", "description": "UID of the user who triggered the notification" },
+        "actorUsername": { "type": "string", "description": "Optional actor username" },
+        "actorDisplayName": { "type": "string", "description": "Optional actor display name" },
+        "actorAvatarUrl": { "type": "string", "description": "Optional HTTPS avatar URL for the actor" },
+        "storyId": { "type": "string", "description": "Optional related story ID" },
+        "storyImageUrl": { "type": "string", "description": "Optional HTTPS story thumbnail URL" },
+        "commentText": { "type": "string", "description": "Optional story comment text (max 200 chars)" },
+        "chatId": { "type": "string", "description": "Optional chat thread ID for story comments" },
+        "targetDeviceId": { "type": "string", "description": "Optional new device session ID for login alerts" },
+        "deviceModel": { "type": "string", "description": "Optional device model name (max 80 chars)" },
+        "osVersion": { "type": "string", "description": "Optional OS version string (max 40 chars)" },
+        "locationLabel": { "type": "string", "description": "Optional approximate city/region/country label" },
+        "loginDecision": { "type": "string", "enum": ["pending", "okay", "logged_out"] },
+        "loginDecidedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of Okay or Log out it action" },
+        "read": { "type": "boolean", "description": "Whether the notification has been seen" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["recipientUid", "type", "actorUid", "read", "createdAt", "updatedAt"]
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Active or remotely revoked signed-in device session under /users/{userId}/sessions/{deviceId}.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "deviceId": { "type": "string", "description": "Stable per-install device session ID" },
+        "deviceModel": { "type": "string", "description": "Device manufacturer and model" },
+        "osVersion": { "type": "string", "description": "Operating system version" },
+        "locationLabel": { "type": "string", "description": "Approximate city/region/country" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "revokedByDeviceId": { "type": "string", "description": "Optional device ID that triggered remote logout" },
+        "revokedAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp of revocation" },
+        "loginAt": { "type": "string", "format": "date-time", "description": "Server timestamp of login" },
+        "lastActiveAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest heartbeat" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["uid", "deviceId", "deviceModel", "osVersion", "locationLabel", "status", "loginAt", "lastActiveAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -237,6 +295,18 @@
     "/reports/{reportId}": {
       "schema": { "$ref": "#/entities/AbuseReport" },
       "description": "Safety reports filed by authenticated users."
+    },
+    "/presence/{userId}": {
+      "schema": { "$ref": "#/entities/PresenceRecord" },
+      "description": "Per-user live presence state and optional last-active timestamp gated to self or accepted unblocked contacts."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Per-user notifications feed for story likes, story comments, and new device login alerts."
+    },
+    "/users/{userId}/sessions/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceSession" },
+      "description": "Per-user device sessions supporting remote logout of newly signed-in devices."
     }
   }
 }

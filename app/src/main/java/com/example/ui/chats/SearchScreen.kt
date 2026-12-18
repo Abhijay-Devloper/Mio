@@ -61,6 +61,7 @@ import com.example.ui.components.LiquidGlassPillSurface
 import com.example.ui.components.LiquidGlassSearchPill
 import com.example.ui.components.MioEmptyState
 import com.example.ui.components.WaxSealEmblem
+import com.example.ui.components.rememberCachedAvatarRequest
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
@@ -223,21 +224,17 @@ fun SearchScreen(
                   ) {
                     Box(contentAlignment = Alignment.Center) {
                       if (resultAvatarUrl.isNotBlank()) {
-                        var imageLoaded by remember(resultAvatarUrl) { mutableStateOf(false) }
-                        if (!imageLoaded) {
-                          Text(
-                            text = searchResult.username.take(1).uppercase(),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MioColors.RoseAccent,
-                            fontWeight = FontWeight.Bold,
-                          )
-                        }
+                        val resultAvatarRequest = rememberCachedAvatarRequest(url = resultAvatarUrl, sizeDp = 46.dp)
+                        Text(
+                          text = searchResult.username.take(1).uppercase(),
+                          style = MaterialTheme.typography.titleMedium,
+                          color = MioColors.RoseAccent,
+                          fontWeight = FontWeight.Bold,
+                        )
                         AsyncImage(
-                          model = resultAvatarUrl,
+                          model = resultAvatarRequest,
                           contentDescription = searchResult.displayName.ifBlank { searchResult.username },
                           contentScale = ContentScale.Crop,
-                          onSuccess = { imageLoaded = true },
-                          onError = { imageLoaded = false },
                           modifier = Modifier.fillMaxSize().clip(CircleShape),
                         )
                       } else {
@@ -440,21 +437,17 @@ private fun ConversationSearchPillRow(
             contentAlignment = Alignment.Center,
           ) {
             if (partnerAvatarUrl.isNotBlank()) {
-              var imageLoaded by remember(partnerAvatarUrl) { mutableStateOf(false) }
-              if (!imageLoaded) {
-                Icon(
-                  painter = painterResource(id = R.drawable.ic_chat_avatar),
-                  contentDescription = null,
-                  tint = Color.White,
-                  modifier = Modifier.size(24.dp),
-                )
-              }
+              val avatarRequest = rememberCachedAvatarRequest(url = partnerAvatarUrl, sizeDp = 46.dp)
+              Icon(
+                painter = painterResource(id = R.drawable.ic_chat_avatar),
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(24.dp),
+              )
               AsyncImage(
-                model = partnerAvatarUrl,
+                model = avatarRequest,
                 contentDescription = chat.partnerDisplayName,
                 contentScale = ContentScale.Crop,
-                onSuccess = { imageLoaded = true },
-                onError = { imageLoaded = false },
                 modifier = Modifier.fillMaxSize(),
               )
             } else if (chat.isMipActive) {

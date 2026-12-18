@@ -55,6 +55,7 @@ import com.example.data.model.ChatMessage
 import com.example.data.model.MessageContent
 import com.example.data.model.ReplyQuote
 import com.example.ui.components.MoodCatArtwork
+import com.example.ui.components.rememberCachedThumbnailRequest
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioMotion
 import com.example.ui.theme.MioRadii
@@ -400,7 +401,11 @@ private fun WaterDropFlightItem(
             ) {
               if (!quote.storyImageUrl.isNullOrBlank()) {
                 coil.compose.AsyncImage(
-                  model = quote.storyImageUrl,
+                  model = rememberCachedThumbnailRequest(
+                    url = quote.storyImageUrl.orEmpty(),
+                    widthDp = 38.dp,
+                    heightDp = 38.dp,
+                  ),
                   contentDescription = MioCopy.STORY_REPLY_PREFIX,
                   contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                   modifier = Modifier

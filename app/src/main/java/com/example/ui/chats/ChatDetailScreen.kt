@@ -1,9 +1,11 @@
 package com.example.ui.chats
 
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -13,11 +15,13 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -65,7 +69,6 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.delete
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -73,12 +76,12 @@ import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AccountBox
 import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Mood
-import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -92,7 +95,6 @@ import com.example.R
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -117,14 +119,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -159,6 +165,8 @@ import com.example.ui.components.MioLoadingState
 import com.example.ui.components.MoodCatArtwork
 import com.example.ui.components.SealedLetterRevealDialog
 import com.example.ui.components.WaxSealEmblem
+import com.example.ui.components.rememberCachedAvatarRequest
+import com.example.ui.components.rememberCachedThumbnailRequest
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioGradients
 import com.example.ui.theme.MioMotion
@@ -179,8 +187,10 @@ fun ChatDetailScreen(
   messagesState: UiState<List<ChatMessage>>,
   replyQuote: ReplyQuote?,
   selectedMood: CatMood?,
+  editingMessage: ChatMessage? = null,
   bannerNotice: String?,
   readReceiptsEnabled: Boolean = true,
+  favoriteReactionEmojis: List<String> = MioConstants.DEFAULT_REACTION_PILL_EMOJIS,
   useWallpaperMode: Boolean = false,
   chatWallpaperPath: String? = null,
   partnerAvatarUrl: String = "",
@@ -192,8 +202,12 @@ fun ChatDetailScreen(
   onRetryFailedMessage: (ChatThreadPreview, String) -> Unit,
   onSetReplyQuote: (ChatMessage, String) -> Unit,
   onClearReplyQuote: () -> Unit,
+  onStartEditing: (ChatMessage) -> Unit = {},
+  onCancelEditing: () -> Unit = {},
+  onSaveEdit: (ChatThreadPreview, ChatMessage, String) -> Boolean = { _, _, _ -> false },
   onSelectMood: (CatMood?) -> Unit,
   onToggleReaction: (String, String) -> Unit,
+  onUpdateFavoriteReactionEmojis: (List<String>) -> Unit = {},
   onDeleteForMe: (String) -> Unit,
   onDeleteForEveryone: (String) -> Unit,
   onClearChat: (ChatThreadPreview) -> Unit,
@@ -217,6 +231,7 @@ fun ChatDetailScreen(
   val listState = rememberLazyListState()
 
   val composerState = rememberTextFieldState()
+  val composerFocusRequester = remember { FocusRequester() }
   val flightController = remember { WaterDropFlightController() }
   var composerPillRectInRoot by remember { mutableStateOf(Rect.Zero) }
   var composerTextOffsetXPx by remember { mutableFloatStateOf(0f) }
@@ -227,7 +242,15 @@ fun ChatDetailScreen(
   var showMoodPicker by rememberSaveable { mutableStateOf(false) }
   var showOverflowMenu by remember { mutableStateOf(false) }
   var selectedMessageIdForSheet by rememberSaveable { mutableStateOf<String?>(null) }
-  var showCustomEmojiDialogForMessageId by rememberSaveable { mutableStateOf<String?>(null) }
+  var selectedMessageBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
+  var isContextMenuOverlayActive by remember { mutableStateOf(false) }
+  var reactionTargetMessageId by rememberSaveable { mutableStateOf<String?>(null) }
+  var reactionTargetBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
+  var isReactionPickerActive by remember { mutableStateOf(false) }
+  var localFavoriteEmojis by remember(favoriteReactionEmojis) { mutableStateOf(favoriteReactionEmojis) }
+  var isSelectionMode by rememberSaveable { mutableStateOf(false) }
+  var selectedMessageIds by rememberSaveable { mutableStateOf(setOf<String>()) }
+  var showMultiDeleteDialog by remember { mutableStateOf(false) }
   var showReportDialog by rememberSaveable { mutableStateOf(false) }
   var showClearChatDialog by rememberSaveable { mutableStateOf(false) }
   var reportExcerpt by rememberSaveable { mutableStateOf("") }
@@ -250,6 +273,34 @@ fun ChatDetailScreen(
     while (voicePlaybackState.isPlaying) {
       voicePlayer.syncProgress()
       kotlinx.coroutines.delay(150L)
+    }
+  }
+
+  BackHandler(enabled = editingMessage != null) {
+    onCancelEditing()
+    composerState.edit { delete(0, length) }
+  }
+
+  var lastEditingId by remember { mutableStateOf<String?>(null) }
+  LaunchedEffect(editingMessage?.id) {
+    val target = editingMessage
+    if (target != null) {
+      lastEditingId = target.id
+      val existingText = (target.content as? MessageContent.Text)?.body.orEmpty()
+      composerState.edit { replace(0, length, existingText) }
+      isVoiceMode = false
+      showMoodPicker = false
+      runCatching { composerFocusRequester.requestFocus() }
+    } else if (lastEditingId != null) {
+      lastEditingId = null
+      composerState.edit { delete(0, length) }
+    }
+  }
+
+  val nowMs by androidx.compose.runtime.produceState(initialValue = System.currentTimeMillis()) {
+    while (true) {
+      kotlinx.coroutines.delay(60_000L)
+      value = System.currentTimeMillis()
     }
   }
 
@@ -280,6 +331,9 @@ fun ChatDetailScreen(
   val isMessagesSuccess = messagesState is UiState.Success
   val messageIds = remember(reversedMessages) { reversedMessages.map { it.id } }
   val selectedMessageForSheet = selectedMessageIdForSheet?.let { id ->
+    messages.firstOrNull { it.id == id }
+  }
+  val reactionTargetMessage = reactionTargetMessageId?.let { id ->
     messages.firstOrNull { it.id == id }
   }
 
@@ -324,6 +378,16 @@ fun ChatDetailScreen(
     }
   }
 
+  val showPartnerTyping = chat?.partnerTyping == true &&
+    chat.status == ChatRequestStatus.ACCEPTED &&
+    !chat.isBlockedAny
+
+  LaunchedEffect(showPartnerTyping) {
+    if (showPartnerTyping && wasAtBottomBeforeUpdate) {
+      listState.animateScrollToItem(0)
+    }
+  }
+
   LaunchedEffect(messages) {
     flightController.onMessagesUpdated(messages, myProfile.uid)
   }
@@ -363,6 +427,17 @@ fun ChatDetailScreen(
   val navBarBottomPadding = WindowInsets.navigationBars.exclude(WindowInsets.ime).asPaddingValues().calculateBottomPadding()
   val chatBackdropLayer = rememberGraphicsLayer()
   var chatBackdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+  val shouldCaptureBackdrop = inVoiceMode ||
+    selectedMessageForSheet != null ||
+    isContextMenuOverlayActive ||
+    reactionTargetMessage != null ||
+    isReactionPickerActive
+
+  BackHandler(enabled = isSelectionMode) {
+    isSelectionMode = false
+    selectedMessageIds = emptySet()
+    showMultiDeleteDialog = false
+  }
 
   // Root Box with Pure Black (#000000) and whole-screen imePadding
   Box(
@@ -378,32 +453,25 @@ fun ChatDetailScreen(
       statusBottomPadding = 136.dp,
       modifier = Modifier
         .fillMaxSize()
-        .then(
-          if (inVoiceMode) {
-            Modifier
-              .onGloballyPositioned { coords ->
-                if (coords.isAttached) {
-                  chatBackdropOriginInRoot = coords.positionInRoot()
-                }
-              }
-              .drawWithContent {
-                if (size.width >= 1f && size.height >= 1f) {
-                  chatBackdropLayer.record {
-                    this@drawWithContent.drawContent()
-                  }
-                  if (chatBackdropLayer.size.width > 0 && chatBackdropLayer.size.height > 0) {
-                    drawLayer(chatBackdropLayer)
-                  } else {
-                    drawContent()
-                  }
-                } else {
-                  drawContent()
-                }
-              }
-          } else {
-            Modifier
+        .onGloballyPositioned { coords ->
+          if (shouldCaptureBackdrop && coords.isAttached) {
+            chatBackdropOriginInRoot = coords.positionInRoot()
           }
-        ),
+        }
+        .drawWithContent {
+          if (shouldCaptureBackdrop && size.width >= 1f && size.height >= 1f) {
+            chatBackdropLayer.record {
+              this@drawWithContent.drawContent()
+            }
+            if (chatBackdropLayer.size.width > 0 && chatBackdropLayer.size.height > 0) {
+              drawLayer(chatBackdropLayer)
+            } else {
+              drawContent()
+            }
+          } else {
+            drawContent()
+          }
+        },
     ) {
       Column(
         modifier = Modifier
@@ -567,41 +635,57 @@ fun ChatDetailScreen(
           )
         }
         Column(modifier = Modifier.fillMaxSize()) {
-          // Replicated Header matching Image 1
-          ChatTopHeaderBar(
-            chat = chat,
-            useWallpaperMode = useWallpaperMode,
-            partnerAvatarUrl = partnerAvatarUrl,
-            onBack = onBack,
-            onStartAudioCall = { chat?.let(onStartAudioCall) },
-            onOpenProfileOrActions = {
-              if (chat != null && (chat.mipStatus == MipStatus.PENDING || chat.mipStatus == MipStatus.ACCEPTED)) {
-                showSealRevealDialog = true
-              } else {
-                showOverflowMenu = true
-              }
-            },
-            onOpenOverflowMenu = { showOverflowMenu = true },
-            showOverflowMenu = showOverflowMenu,
-            onDismissOverflowMenu = { showOverflowMenu = false },
-            onDeleteChats = { showClearChatDialog = true },
-            onToggleBlock = {
-              if (chat != null) {
-                if (chat.blockedByMe) onUnblockPartner(chat) else onBlockPartner(chat)
-              }
-            },
-            onReport = {
-              reportExcerpt = ""
-              showReportDialog = true
-            },
-            onOpenMipCompose = { showComposeMipDialog = true },
-            onStartVideoCall = { chat?.let(onStartVideoCall) },
-            onOpenPartnerProfile = {
-              if (chat != null) {
-                onOpenUserProfile(chat.partnerUid, chat.partnerUsername, chat.partnerDisplayName)
-              }
-            },
-          )
+          if (isSelectionMode) {
+            SelectionTopHeaderBar(
+              selectedCount = selectedMessageIds.size,
+              onClose = {
+                isSelectionMode = false
+                selectedMessageIds = emptySet()
+                showMultiDeleteDialog = false
+              },
+              onRequestDelete = {
+                if (selectedMessageIds.isNotEmpty()) {
+                  showMultiDeleteDialog = true
+                }
+              },
+            )
+          } else {
+            ChatTopHeaderBar(
+              chat = chat,
+              useWallpaperMode = useWallpaperMode,
+              partnerAvatarUrl = partnerAvatarUrl,
+              nowMs = nowMs,
+              onBack = onBack,
+              onStartAudioCall = { chat?.let(onStartAudioCall) },
+              onOpenProfileOrActions = {
+                if (chat != null && (chat.mipStatus == MipStatus.PENDING || chat.mipStatus == MipStatus.ACCEPTED)) {
+                  showSealRevealDialog = true
+                } else {
+                  showOverflowMenu = true
+                }
+              },
+              onOpenOverflowMenu = { showOverflowMenu = true },
+              showOverflowMenu = showOverflowMenu,
+              onDismissOverflowMenu = { showOverflowMenu = false },
+              onDeleteChats = { showClearChatDialog = true },
+              onToggleBlock = {
+                if (chat != null) {
+                  if (chat.blockedByMe) onUnblockPartner(chat) else onBlockPartner(chat)
+                }
+              },
+              onReport = {
+                reportExcerpt = ""
+                showReportDialog = true
+              },
+              onOpenMipCompose = { showComposeMipDialog = true },
+              onStartVideoCall = { chat?.let(onStartVideoCall) },
+              onOpenPartnerProfile = {
+                if (chat != null) {
+                  onOpenUserProfile(chat.partnerUid, chat.partnerUsername, chat.partnerDisplayName)
+                }
+              },
+            )
+          }
 
           val activeNotice = voiceNotice ?: bannerNotice
           if (activeNotice != null) {
@@ -731,7 +815,7 @@ fun ChatDetailScreen(
                     is UiState.Loading -> MioLoadingState("Decrypting messages...")
                     is UiState.Error -> MioErrorState(messagesState.message, onRetry = onRetry)
                     is UiState.Success -> {
-                      if (messages.isEmpty()) {
+                      if (messages.isEmpty() && !showPartnerTyping) {
                         Box(modifier = Modifier.fillMaxSize())
                       } else {
                         val lastSentMessageId = remember(reversedMessages, myProfile.uid) {
@@ -756,6 +840,18 @@ fun ChatDetailScreen(
                           ),
                           verticalArrangement = Arrangement.spacedBy(MioSpacing.messageItemGap, Alignment.Bottom),
                         ) {
+                          if (showPartnerTyping) {
+                            item(key = "partner_typing_bubble_item") {
+                              PartnerTypingIndicatorBubble(
+                                partnerName = chat.partnerDisplayName,
+                                useWallpaperMode = useWallpaperMode,
+                                modifier = Modifier
+                                  .padding(bottom = MioSpacing.xs)
+                                  .testTag("chat_partner_typing_indicator"),
+                              )
+                            }
+                          }
+
                           itemsIndexed(reversedMessages, key = { _, msg -> msg.id }) { index, message ->
                             val older = reversedMessages.getOrNull(index + 1)
                             val showTimeHeader = older == null ||
@@ -784,6 +880,15 @@ fun ChatDetailScreen(
                                 readReceiptsEnabled = readReceiptsEnabled,
                                 useWallpaperMode = useWallpaperMode,
                                 isHiddenForFlight = message.id in hiddenIds,
+                                isSelectionMode = isSelectionMode,
+                                isSelected = message.id in selectedMessageIds,
+                                onToggleSelection = {
+                                  selectedMessageIds = if (message.id in selectedMessageIds) {
+                                    selectedMessageIds - message.id
+                                  } else {
+                                    selectedMessageIds + message.id
+                                  }
+                                },
                                 voicePlaybackState = voicePlaybackState,
                                 onToggleVoicePlayPause = { filePath, durationMs ->
                                   voicePlayer.togglePlayPause(message.id, filePath, durationMs)
@@ -796,7 +901,24 @@ fun ChatDetailScreen(
                                     onSetReplyQuote(message, chat.partnerDisplayName)
                                   }
                                 },
-                                onOpenActions = { selectedMessageIdForSheet = message.id },
+                                onOpenActions = { bounds ->
+                                  reactionTargetMessageId = null
+                                  selectedMessageBoundsInRoot = bounds
+                                  selectedMessageIdForSheet = message.id
+                                },
+                                onDoubleTapReaction = { bounds ->
+                                  if (
+                                    FeatureFlags.MESSAGE_REACTIONS &&
+                                    chat.status == ChatRequestStatus.ACCEPTED &&
+                                    !chat.isBlockedAny &&
+                                    !message.deletedForEveryone &&
+                                    message.status != MessageStatus.FAILED
+                                  ) {
+                                    selectedMessageIdForSheet = null
+                                    reactionTargetBoundsInRoot = bounds
+                                    reactionTargetMessageId = message.id
+                                  }
+                                },
                                 onRetryFailed = { onRetryFailedMessage(chat, message.id) },
                                 onReplyQuoteClicked = { quotedId ->
                                   val targetIdx = reversedMessages.indexOfFirst { it.id == quotedId }
@@ -841,8 +963,22 @@ fun ChatDetailScreen(
         }
       }
 
-        // 2. Pure Black (#000000) Bottom Composer Dock (typing mode)
-        if (activeChat != null && !inVoiceMode) {
+        // 2. Pure Black (#000000) Bottom Selection Bar or Composer Dock
+        if (isSelectionMode) {
+          SelectionBottomActionBar(
+            selectedCount = selectedMessageIds.size,
+            onCancel = {
+              isSelectionMode = false
+              selectedMessageIds = emptySet()
+              showMultiDeleteDialog = false
+            },
+            onRequestDelete = {
+              if (selectedMessageIds.isNotEmpty()) {
+                showMultiDeleteDialog = true
+              }
+            },
+          )
+        } else if (activeChat != null && !inVoiceMode) {
           Column(
             modifier = Modifier
               .fillMaxWidth()
@@ -850,7 +986,24 @@ fun ChatDetailScreen(
               .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime)),
           ) {
             AnimatedVisibility(
-              visible = replyQuote != null,
+              visible = editingMessage != null,
+              enter = fadeIn() + expandVertically(),
+              exit = fadeOut() + shrinkVertically(),
+            ) {
+              editingMessage?.let { target ->
+                val originalText = (target.content as? MessageContent.Text)?.body.orEmpty()
+                EditPreviewBar(
+                  originalText = originalText,
+                  onCancel = {
+                    onCancelEditing()
+                    composerState.edit { delete(0, length) }
+                  },
+                )
+              }
+            }
+
+            AnimatedVisibility(
+              visible = editingMessage == null && replyQuote != null,
               enter = fadeIn() + expandVertically(),
               exit = fadeOut() + shrinkVertically(),
             ) {
@@ -860,7 +1013,7 @@ fun ChatDetailScreen(
             }
 
             AnimatedVisibility(
-              visible = showMoodPicker || selectedMood != null,
+              visible = editingMessage == null && (showMoodPicker || selectedMood != null),
               enter = fadeIn() + expandVertically(),
               exit = fadeOut() + shrinkVertically(),
             ) {
@@ -876,52 +1029,67 @@ fun ChatDetailScreen(
               textFieldState = composerState,
               selectedMood = selectedMood,
               moodPickerOpen = showMoodPicker,
+              isEditing = editingMessage != null,
+              focusRequester = composerFocusRequester,
               pillRecoilScale = composerRecoilScale.value,
               pillRecoilAlpha = composerRecoilAlpha.value,
               onPillBoundsChanged = { pillRect -> composerPillRectInRoot = pillRect },
               onTextAreaOffsetXChanged = { offsetX -> composerTextOffsetXPx = offsetX },
               onTextChanged = { newText ->
-                onTextChanged(newText.take(MioConstants.MAX_MESSAGE_LENGTH))
+                if (editingMessage == null) {
+                  onTextChanged(newText.take(MioConstants.MAX_MESSAGE_LENGTH))
+                }
               },
               onToggleMoodPicker = { showMoodPicker = !showMoodPicker },
               onEnterVoiceMode = {
+                if (editingMessage != null) {
+                  onCancelEditing()
+                  composerState.edit { delete(0, length) }
+                }
                 voiceNotice = null
                 isVoiceMode = true
               },
               onSend = {
                 voiceNotice = null
                 val rawText = composerState.text.toString()
-                val capturedMood = selectedMood
-                val capturedQuote = replyQuote
-                val capturedPillRect = composerPillRectInRoot
-                val capturedTextOffsetX = composerTextOffsetXPx
-                if (onSendMessage(activeChat, rawText)) {
-                  composerState.edit { delete(0, length) }
-                  showMoodPicker = false
-                  pendingScrollFromSend = true
-                  scrollToNewestMessage(immediate = true)
-                  if (capturedPillRect.width > 0f && capturedPillRect.height > 0f) {
-                    flightController.seedExistingMessages(messages, myProfile.uid)
-                    flightController.launchFlight(
-                      text = rawText,
-                      mood = capturedMood,
-                      replyQuote = capturedQuote,
-                      sourceRectInRoot = capturedPillRect,
-                      sourceTextOffsetXPx = capturedTextOffsetX,
-                      listViewportRectInRoot = listViewportRectInRoot,
-                      densityScale = density.density,
-                    )
-                    scope.launch {
-                      composerRecoilScale.snapTo(0.965f)
-                      composerRecoilAlpha.snapTo(0.35f)
-                      launch {
-                        composerRecoilScale.animateTo(
-                          1f,
-                          spring(dampingRatio = 0.72f, stiffness = 480f),
-                        )
-                      }
-                      launch {
-                        composerRecoilAlpha.animateTo(1f, tween(220))
+                val editTarget = editingMessage
+                if (editTarget != null) {
+                  if (onSaveEdit(activeChat, editTarget, rawText)) {
+                    composerState.edit { delete(0, length) }
+                  }
+                } else {
+                  val capturedMood = selectedMood
+                  val capturedQuote = replyQuote
+                  val capturedPillRect = composerPillRectInRoot
+                  val capturedTextOffsetX = composerTextOffsetXPx
+                  if (onSendMessage(activeChat, rawText)) {
+                    composerState.edit { delete(0, length) }
+                    showMoodPicker = false
+                    pendingScrollFromSend = true
+                    scrollToNewestMessage(immediate = true)
+                    if (capturedPillRect.width > 0f && capturedPillRect.height > 0f) {
+                      flightController.seedExistingMessages(messages, myProfile.uid)
+                      flightController.launchFlight(
+                        text = rawText,
+                        mood = capturedMood,
+                        replyQuote = capturedQuote,
+                        sourceRectInRoot = capturedPillRect,
+                        sourceTextOffsetXPx = capturedTextOffsetX,
+                        listViewportRectInRoot = listViewportRectInRoot,
+                        densityScale = density.density,
+                      )
+                      scope.launch {
+                        composerRecoilScale.snapTo(0.965f)
+                        composerRecoilAlpha.snapTo(0.35f)
+                        launch {
+                          composerRecoilScale.animateTo(
+                            1f,
+                            spring(dampingRatio = 0.72f, stiffness = 480f),
+                          )
+                        }
+                        launch {
+                          composerRecoilAlpha.animateTo(1f, tween(220))
+                        }
                       }
                     }
                   }
@@ -1014,197 +1182,92 @@ fun ChatDetailScreen(
       controller = flightController,
       useWallpaperMode = useWallpaperMode,
     )
-  }
 
-  // Long-press / Double-tap Emoji Reaction & Action Sheet
-  selectedMessageForSheet?.let { targetMsg ->
-    val isMine = targetMsg.senderUid == myProfile.uid
-    val canReactAndReply = !targetMsg.deletedForEveryone && targetMsg.status != MessageStatus.FAILED
-    ModalBottomSheet(
-      onDismissRequest = { selectedMessageIdForSheet = null },
-      containerColor = MioColors.CardSurface,
-    ) {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = MioSpacing.md)
-          .padding(bottom = MioSpacing.xl),
-        verticalArrangement = Arrangement.spacedBy(MioSpacing.sm),
-      ) {
-        if (canReactAndReply) {
-          Text(
-            text = "React with feeling",
-            style = MaterialTheme.typography.labelMedium,
-            color = MioColors.MutedText,
-          )
-          LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            itemsIndexed(MioConstants.QUICK_REACTIONS) { _, emoji ->
-              val isSelected = targetMsg.reactions[myProfile.uid] == emoji
-              Surface(
-                shape = CircleShape,
-                color = if (isSelected) MioColors.RoseAccent else MioColors.PureBlack,
-                border = BorderStroke(
-                  1.dp,
-                  if (isSelected) MioColors.RoseAccent else MioColors.SubtleBorder,
-                ),
-                modifier = Modifier
-                  .size(48.dp)
-                  .clip(CircleShape)
-                  .clickable {
-                    onToggleReaction(targetMsg.id, emoji)
-                    selectedMessageIdForSheet = null
-                  }
-                  .testTag("reaction_pick_$emoji"),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Text(text = emoji, style = MaterialTheme.typography.titleLarge)
-                }
-              }
-            }
-            item {
-              Surface(
-                shape = CircleShape,
-                color = MioColors.PureBlack,
-                border = BorderStroke(1.dp, MioColors.SubtleBorder),
-                modifier = Modifier
-                  .size(48.dp)
-                  .clip(CircleShape)
-                  .clickable {
-                    selectedMessageIdForSheet = null
-                    showCustomEmojiDialogForMessageId = targetMsg.id
-                  }
-                  .testTag("reaction_pick_custom_plus"),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = "Choose custom emoji",
-                    tint = MioColors.PrimaryText,
-                    modifier = Modifier.size(24.dp),
-                  )
-                }
-              }
-            }
-          }
-        }
-
-        if (canReactAndReply && chat != null) {
-          ActionSheetItem(
-            icon = Icons.AutoMirrored.Outlined.Reply,
-            label = "Reply",
-            onClick = {
-              onSetReplyQuote(targetMsg, chat.partnerDisplayName)
-              selectedMessageIdForSheet = null
-            },
-          )
-          val copyText = when (val c = targetMsg.content) {
-            is MessageContent.Text -> c.body
-            is MessageContent.Mood -> c.caption
-            is MessageContent.Voice -> ""
-          }
-          if (copyText.isNotBlank()) {
-            ActionSheetItem(
-              icon = Icons.Outlined.ContentCopy,
-              label = "Copy text",
-              onClick = {
-                clipboard.setText(AnnotatedString(copyText))
-                selectedMessageIdForSheet = null
-              },
-            )
-          }
-          ActionSheetItem(
-            icon = Icons.Outlined.Shield,
-            label = "Report with this excerpt",
-            tint = MioColors.DangerEmber,
-            onClick = {
-              reportExcerpt = copyText.take(MioConstants.MAX_REPORT_EXCERPT_LENGTH)
-              selectedMessageIdForSheet = null
-              showReportDialog = true
-            },
-          )
-        }
-
-        ActionSheetItem(
-          icon = Icons.Outlined.DeleteOutline,
-          label = "Delete for me",
-          tint = MioColors.DangerEmber,
-          onClick = {
-            onDeleteForMe(targetMsg.id)
-            selectedMessageIdForSheet = null
-          },
-        )
-
-        if (isMine && !targetMsg.deletedForEveryone && targetMsg.status != MessageStatus.FAILED) {
-          ActionSheetItem(
-            icon = Icons.Outlined.DeleteOutline,
-            label = "Delete for everyone",
-            tint = MioColors.DangerEmber,
-            onClick = {
-              onDeleteForEveryone(targetMsg.id)
-              selectedMessageIdForSheet = null
-            },
-          )
-        }
-      }
+    val contextMenuMessage = selectedMessageForSheet
+    val isMineForMenu = contextMenuMessage?.senderUid == myProfile.uid
+    val canReactAndReplyForMenu = contextMenuMessage != null &&
+      !contextMenuMessage.deletedForEveryone &&
+      contextMenuMessage.status != MessageStatus.FAILED
+    val canEditForMenu = canReactAndReplyForMenu &&
+      chat != null &&
+      isMineForMenu &&
+      contextMenuMessage?.content is MessageContent.Text &&
+      contextMenuMessage.status != MessageStatus.SENDING &&
+      (nowMs - contextMenuMessage.timestampMs) <= MioConstants.MESSAGE_EDIT_WINDOW_MS &&
+      chat.status == ChatRequestStatus.ACCEPTED &&
+      !chat.isBlockedAny
+    val copyTextForMenu = when (val c = contextMenuMessage?.content) {
+      is MessageContent.Text -> c.body
+      is MessageContent.Mood -> c.caption
+      is MessageContent.Voice, null -> ""
     }
-  }
+    val canDeleteForEveryoneForMenu = contextMenuMessage != null &&
+      isMineForMenu &&
+      !contextMenuMessage.deletedForEveryone &&
+      contextMenuMessage.status != MessageStatus.FAILED
 
-  // Custom Emoji Dialog for reacting with OS emoji tray
-  showCustomEmojiDialogForMessageId?.let { msgId ->
-    var customEmojiText by rememberSaveable { mutableStateOf("") }
-    AlertDialog(
-      onDismissRequest = { showCustomEmojiDialogForMessageId = null },
-      containerColor = MioColors.CardSurface,
-      title = {
-        Text("React with custom emoji", color = MioColors.PrimaryText)
+    MessageContextMenuOverlay(
+      visible = contextMenuMessage != null,
+      message = contextMenuMessage,
+      isMine = isMineForMenu,
+      anchorBoundsInRoot = selectedMessageBoundsInRoot,
+      canReply = canReactAndReplyForMenu && chat != null,
+      canEdit = canEditForMenu,
+      copyText = copyTextForMenu,
+      canReport = canReactAndReplyForMenu && chat != null,
+      canDeleteForEveryone = canDeleteForEveryoneForMenu,
+      backdropLayer = chatBackdropLayer,
+      backdropOriginInRoot = chatBackdropOriginInRoot,
+      onReply = { msg ->
+        chat?.let { onSetReplyQuote(msg, it.partnerDisplayName) }
       },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
-          Text(
-            text = "Type or pick an emoji from your phone's keyboard emoji tray:",
-            color = MioColors.MutedText,
-            style = MaterialTheme.typography.bodyMedium,
-          )
-          OutlinedTextField(
-            value = customEmojiText,
-            onValueChange = { customEmojiText = it },
-            placeholder = { Text("Tap emoji on keyboard", color = MioColors.MutedText) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().testTag("custom_emoji_input"),
-            colors = OutlinedTextFieldDefaults.colors(
-              focusedBorderColor = MioColors.RoseAccent,
-              unfocusedBorderColor = MioColors.SubtleBorder,
-              focusedTextColor = MioColors.PrimaryText,
-              unfocusedTextColor = MioColors.PrimaryText,
-            ),
-          )
-        }
+      onEdit = { msg ->
+        showMoodPicker = false
+        isVoiceMode = false
+        onStartEditing(msg)
       },
-      confirmButton = {
-        TextButton(
-          onClick = {
-            val trimmed = customEmojiText.trim()
-            if (trimmed.isNotEmpty()) {
-              onToggleReaction(msgId, trimmed.take(16))
-            }
-            showCustomEmojiDialogForMessageId = null
-          },
-          modifier = Modifier.testTag("custom_emoji_confirm"),
-        ) {
-          Text("React", color = MioColors.RoseAccent)
-        }
+      onCopyText = { text ->
+        clipboard.setText(AnnotatedString(text))
       },
-      dismissButton = {
-        TextButton(
-          onClick = { showCustomEmojiDialogForMessageId = null },
-          modifier = Modifier.testTag("custom_emoji_cancel"),
-        ) {
-          Text("Cancel", color = MioColors.MutedText)
-        }
-      }
+      onSelectMessage = { msg ->
+        showMoodPicker = false
+        isVoiceMode = false
+        isSelectionMode = true
+        selectedMessageIds = setOf(msg.id)
+        selectedMessageIdForSheet = null
+      },
+      onReportExcerpt = { text ->
+        reportExcerpt = text.take(MioConstants.MAX_REPORT_EXCERPT_LENGTH)
+        showReportDialog = true
+      },
+      onDeleteForMe = { msg ->
+        onDeleteForMe(msg.id)
+      },
+      onDeleteForEveryone = { msg ->
+        onDeleteForEveryone(msg.id)
+      },
+      onDismiss = { selectedMessageIdForSheet = null },
+      onActiveStateChanged = { active -> isContextMenuOverlayActive = active },
+    )
+
+    ReactionPickerOverlay(
+      visible = reactionTargetMessage != null,
+      message = reactionTargetMessage,
+      isMine = reactionTargetMessage?.senderUid == myProfile.uid,
+      myUid = myProfile.uid,
+      anchorBoundsInRoot = reactionTargetBoundsInRoot,
+      favoriteEmojis = localFavoriteEmojis,
+      backdropLayer = chatBackdropLayer,
+      backdropOriginInRoot = chatBackdropOriginInRoot,
+      onSelectEmoji = { msg, emoji ->
+        onToggleReaction(msg.id, emoji)
+      },
+      onUpdateFavoriteEmojis = { updated ->
+        localFavoriteEmojis = updated
+        onUpdateFavoriteReactionEmojis(updated)
+      },
+      onDismiss = { reactionTargetMessageId = null },
+      onActiveStateChanged = { active -> isReactionPickerActive = active },
     )
   }
 
@@ -1408,6 +1471,203 @@ fun ChatDetailScreen(
       },
     )
   }
+
+  if (showMultiDeleteDialog && selectedMessageIds.isNotEmpty()) {
+    val selectedMessages = messages.filter { it.id in selectedMessageIds }
+    val canDeleteAllForEveryone = selectedMessages.isNotEmpty() &&
+      selectedMessages.all {
+        it.senderUid == myProfile.uid &&
+          !it.deletedForEveryone &&
+          it.status != MessageStatus.FAILED
+      }
+    AlertDialog(
+      onDismissRequest = { showMultiDeleteDialog = false },
+      containerColor = MioColors.CardSurface,
+      title = {
+        Text(
+          text = "Delete ${selectedMessages.size} ${if (selectedMessages.size == 1) "message" else "messages"}?",
+          style = MaterialTheme.typography.titleLarge,
+          color = MioColors.PrimaryText,
+        )
+      },
+      text = {
+        Text(
+          text = if (canDeleteAllForEveryone) {
+            "You can delete these messages for everyone or just for yourself."
+          } else {
+            "Messages from ${chat?.partnerDisplayName ?: "your partner"} can only be deleted for you."
+          },
+          style = MaterialTheme.typography.bodyMedium,
+          color = MioColors.MutedText,
+        )
+      },
+      confirmButton = {
+        Column(
+          horizontalAlignment = Alignment.End,
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          if (canDeleteAllForEveryone) {
+            TextButton(
+              onClick = {
+                selectedMessages.forEach { onDeleteForEveryone(it.id) }
+                showMultiDeleteDialog = false
+                isSelectionMode = false
+                selectedMessageIds = emptySet()
+              },
+              modifier = Modifier
+                .heightIn(min = MioSpacing.minTouchTarget)
+                .testTag("selection_confirm_delete_everyone"),
+            ) {
+              Text(
+                text = MioCopy.CONTEXT_MENU_DELETE_FOR_EVERYONE,
+                color = MioColors.DangerEmber,
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
+          }
+          TextButton(
+            onClick = {
+              selectedMessages.forEach { onDeleteForMe(it.id) }
+              showMultiDeleteDialog = false
+              isSelectionMode = false
+              selectedMessageIds = emptySet()
+            },
+            modifier = Modifier
+              .heightIn(min = MioSpacing.minTouchTarget)
+              .testTag("selection_confirm_delete_me"),
+          ) {
+            Text(
+              text = MioCopy.CONTEXT_MENU_DELETE_FOR_ME,
+              color = MioColors.DangerEmber,
+              fontWeight = FontWeight.SemiBold,
+            )
+          }
+          TextButton(
+            onClick = { showMultiDeleteDialog = false },
+            modifier = Modifier
+              .heightIn(min = MioSpacing.minTouchTarget)
+              .testTag("selection_confirm_cancel"),
+          ) {
+            Text(MioCopy.SELECTION_CANCEL, color = MioColors.MutedText)
+          }
+        }
+      },
+      modifier = Modifier.testTag("selection_delete_dialog"),
+    )
+  }
+}
+
+@Composable
+private fun SelectionTopHeaderBar(
+  selectedCount: Int,
+  onClose: () -> Unit,
+  onRequestDelete: () -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .background(MioColors.PureBlack)
+      .statusBarsPadding()
+      .heightIn(min = 56.dp)
+      .padding(horizontal = 12.dp, vertical = 8.dp)
+      .testTag("selection_top_bar"),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    IconButton(
+      onClick = onClose,
+      modifier = Modifier
+        .size(48.dp)
+        .testTag("selection_close_button"),
+    ) {
+      Icon(
+        imageVector = Icons.Outlined.Close,
+        contentDescription = MioCopy.SELECTION_CLEAR_DESC,
+        tint = Color.White,
+        modifier = Modifier.size(22.dp),
+      )
+    }
+    Spacer(Modifier.width(8.dp))
+    Text(
+      text = "$selectedCount ${MioCopy.SELECTION_COUNT_SUFFIX}",
+      style = MaterialTheme.typography.titleLarge.copy(
+        fontWeight = FontWeight.Bold,
+        fontSize = 18.sp,
+      ),
+      color = Color.White,
+      modifier = Modifier
+        .weight(1f)
+        .testTag("selection_count_text"),
+    )
+    IconButton(
+      onClick = onRequestDelete,
+      enabled = selectedCount > 0,
+      modifier = Modifier
+        .size(48.dp)
+        .testTag("selection_delete_button"),
+    ) {
+      Icon(
+        imageVector = Icons.Outlined.DeleteOutline,
+        contentDescription = MioCopy.SELECTION_DELETE_ACTION,
+        tint = if (selectedCount > 0) MioColors.DangerEmber else MioColors.MutedText.copy(alpha = 0.45f),
+        modifier = Modifier.size(24.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun SelectionBottomActionBar(
+  selectedCount: Int,
+  onCancel: () -> Unit,
+  onRequestDelete: () -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .background(MioColors.PureBlack)
+      .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
+      .padding(horizontal = MioSpacing.md, vertical = MioSpacing.sm)
+      .testTag("selection_bottom_bar"),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    TextButton(
+      onClick = onCancel,
+      modifier = Modifier
+        .heightIn(min = MioSpacing.minTouchTarget)
+        .testTag("selection_bottom_cancel_button"),
+    ) {
+      Text(
+        text = MioCopy.SELECTION_CANCEL,
+        color = MioColors.MutedText,
+        fontWeight = FontWeight.Medium,
+      )
+    }
+    Button(
+      onClick = onRequestDelete,
+      enabled = selectedCount > 0,
+      colors = ButtonDefaults.buttonColors(
+        containerColor = MioColors.DangerEmber,
+        disabledContainerColor = MioColors.CardSurface,
+      ),
+      modifier = Modifier
+        .heightIn(min = MioSpacing.minTouchTarget)
+        .testTag("selection_bottom_delete_button"),
+    ) {
+      Icon(
+        imageVector = Icons.Outlined.DeleteOutline,
+        contentDescription = null,
+        tint = if (selectedCount > 0) MioColors.PureBlack else MioColors.MutedText,
+        modifier = Modifier.size(18.dp),
+      )
+      Spacer(Modifier.width(6.dp))
+      Text(
+        text = if (selectedCount > 0) "${MioCopy.SELECTION_DELETE_ACTION} ($selectedCount)" else MioCopy.SELECTION_DELETE_ACTION,
+        color = if (selectedCount > 0) MioColors.PureBlack else MioColors.MutedText,
+        fontWeight = FontWeight.Bold,
+      )
+    }
+  }
 }
 
 /**
@@ -1420,6 +1680,7 @@ private fun ChatTopHeaderBar(
   useWallpaperMode: Boolean,
   partnerAvatarUrl: String = "",
   partnerHasUnviewedStory: Boolean = false,
+  nowMs: Long = System.currentTimeMillis(),
   onBack: () -> Unit,
   onStartAudioCall: () -> Unit,
   onOpenProfileOrActions: () -> Unit,
@@ -1476,21 +1737,16 @@ private fun ChatTopHeaderBar(
           contentAlignment = Alignment.Center,
         ) {
           if (partnerAvatarUrl.isNotBlank()) {
-            var imageLoaded by remember(partnerAvatarUrl) { mutableStateOf(false) }
-            if (!imageLoaded) {
-              Icon(
-                painter = painterResource(id = R.drawable.ic_chat_avatar),
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(24.dp),
-              )
-            }
+            Icon(
+              painter = painterResource(id = R.drawable.ic_chat_avatar),
+              contentDescription = null,
+              tint = Color.White,
+              modifier = Modifier.size(24.dp),
+            )
             AsyncImage(
-              model = partnerAvatarUrl,
+              model = rememberCachedAvatarRequest(url = partnerAvatarUrl, sizeDp = 42.dp),
               contentDescription = chat?.partnerDisplayName ?: "Profile",
               contentScale = ContentScale.Crop,
-              onSuccess = { imageLoaded = true },
-              onError = { imageLoaded = false },
               modifier = Modifier.fillMaxSize(),
             )
           } else if (chat != null && chat.isMipActive) {
@@ -1597,7 +1853,7 @@ private fun ChatTopHeaderBar(
             }
             chat.partnerLastActiveMs > 0L && chat.status == ChatRequestStatus.ACCEPTED && !chat.isBlockedAny -> {
               Text(
-                text = formatLastActive(chat.partnerLastActiveMs),
+                text = formatLastActive(chat.partnerLastActiveMs, nowMs),
                 style = MaterialTheme.typography.labelMedium.copy(
                   fontSize = 12.sp,
                   lineHeight = 18.sp,
@@ -1787,7 +2043,6 @@ private fun ChatTopHeaderBar(
   }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SwipeableMessageRow(
   message: ChatMessage,
@@ -1796,50 +2051,107 @@ private fun SwipeableMessageRow(
   readReceiptsEnabled: Boolean = true,
   useWallpaperMode: Boolean,
   isHiddenForFlight: Boolean = false,
+  isSelectionMode: Boolean = false,
+  isSelected: Boolean = false,
+  onToggleSelection: () -> Unit = {},
   voicePlaybackState: com.example.core.media.VoicePlaybackState = com.example.core.media.VoicePlaybackState(),
   onToggleVoicePlayPause: (String, Long) -> Unit = { _, _ -> },
   onReportBubbleBounds: (Rect) -> Unit = {},
   onSwipeToReply: () -> Unit,
-  onOpenActions: () -> Unit,
+  onOpenActions: (Rect) -> Unit,
+  onDoubleTapReaction: (Rect) -> Unit = {},
   onRetryFailed: () -> Unit,
   onReplyQuoteClicked: (String) -> Unit,
 ) {
   val density = LocalDensity.current
+  val haptic = LocalHapticFeedback.current
   val thresholdPx = with(density) { MioConstants.SWIPE_REPLY_THRESHOLD_DP.dp.toPx() }
   val dragOffsetX = remember(message.id) { Animatable(0f) }
   val scope = rememberCoroutineScope()
+  var latestBubbleBounds by remember(message.id) { mutableStateOf(Rect.Zero) }
+  var isLongPressCandidate by remember(message.id) { mutableStateOf(false) }
+  val bubbleHoldScale by animateFloatAsState(
+    targetValue = if (isLongPressCandidate) 0.975f else 1f,
+    animationSpec = tween(durationMillis = 160),
+    label = "BubbleHoldScale",
+  )
 
   Box(
     modifier = Modifier
       .fillMaxWidth()
       .alpha(if (isHiddenForFlight) 0f else 1f)
-      .pointerInput(message.id, message.deletedForEveryone) {
-        if (message.deletedForEveryone) return@pointerInput
-        detectHorizontalDragGestures(
-          onHorizontalDrag = { change, dragAmount ->
-            change.consume()
-            val target = (dragOffsetX.value + dragAmount).coerceIn(0f, thresholdPx * 1.25f)
-            scope.launch { dragOffsetX.snapTo(target) }
-          },
-          onDragEnd = {
-            if (dragOffsetX.value >= thresholdPx * 0.85f) {
-              onSwipeToReply()
-            }
-            scope.launch {
-              dragOffsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
-            }
-          },
-          onDragCancel = {
-            scope.launch {
-              dragOffsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
-            }
-          },
-        )
-      },
+      .then(
+        if (isSelectionMode && isSelected) {
+          Modifier
+            .clip(RoundedCornerShape(MioRadii.sm))
+            .background(MioColors.SelectionRowHighlight)
+        } else {
+          Modifier
+        }
+      )
+      .then(
+        if (isSelectionMode) {
+          Modifier
+            .clickable(onClick = onToggleSelection)
+            .padding(vertical = 2.dp)
+            .testTag("message_select_row_${message.id}")
+        } else {
+          Modifier.pointerInput(message.id, message.deletedForEveryone) {
+            if (message.deletedForEveryone) return@pointerInput
+            detectHorizontalDragGestures(
+              onHorizontalDrag = { change, dragAmount ->
+                change.consume()
+                val target = (dragOffsetX.value + dragAmount).coerceIn(0f, thresholdPx * 1.25f)
+                scope.launch { dragOffsetX.snapTo(target) }
+              },
+              onDragEnd = {
+                if (dragOffsetX.value >= thresholdPx * 0.85f) {
+                  onSwipeToReply()
+                }
+                scope.launch {
+                  dragOffsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                }
+              },
+              onDragCancel = {
+                scope.launch {
+                  dragOffsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                }
+              },
+            )
+          }
+        }
+      ),
   ) {
+    if (isSelectionMode) {
+      Box(
+        modifier = Modifier
+          .align(Alignment.CenterStart)
+          .padding(start = 2.dp)
+          .size(22.dp)
+          .clip(CircleShape)
+          .then(
+            if (isSelected) {
+              Modifier.background(MioColors.RoseAccent)
+            } else {
+              Modifier.border(1.5.dp, MioColors.MutedText.copy(alpha = 0.65f), CircleShape)
+            }
+          ),
+        contentAlignment = Alignment.Center,
+      ) {
+        if (isSelected) {
+          Icon(
+            imageVector = Icons.Outlined.Check,
+            contentDescription = MioCopy.SELECTION_COUNT_SUFFIX,
+            tint = MioColors.PureBlack,
+            modifier = Modifier.size(14.dp),
+          )
+        }
+      }
+    }
+
     // Reply icon revealed during swipe
     val swipeProgress = (dragOffsetX.value / thresholdPx).coerceIn(0f, 1f)
-    if (swipeProgress > 0.08f) {
+    if (!isSelectionMode && swipeProgress > 0.08f) {
       Icon(
         imageVector = Icons.AutoMirrored.Outlined.Reply,
         contentDescription = null,
@@ -1854,25 +2166,30 @@ private fun SwipeableMessageRow(
     Column(
       modifier = Modifier
         .fillMaxWidth()
+        .padding(start = if (isSelectionMode) 32.dp else 0.dp)
         .offset { IntOffset(dragOffsetX.value.roundToInt(), 0) },
       horizontalAlignment = if (isMine) Alignment.End else Alignment.Start,
     ) {
       Box(
         modifier = Modifier
           .widthIn(max = 310.dp)
+          .graphicsLayer {
+            scaleX = bubbleHoldScale
+            scaleY = bubbleHoldScale
+          }
           .onGloballyPositioned { coords ->
             if (coords.isAttached) {
               val pos = coords.positionInRoot()
               val sz = coords.size
               if (sz.width > 0 && sz.height > 0) {
-                onReportBubbleBounds(
-                  Rect(
-                    left = pos.x,
-                    top = pos.y,
-                    right = pos.x + sz.width.toFloat(),
-                    bottom = pos.y + sz.height.toFloat(),
-                  )
+                val rect = Rect(
+                  left = pos.x,
+                  top = pos.y,
+                  right = pos.x + sz.width.toFloat(),
+                  bottom = pos.y + sz.height.toFloat(),
                 )
+                latestBubbleBounds = rect
+                onReportBubbleBounds(rect)
               }
             }
           },
@@ -1904,16 +2221,73 @@ private fun SwipeableMessageRow(
             }
           )
           .then(
-            if (!useWallpaperMode && !message.deletedForEveryone) {
+            if (isSelectionMode) {
               Modifier
             } else {
-              Modifier
+              Modifier.pointerInput(message.id, message.deletedForEveryone) {
+                val touchSlopPx = viewConfiguration.touchSlop
+                awaitEachGesture {
+                  val down = awaitFirstDown(requireUnconsumed = false)
+                  val downPos = down.position
+                  var cancelled = false
+                  var triggered = false
+
+                  val holdPulseJob = scope.launch {
+                    kotlinx.coroutines.delay(140L)
+                    if (!cancelled && !triggered) {
+                      isLongPressCandidate = true
+                    }
+                  }
+                  val longPressJob = scope.launch {
+                    kotlinx.coroutines.delay(MioConstants.MESSAGE_LONG_PRESS_MS)
+                    if (!cancelled && !triggered) {
+                      triggered = true
+                      isLongPressCandidate = false
+                      haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                      onOpenActions(latestBubbleBounds)
+                    }
+                  }
+
+                  try {
+                    while (true) {
+                      val event = awaitPointerEvent(PointerEventPass.Initial)
+                      val change = event.changes.firstOrNull { it.id == down.id }
+                        ?: event.changes.firstOrNull()
+                        ?: break
+
+                      if (triggered) {
+                        change.consume()
+                        if (!change.pressed) break
+                        continue
+                      }
+
+                      if (!change.pressed) {
+                        cancelled = true
+                        break
+                      }
+
+                      if ((change.position - downPos).getDistance() > touchSlopPx) {
+                        cancelled = true
+                        break
+                      }
+                    }
+                  } finally {
+                    holdPulseJob.cancel()
+                    longPressJob.cancel()
+                    isLongPressCandidate = false
+                  }
+                }
+              }
+                .pointerInput(message.id, message.deletedForEveryone, message.status) {
+                  if (message.deletedForEveryone || message.status == MessageStatus.FAILED) return@pointerInput
+                  detectTapGestures(
+                    onDoubleTap = {
+                      haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                      onDoubleTapReaction(latestBubbleBounds)
+                    },
+                  )
+                }
             }
-          )
-          .combinedClickable(
-            onClick = {},
-            onLongClick = onOpenActions,
-            onDoubleClick = { if (!message.deletedForEveryone) onOpenActions() },
           )
           .testTag("message_bubble_${message.id}")
 
@@ -1934,7 +2308,7 @@ private fun SwipeableMessageRow(
                 modifier = Modifier
                   .fillMaxWidth()
                   .padding(top = 8.dp, start = 8.dp, end = 8.dp)
-                  .clickable { onReplyQuoteClicked(quote.messageId) },
+                  .clickable(enabled = !isSelectionMode) { onReplyQuoteClicked(quote.messageId) },
               ) {
                 Row(
                   modifier = Modifier.padding(horizontal = MioSpacing.xs, vertical = 6.dp),
@@ -1942,8 +2316,12 @@ private fun SwipeableMessageRow(
                   horizontalArrangement = Arrangement.spacedBy(MioSpacing.xs),
                 ) {
                   if (!quote.storyImageUrl.isNullOrBlank()) {
-                    coil.compose.AsyncImage(
-                      model = quote.storyImageUrl,
+                    AsyncImage(
+                      model = rememberCachedThumbnailRequest(
+                        url = quote.storyImageUrl.orEmpty(),
+                        widthDp = 38.dp,
+                        heightDp = 38.dp,
+                      ),
                       contentDescription = MioCopy.STORY_REPLY_PREFIX,
                       contentScale = ContentScale.Crop,
                       modifier = Modifier
@@ -1987,7 +2365,11 @@ private fun SwipeableMessageRow(
                     modifier = Modifier.weight(1f, fill = false),
                   )
                   Text(
-                    text = formatMessageTimeOnly(message.timestampMs),
+                    text = if (message.isEdited) {
+                      "${MioCopy.MESSAGE_EDITED_LABEL} · ${formatMessageTimeOnly(message.timestampMs)}"
+                    } else {
+                      formatMessageTimeOnly(message.timestampMs)
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(
                       fontSize = 11.sp,
                       color = if (useWallpaperMode) MioColors.BubbleTimestamp else MioColors.MutedText,
@@ -2057,7 +2439,6 @@ private fun SwipeableMessageRow(
               shape = RoundedCornerShape(MioRadii.pill),
               color = MioColors.CardSurface,
               border = BorderStroke(1.dp, MioColors.SubtleBorder),
-              modifier = Modifier.clickable { onOpenActions() },
             ) {
               Text(
                 text = if (count > 1) "$emoji $count" else emoji,
@@ -2105,6 +2486,8 @@ private fun MessageComposerBar(
   textFieldState: TextFieldState,
   selectedMood: CatMood?,
   moodPickerOpen: Boolean,
+  isEditing: Boolean = false,
+  focusRequester: FocusRequester? = null,
   pillRecoilScale: Float,
   pillRecoilAlpha: Float,
   onPillBoundsChanged: (Rect) -> Unit,
@@ -2115,8 +2498,8 @@ private fun MessageComposerBar(
   onSend: () -> Unit,
 ) {
   val text = textFieldState.text.toString()
-  val showSendButton = text.isNotEmpty() || selectedMood != null || !FeatureFlags.VOICE_NOTES
-  val canSend = text.trim().isNotEmpty() || selectedMood != null
+  val showSendButton = isEditing || text.isNotEmpty() || selectedMood != null || !FeatureFlags.VOICE_NOTES
+  val canSend = text.trim().isNotEmpty() || (!isEditing && selectedMood != null)
   var latestPillLeftInRoot by remember { mutableFloatStateOf(0f) }
 
   Column(
@@ -2175,18 +2558,32 @@ private fun MessageComposerBar(
             .padding(horizontal = 14.dp, vertical = 10.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          IconButton(
-            onClick = onToggleMoodPicker,
-            modifier = Modifier
-              .size(28.dp)
-              .testTag("toggle_mood_picker_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.Mood,
-              contentDescription = "Choose mood cat",
-              tint = if (moodPickerOpen || selectedMood != null) MioColors.RoseAccent else MioColors.ComposerHintText,
-              modifier = Modifier.size(21.dp),
-            )
+          if (isEditing) {
+            Box(
+              modifier = Modifier.size(28.dp),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.Edit,
+                contentDescription = MioCopy.EDITING_BANNER_TITLE,
+                tint = MioColors.RoseAccent,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+          } else {
+            IconButton(
+              onClick = onToggleMoodPicker,
+              modifier = Modifier
+                .size(28.dp)
+                .testTag("toggle_mood_picker_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.Mood,
+                contentDescription = "Choose mood cat",
+                tint = if (moodPickerOpen || selectedMood != null) MioColors.RoseAccent else MioColors.ComposerHintText,
+                modifier = Modifier.size(21.dp),
+              )
+            }
           }
 
           Spacer(Modifier.width(8.dp))
@@ -2202,7 +2599,11 @@ private fun MessageComposerBar(
           ) {
             if (text.isEmpty()) {
               Text(
-                text = if (selectedMood != null) "Add note to ${selectedMood.label} cat..." else MioCopy.COMPOSER_HINT,
+                text = if (!isEditing && selectedMood != null) {
+                  "Add note to ${selectedMood.label} cat..."
+                } else {
+                  MioCopy.COMPOSER_HINT
+                },
                 style = MaterialTheme.typography.bodyLarge.copy(
                   fontSize = 15.sp,
                   lineHeight = 21.sp,
@@ -2224,13 +2625,14 @@ private fun MessageComposerBar(
               onTextChanged = onTextChanged,
               modifier = Modifier
                 .fillMaxWidth()
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
                 .testTag("message_composer_input"),
             )
           }
         }
       }
 
-      // Rounded squircle Send / Mic Button
+      // Rounded squircle Send / Save / Mic Button
       if (showSendButton) {
         Surface(
           shape = RoundedCornerShape(22.dp),
@@ -2243,8 +2645,8 @@ private fun MessageComposerBar(
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
-              imageVector = Icons.AutoMirrored.Outlined.Send,
-              contentDescription = "Send",
+              imageVector = if (isEditing) Icons.Outlined.Check else Icons.AutoMirrored.Outlined.Send,
+              contentDescription = if (isEditing) MioCopy.EDIT_SAVE_DESC else "Send",
               tint = if (canSend) MioColors.PureBlack else MioColors.ComposerSendIconIdle,
               modifier = Modifier.size(20.dp),
             )
@@ -2349,8 +2751,12 @@ private fun ReplyPreviewBar(
       )
       Spacer(Modifier.width(MioSpacing.xs))
       if (!quote.storyImageUrl.isNullOrBlank()) {
-        coil.compose.AsyncImage(
-          model = quote.storyImageUrl,
+        AsyncImage(
+          model = rememberCachedThumbnailRequest(
+            url = quote.storyImageUrl.orEmpty(),
+            widthDp = 32.dp,
+            heightDp = 32.dp,
+          ),
           contentDescription = MioCopy.STORY_REPLY_PREFIX,
           contentScale = ContentScale.Crop,
           modifier = Modifier
@@ -2376,6 +2782,53 @@ private fun ReplyPreviewBar(
       }
       IconButton(onClick = onClear) {
         Icon(Icons.Outlined.Close, contentDescription = "Cancel reply", tint = MioColors.MutedText)
+      }
+    }
+  }
+}
+
+@Composable
+private fun EditPreviewBar(
+  originalText: String,
+  onCancel: () -> Unit,
+) {
+  Surface(
+    color = MioColors.CardSurface,
+    border = BorderStroke(1.dp, MioColors.SubtleBorder),
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("edit_preview_bar"),
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = MioSpacing.md, vertical = MioSpacing.xs),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Icon(
+        imageVector = Icons.Outlined.Edit,
+        contentDescription = null,
+        tint = MioColors.RoseAccent,
+        modifier = Modifier.size(18.dp),
+      )
+      Spacer(Modifier.width(MioSpacing.xs))
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = MioCopy.EDITING_BANNER_TITLE,
+          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+          color = MioColors.RoseAccent,
+        )
+        Text(
+          text = originalText,
+          style = MaterialTheme.typography.labelMedium,
+          color = MioColors.MutedText,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      IconButton(
+        onClick = onCancel,
+        modifier = Modifier.testTag("cancel_edit_button"),
+      ) {
+        Icon(Icons.Outlined.Close, contentDescription = MioCopy.EDIT_CANCEL_DESC, tint = MioColors.MutedText)
       }
     }
   }
@@ -2491,28 +2944,6 @@ private fun ScrollToBottomButton(
         }
       }
     }
-  }
-}
-
-@Composable
-private fun ActionSheetItem(
-  icon: androidx.compose.ui.graphics.vector.ImageVector,
-  label: String,
-  tint: Color = MioColors.PrimaryText,
-  onClick: () -> Unit,
-) {
-  Row(
-    modifier = Modifier
-      .fillMaxWidth()
-      .heightIn(min = MioSpacing.minTouchTarget)
-      .clip(RoundedCornerShape(MioRadii.md))
-      .clickable(onClick = onClick)
-      .padding(horizontal = MioSpacing.sm, vertical = 12.dp),
-    verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm),
-  ) {
-    Icon(imageVector = icon, contentDescription = label, tint = tint)
-    Text(text = label, style = MaterialTheme.typography.bodyLarge, color = tint)
   }
 }
 

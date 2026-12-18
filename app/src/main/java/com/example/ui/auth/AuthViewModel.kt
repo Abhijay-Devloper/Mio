@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -166,27 +167,102 @@ fun performSignOut(
 class ProfileViewModel(
   private val authService: AuthService,
   private val currentUserId: String,
+  private val offlineCache: com.example.data.local.OfflineSnapshotCache? = null,
+  private val isNetworkOnline: () -> Boolean = { true },
 ) : ViewModel() {
 
-  val profileState: StateFlow<UiState<UserProfile?>> = authService.observeUserProfile(currentUserId)
-    .map<UserProfile?, UiState<UserProfile?>> { profile ->
-      if (profile != null) {
-        viewModelScope.launch {
-          try {
-            authService.syncPublicKeyIfNeeded(profile)
-          } catch (e: CancellationException) {
-            throw e
-          } catch (_: Exception) {
-            // Non-fatal background key sync
+  @Volatile
+  private var lastKnownProfile: UserProfile? = null
+
+  private sealed interface ProfileFetchEvent {
+    data class Loaded(val profile: UserProfile?) : ProfileFetchEvent
+    data class Failed(val error: Throwable) : ProfileFetchEvent
+    data object OfflineTimeout : ProfileFetchEvent
+  }
+
+  private val reloadTrigger = MutableStateFlow(0)
+
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  val profileState: StateFlow<UiState<UserProfile?>> = reloadTrigger.flatMapLatest {
+    kotlinx.coroutines.flow.flow {
+      val cached = if (lastKnownProfile != null) {
+        lastKnownProfile
+      } else if (offlineCache != null) {
+        withContext(kotlinx.coroutines.Dispatchers.IO) {
+          offlineCache.loadUserProfile(currentUserId)
+        }
+      } else {
+        null
+      }
+      if (cached != null) {
+        lastKnownProfile = cached
+        emit(UiState.Success(cached))
+      }
+
+      var receivedEmission = false
+      val remoteFlow = authService.observeUserProfile(currentUserId)
+        .map<UserProfile?, ProfileFetchEvent> { ProfileFetchEvent.Loaded(it) }
+        .catch { error ->
+          val root = unwrapFirestoreError(error) ?: throw error
+          emit(ProfileFetchEvent.Failed(root))
+        }
+      val timeoutFlow = kotlinx.coroutines.flow.flow {
+        if (lastKnownProfile == null && !isNetworkOnline()) {
+          kotlinx.coroutines.delay(1500L)
+          emit(ProfileFetchEvent.OfflineTimeout)
+        }
+      }
+
+      kotlinx.coroutines.flow.merge(remoteFlow, timeoutFlow).collect { event ->
+        when (event) {
+          is ProfileFetchEvent.Loaded -> {
+            receivedEmission = true
+            val profile = event.profile
+            if (profile != null) {
+              lastKnownProfile = profile
+              if (offlineCache != null) {
+                withContext(kotlinx.coroutines.Dispatchers.IO) {
+                  offlineCache.saveUserProfile(profile)
+                }
+              }
+              viewModelScope.launch {
+                try {
+                  authService.syncPublicKeyIfNeeded(profile)
+                } catch (e: CancellationException) {
+                  throw e
+                } catch (_: Exception) {
+                  // Non-fatal background key sync
+                }
+              }
+              emit(UiState.Success(profile))
+            } else {
+              val fallback = lastKnownProfile
+              if (fallback != null && !isNetworkOnline()) {
+                emit(UiState.Success(fallback))
+              } else {
+                emit(UiState.Success(null))
+              }
+            }
+          }
+          is ProfileFetchEvent.Failed -> {
+            val fallback = lastKnownProfile
+            if (fallback != null) {
+              emit(UiState.Success(fallback))
+            } else if (com.example.data.remote.isOfflineOrNetworkError(event.error)) {
+              emit(UiState.Error("You're offline. Connect once to finish loading your profile."))
+            } else {
+              emit(UiState.Error(toHumanMessage(event.error, "Unable to load your profile.")))
+            }
+          }
+          ProfileFetchEvent.OfflineTimeout -> {
+            if (!receivedEmission && lastKnownProfile == null) {
+              emit(UiState.Error("You're offline. Connect once to finish loading your profile."))
+            }
           }
         }
       }
-      UiState.Success(profile)
     }
-    .catch { error ->
-      val root = unwrapFirestoreError(error) ?: throw error
-      emit(UiState.Error(toHumanMessage(root, "Unable to load your profile.")))
-    }
+  }
     .stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5000L),
@@ -198,6 +274,10 @@ class ProfileViewModel(
 
   private val _isSubmitting = MutableStateFlow(false)
   val isSubmitting: StateFlow<Boolean> = _isSubmitting.asStateFlow()
+
+  fun retryProfileLoad() {
+    reloadTrigger.value += 1
+  }
 
   fun clearError() {
     _actionError.value = null

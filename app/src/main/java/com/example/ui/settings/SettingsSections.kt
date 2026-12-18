@@ -22,8 +22,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
@@ -33,9 +35,11 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Favorite
+import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PhoneAndroid
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -90,37 +95,72 @@ import com.example.core.notifications.OkHttpPushNotificationRelay
 import com.example.data.local.MioUserSettings
 import com.example.data.model.BlockRecord
 import com.example.data.model.UserProfile
+import com.example.ui.components.ProfileCardCircularAvatar
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
+import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.launch
 
 enum class SettingsSectionKey(val title: String, val subtitle: String, val icon: ImageVector) {
-  ACCOUNT("1. Account", "Profile, username, linked devices, deletion", Icons.Outlined.Person),
-  PRIVACY("2. Privacy", "Last active, read receipts, typing, permissions", Icons.Outlined.Visibility),
-  BLOCKED("3. Blocked users", "Manage blocked contacts & unblock", Icons.Outlined.Block),
-  CHATS("4. Chats", "Disappearing messages, scheduled, wallpaper, backup", Icons.Outlined.ChatBubbleOutline),
-  CALLS("5. Calls", "Call permissions, data saver, ringtone", Icons.Outlined.Call),
-  NOTIFICATIONS("6. Notifications", "Push alerts, full-screen ring, connection test", Icons.Outlined.NotificationsActive),
-  MIP("7. MIP & Mood Cats", "Most Important Person, cat sounds & haptics", Icons.Outlined.Favorite),
-  SECURITY("8. Security", "E2EE verification, key fingerprint, app lock", Icons.Outlined.Security),
-  HELP("9. Help and About", "Report problem via email, terms, policy, version", Icons.Outlined.HelpOutline),
-  STORIES("10. Story Settings", "Save posted stories to device gallery", Icons.Outlined.PhotoCamera),
+  ACCOUNT("Account", "Profile, username, linked devices, deletion", Icons.Outlined.AccountCircle),
+  PRIVACY("Privacy", "Last active, read receipts, typing, permissions", Icons.Outlined.Visibility),
+  BLOCKED("Blocked users", "Manage blocked contacts & unblock", Icons.Outlined.Block),
+  CHATS("Chats", "Disappearing messages, scheduled, wallpaper, backup", Icons.Outlined.ChatBubbleOutline),
+  CALLS("Calls", "Call permissions, data saver, ringtone", Icons.Outlined.Call),
+  NOTIFICATIONS("Notifications", "Push alerts, full-screen ring, connection test", Icons.Outlined.Notifications),
+  MIP("MIP & Mood Cats", "Most Important Person, cat sounds & haptics", Icons.Outlined.FavoriteBorder),
+  SECURITY("Security", "E2EE verification, key fingerprint, app lock", Icons.Outlined.Lock),
+  HELP("Help and About", "Report problem via email, terms, policy, version", Icons.Outlined.HelpOutline),
+  STORIES("Story Settings", "Save posted stories to device gallery", Icons.Outlined.PhotoCamera),
+}
+
+enum class SettingsGroupKey(val header: String, val sections: List<SettingsSectionKey>) {
+  ACCOUNT(
+    header = "Account",
+    sections = listOf(
+      SettingsSectionKey.ACCOUNT,
+      SettingsSectionKey.SECURITY,
+      SettingsSectionKey.NOTIFICATIONS,
+      SettingsSectionKey.PRIVACY,
+      SettingsSectionKey.BLOCKED,
+    ),
+  ),
+  PREFERENCES(
+    header = "Preferences",
+    sections = listOf(
+      SettingsSectionKey.CHATS,
+      SettingsSectionKey.CALLS,
+      SettingsSectionKey.MIP,
+      SettingsSectionKey.STORIES,
+    ),
+  ),
+  SUPPORT(
+    header = "Support",
+    sections = listOf(
+      SettingsSectionKey.HELP,
+    ),
+  ),
 }
 
 @Composable
-fun SettingsCategoryCard(
-  section: SettingsSectionKey,
+fun SettingsProfileSummaryCard(
+  profile: UserProfile,
+  profilePhotoPath: String?,
   onClick: () -> Unit,
 ) {
+  val displayName = profile.displayName.ifBlank { profile.username.ifBlank { MioCopy.APP_NAME } }
+  val subtitle = if (profile.username.isNotBlank()) "@${profile.username}" else "End-to-End Encrypted"
+
   Surface(
-    shape = RoundedCornerShape(MioRadii.lg),
+    shape = RoundedCornerShape(MioRadii.md),
     color = MioColors.CardSurface,
-    border = BorderStroke(1.dp, MioColors.SubtleBorder),
+    border = BorderStroke(0.5.dp, MioColors.SubtleBorder.copy(alpha = 0.45f)),
     modifier = Modifier
       .fillMaxWidth()
+      .clip(RoundedCornerShape(MioRadii.md))
       .clickable(onClick = onClick)
-      .testTag("settings_cat_${section.name.lowercase()}"),
+      .testTag("settings_profile_summary_card"),
   ) {
     Row(
       modifier = Modifier
@@ -129,34 +169,171 @@ fun SettingsCategoryCard(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(MioSpacing.md),
     ) {
-      Box(
-        modifier = Modifier
-          .size(40.dp)
-          .clip(CircleShape)
-          .background(MioColors.PlumBase),
-        contentAlignment = Alignment.Center,
-      ) {
-        Icon(
-          imageVector = section.icon,
-          contentDescription = null,
-          tint = MioColors.RoseAccent,
-          modifier = Modifier.size(22.dp),
-        )
-      }
+      ProfileCardCircularAvatar(
+        localAvatarPath = profilePhotoPath,
+        remoteAvatarUrl = profile.resolvedAvatarUrl(),
+        contentDescription = displayName,
+        size = 64.dp,
+      )
 
-      Column(modifier = Modifier.weight(1f)) {
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
         Text(
-          text = section.title,
-          style = MaterialTheme.typography.titleMedium,
+          text = displayName,
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
           color = MioColors.PrimaryText,
-          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
         Text(
-          text = section.subtitle,
-          style = MaterialTheme.typography.bodySmall,
+          text = subtitle,
+          style = MaterialTheme.typography.bodyMedium,
           color = MioColors.MutedText,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
       }
+    }
+  }
+}
+
+@Composable
+fun SettingsGroupSection(
+  header: String,
+  sections: List<SettingsSectionKey>,
+  valueForSection: (SettingsSectionKey) -> String?,
+  onSectionClick: (SettingsSectionKey) -> Unit,
+) {
+  Column(
+    modifier = Modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(MioSpacing.xs),
+  ) {
+    Text(
+      text = header,
+      style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+      color = MioColors.MutedText,
+      modifier = Modifier.padding(start = MioSpacing.xxs),
+    )
+
+    Surface(
+      shape = RoundedCornerShape(MioRadii.md),
+      color = MioColors.CardSurface,
+      border = BorderStroke(0.5.dp, MioColors.SubtleBorder.copy(alpha = 0.45f)),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.fillMaxWidth()) {
+        sections.forEachIndexed { index, section ->
+          SettingsGroupedRow(
+            section = section,
+            valueLabel = valueForSection(section),
+            onClick = { onSectionClick(section) },
+          )
+          if (index < sections.lastIndex) {
+            HorizontalDivider(
+              modifier = Modifier.padding(horizontal = MioSpacing.md),
+              thickness = 0.75.dp,
+              color = MioColors.SubtleBorder.copy(alpha = 0.55f),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SettingsGroupedRow(
+  section: SettingsSectionKey,
+  valueLabel: String?,
+  onClick: () -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .heightIn(min = 56.dp)
+      .clickable(onClick = onClick)
+      .padding(horizontal = MioSpacing.md, vertical = 14.dp)
+      .testTag("settings_cat_${section.name.lowercase()}"),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(MioSpacing.md),
+  ) {
+    Icon(
+      imageVector = section.icon,
+      contentDescription = null,
+      tint = MioColors.PrimaryText,
+      modifier = Modifier.size(22.dp),
+    )
+
+    Text(
+      text = section.title,
+      style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+      color = MioColors.PrimaryText,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
+    )
+
+    if (!valueLabel.isNullOrBlank()) {
+      Text(
+        text = valueLabel,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MioColors.MutedText,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+
+    Icon(
+      imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+      contentDescription = null,
+      tint = MioColors.PrimaryText.copy(alpha = 0.85f),
+      modifier = Modifier.size(18.dp),
+    )
+  }
+}
+
+@Composable
+fun SettingsSignOutCard(
+  onSignOut: () -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(MioRadii.md),
+    color = MioColors.CardSurface,
+    border = BorderStroke(0.5.dp, MioColors.SubtleBorder.copy(alpha = 0.45f)),
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(MioRadii.md))
+      .clickable(onClick = onSignOut)
+      .testTag("settings_sign_out_button"),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .heightIn(min = 56.dp)
+        .padding(horizontal = MioSpacing.md, vertical = 14.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(MioSpacing.md),
+    ) {
+      Icon(
+        imageVector = Icons.AutoMirrored.Outlined.Logout,
+        contentDescription = null,
+        tint = MioColors.DangerEmber,
+        modifier = Modifier.size(22.dp),
+      )
+      Text(
+        text = "Sign Out",
+        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+        color = MioColors.DangerEmber,
+        modifier = Modifier.weight(1f),
+      )
+      Icon(
+        imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+        contentDescription = null,
+        tint = MioColors.DangerEmber.copy(alpha = 0.85f),
+        modifier = Modifier.size(18.dp),
+      )
     }
   }
 }
@@ -539,8 +716,35 @@ fun ChatsSectionContent(
   onSetMediaAutoDownload: (String) -> Unit,
   onOpenWallpaperPicker: () -> Unit,
   onRemoveWallpaper: () -> Unit,
+  onToggleSounds: (Boolean) -> Unit = {},
+  onToggleHaptics: (Boolean) -> Unit = {},
 ) {
   Column(verticalArrangement = Arrangement.spacedBy(MioSpacing.md)) {
+    Surface(
+      shape = RoundedCornerShape(MioRadii.lg),
+      color = MioColors.CardSurface,
+      border = BorderStroke(1.dp, MioColors.SubtleBorder),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.padding(MioSpacing.md), verticalArrangement = Arrangement.spacedBy(MioSpacing.sm)) {
+        Text("Sound & Haptic Feedback", style = MaterialTheme.typography.titleMedium, color = MioColors.PrimaryText)
+        SettingsToggleItem(
+          title = "Message sound effects",
+          subtitle = "Subtle send and receive chimes in Normal mode (always silent in Silent or Vibrate mode)",
+          checked = settings.soundsEnabled,
+          onCheckedChange = onToggleSounds,
+          modifier = Modifier.testTag("toggle_message_sounds"),
+        )
+        SettingsToggleItem(
+          title = "Message & mood haptics",
+          subtitle = "Gentle tactile tap when sending or receiving messages",
+          checked = settings.hapticsEnabled,
+          onCheckedChange = onToggleHaptics,
+          modifier = Modifier.testTag("toggle_message_haptics"),
+        )
+      }
+    }
+
     Surface(
       shape = RoundedCornerShape(MioRadii.lg),
       color = MioColors.CardSurface,
@@ -1241,9 +1445,10 @@ fun SettingsToggleItem(
   subtitle: String,
   checked: Boolean,
   onCheckedChange: (Boolean) -> Unit,
+  modifier: Modifier = Modifier,
 ) {
   Row(
-    modifier = Modifier
+    modifier = modifier
       .fillMaxWidth()
       .heightIn(min = MioSpacing.minTouchTarget),
     verticalAlignment = Alignment.CenterVertically,

@@ -36,7 +36,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -45,6 +44,7 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -280,26 +280,23 @@ fun SettingsScreen(
       color = MioColors.PureBlack,
       modifier = Modifier.fillMaxWidth(),
     ) {
-      Row(
-        modifier = Modifier
-          .statusBarsPadding()
-          .widthIn(max = 600.dp)
-          .fillMaxWidth()
-          .padding(horizontal = MioSpacing.md, vertical = MioSpacing.sm),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+      Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        if (inSettingsMode) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(MioSpacing.xs),
+        if (inSettingsMode && activeCategory == null) {
+          Box(
+            modifier = Modifier
+              .statusBarsPadding()
+              .widthIn(max = 600.dp)
+              .fillMaxWidth()
+              .padding(horizontal = MioSpacing.sm, vertical = MioSpacing.xs),
           ) {
             IconButton(
-              onClick = {
-                if (activeCategory != null) activeCategory = null
-                else inSettingsMode = false
-              },
-              modifier = Modifier.testTag("settings_back_button"),
+              onClick = { inSettingsMode = false },
+              modifier = Modifier
+                .align(Alignment.CenterStart)
+                .testTag("settings_back_button"),
             ) {
               Icon(
                 imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
@@ -308,46 +305,88 @@ fun SettingsScreen(
               )
             }
             Text(
-              text = activeCategory?.title ?: "Settings",
+              text = "Settings",
               style = MaterialTheme.typography.titleLarge,
               color = MioColors.PrimaryText,
               fontWeight = FontWeight.Bold,
+              modifier = Modifier.align(Alignment.Center),
             )
           }
-        } else {
-          Text(
-            text = "Profile",
-            style = MaterialTheme.typography.headlineMedium,
-            color = MioColors.PrimaryText,
-            fontWeight = FontWeight.Bold,
+          HorizontalDivider(
+            thickness = 0.75.dp,
+            color = MioColors.SubtleBorder.copy(alpha = 0.45f),
           )
-
-          // Top Right Settings Button on Profile Page with Liquid Glass rim
-          IconButton(
-            onClick = { inSettingsMode = true },
+        } else {
+          Row(
             modifier = Modifier
-              .size(44.dp)
-              .clip(CircleShape)
-              .background(
-                Brush.verticalGradient(
-                  colors = listOf(MioColors.GlassSurfaceElevated, MioColors.GlassBarDeep)
-                )
-              )
-              .border(
-                width = 1.dp,
-                brush = Brush.linearGradient(
-                  colors = listOf(MioColors.GlassRimBright, MioColors.GlassRimMid, MioColors.GlassRimSubtle)
-                ),
-                shape = CircleShape,
-              )
-              .testTag("profile_top_right_settings_button"),
+              .statusBarsPadding()
+              .widthIn(max = 600.dp)
+              .fillMaxWidth()
+              .padding(horizontal = MioSpacing.md, vertical = MioSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
           ) {
-            Icon(
-              painter = painterResource(id = R.drawable.ic_settings_sliders),
-              contentDescription = "Settings",
-              tint = MioColors.PrimaryText,
-              modifier = Modifier.size(22.dp),
-            )
+            if (inSettingsMode) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MioSpacing.xs),
+              ) {
+                IconButton(
+                  onClick = {
+                    if (activeCategory != null) activeCategory = null
+                    else inSettingsMode = false
+                  },
+                  modifier = Modifier.testTag("settings_back_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                    contentDescription = "Back",
+                    tint = MioColors.PrimaryText,
+                  )
+                }
+                Text(
+                  text = activeCategory?.title ?: "Settings",
+                  style = MaterialTheme.typography.titleLarge,
+                  color = MioColors.PrimaryText,
+                  fontWeight = FontWeight.Bold,
+                )
+              }
+            } else {
+              Text(
+                text = "Profile",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MioColors.PrimaryText,
+                fontWeight = FontWeight.Bold,
+              )
+
+              // Top Right Settings Button on Profile Page with Liquid Glass rim
+              IconButton(
+                onClick = { inSettingsMode = true },
+                modifier = Modifier
+                  .size(44.dp)
+                  .clip(CircleShape)
+                  .background(
+                    Brush.verticalGradient(
+                      colors = listOf(MioColors.GlassSurfaceElevated, MioColors.GlassBarDeep)
+                    )
+                  )
+                  .border(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                      colors = listOf(MioColors.GlassRimBright, MioColors.GlassRimMid, MioColors.GlassRimSubtle)
+                    ),
+                    shape = CircleShape,
+                  )
+                  .testTag("profile_top_right_settings_button"),
+              ) {
+                Icon(
+                  painter = painterResource(id = R.drawable.ic_settings_sliders),
+                  contentDescription = "Settings",
+                  tint = MioColors.PrimaryText,
+                  modifier = Modifier.size(22.dp),
+                )
+              }
+            }
           }
         }
       }
@@ -466,7 +505,7 @@ fun SettingsScreen(
           )
         }
       } else if (currentCategory == null) {
-        // SETTINGS CATEGORIES LIST
+        // SETTINGS CATEGORIES LIST (Grouped Layout)
         Column(
           modifier = Modifier
             .fillMaxSize()
@@ -477,34 +516,32 @@ fun SettingsScreen(
               top = MioSpacing.md,
               bottom = contentPadding.calculateBottomPadding() + MioSpacing.lg,
             ),
-          verticalArrangement = Arrangement.spacedBy(MioSpacing.sm),
+          verticalArrangement = Arrangement.spacedBy(MioSpacing.lg),
         ) {
-          SettingsSectionKey.entries.forEach { section ->
-            SettingsCategoryCard(
-              section = section,
-              onClick = { activeCategory = section },
+          SettingsProfileSummaryCard(
+            profile = profile,
+            profilePhotoPath = settings.profilePhotoPath,
+            onClick = { activeCategory = SettingsSectionKey.ACCOUNT },
+          )
+
+          SettingsGroupKey.entries.forEach { group ->
+            SettingsGroupSection(
+              header = group.header,
+              sections = group.sections,
+              valueForSection = { section ->
+                when (section) {
+                  SettingsSectionKey.NOTIFICATIONS -> if (settings.notificationsEnabled) "On" else "Off"
+                  SettingsSectionKey.SECURITY -> if (settings.appLockEnabled) "Locked" else null
+                  SettingsSectionKey.BLOCKED -> blockedUsers.size.takeIf { it > 0 }?.toString()
+                  SettingsSectionKey.MIP -> activeMipPartnerName?.takeIf { it.isNotBlank() }
+                  else -> null
+                }
+              },
+              onSectionClick = { activeCategory = it },
             )
           }
 
-          Spacer(Modifier.height(MioSpacing.md))
-
-          // Quick Sign Out
-          Button(
-            onClick = onSignOut,
-            colors = ButtonDefaults.buttonColors(containerColor = MioColors.BurgundySurface),
-            shape = RoundedCornerShape(MioRadii.pill),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("settings_sign_out_button"),
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(MioSpacing.xs),
-            ) {
-              Icon(Icons.AutoMirrored.Outlined.Logout, contentDescription = null, tint = MioColors.PrimaryText)
-              Text("Sign Out", color = MioColors.PrimaryText, fontWeight = FontWeight.Bold)
-            }
-          }
+          SettingsSignOutCard(onSignOut = onSignOut)
         }
       } else {
         // SPECIFIC CATEGORY VIEW
@@ -566,6 +603,8 @@ fun SettingsScreen(
                 onSetMediaAutoDownload = { onSetMediaAutoDownload(it) },
                 onOpenWallpaperPicker = { wallpaperPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 onRemoveWallpaper = { onSetWallpaperPath(null) },
+                onToggleSounds = onToggleSounds,
+                onToggleHaptics = onToggleHaptics,
               )
             }
             SettingsSectionKey.CALLS -> {

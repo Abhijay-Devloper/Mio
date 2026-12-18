@@ -6,10 +6,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
+import com.example.core.feedback.MoodFeedbackManager
 import com.example.core.media.ImageUploadStage
 import com.example.core.media.StoryGallerySaver
 import com.example.core.media.WebpImageCompressor
 import com.example.data.local.UserSettingsStore
+import com.example.data.model.ChatListThreadMeta
+import com.example.data.model.ChatMuteDuration
+import com.example.data.model.ChatReminderPreset
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
 import com.example.data.model.MessageContent
@@ -40,6 +44,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -57,16 +62,50 @@ class ChatListViewModel(
   private val preferences: UserSettingsStore,
   private val currentUserId: String,
   private val storiesService: StoriesService? = null,
+  private val moodFeedbackManager: MoodFeedbackManager? = null,
+  private val offlineCache: com.example.data.local.OfflineSnapshotCache? = null,
+  private val isNetworkOnline: () -> Boolean = { true },
+  private val notificationsService: com.example.data.remote.NotificationsService? = null,
 ) : ViewModel() {
 
   private val lastAckedTimestamps = ConcurrentHashMap<String, Long>()
   private val lastSyncedReceiptKeys = ConcurrentHashMap<String, String>()
   private val rawLastMessageTimestamps = ConcurrentHashMap<String, Long>()
 
+  @Volatile
+  private var lastKnownChats: List<ChatThreadPreview> = emptyList()
 
+  @Volatile
+  private var hasEmittedCachedOrLiveChats: Boolean = false
+
+  @Volatile
+  private var lastStoryRefreshAtMs: Long = 0L
 
   private val baseChatsFlow = combine(
-    chatService.observeChats(currentUserId),
+    kotlinx.coroutines.flow.flow {
+      if (offlineCache != null) {
+        val cached = withContext(Dispatchers.IO) {
+          offlineCache.loadChats(currentUserId)
+        }
+        if (cached.isNotEmpty()) {
+          lastKnownChats = cached
+          hasEmittedCachedOrLiveChats = true
+          emit(cached)
+        }
+      }
+      emitAll(
+        chatService.observeChats(currentUserId).map { live ->
+          hasEmittedCachedOrLiveChats = true
+          lastKnownChats = live
+          if (offlineCache != null) {
+            withContext(Dispatchers.IO) {
+              offlineCache.saveChats(currentUserId, live)
+            }
+          }
+          live
+        }
+      )
+    },
     preferences.observeClearedChatTimestamps(currentUserId),
   ) { chats, clearedMap ->
     val adjusted = chats.map { chat ->
@@ -90,6 +129,7 @@ class ChatListViewModel(
         chat
       }
     }
+    lastKnownChats = adjusted
     acknowledgePendingDeliveries(adjusted)
     syncOutgoingReceipts(adjusted)
     adjusted
@@ -168,12 +208,16 @@ class ChatListViewModel(
   }
     .catch { error ->
       val root = unwrapFirestoreError(error) ?: throw error
-      emit(UiState.Error(toHumanMessage(root, "Unable to load conversations.")))
+      if (hasEmittedCachedOrLiveChats || com.example.data.remote.isOfflineOrNetworkError(root)) {
+        emit(UiState.Success(lastKnownChats))
+      } else {
+        emit(UiState.Error(toHumanMessage(root, "Unable to load conversations.")))
+      }
     }
     .stateIn(
       scope = viewModelScope,
       started = SharingStarted.Eagerly,
-      initialValue = UiState.Loading,
+      initialValue = UiState.Success(emptyList()),
     )
 
   private val _searchResult = MutableStateFlow<UsernameClaim?>(null)
@@ -211,7 +255,48 @@ class ChatListViewModel(
 
   private val storyRefreshTrigger = MutableStateFlow(0)
 
+  private val _storyToastMessage = MutableStateFlow<String?>(null)
+  val storyToastMessage: StateFlow<String?> = _storyToastMessage.asStateFlow()
+
+  val chatMetaMap: StateFlow<Map<String, ChatListThreadMeta>> = combine(
+    preferences.observePinnedChatIds(currentUserId),
+    preferences.observeManualUnreadChatIds(currentUserId),
+    preferences.observeMutedMessagesMap(currentUserId),
+    preferences.observeMutedCallsMap(currentUserId),
+    preferences.observeChatRemindersMap(currentUserId),
+  ) { pinnedIds, unreadIds, mutedMsgs, mutedCalls, reminders ->
+    val allIds = pinnedIds + unreadIds + mutedMsgs.keys + mutedCalls.keys + reminders.keys
+    allIds.associateWith { id ->
+      ChatListThreadMeta(
+        isPinned = id in pinnedIds,
+        isMarkedUnread = id in unreadIds,
+        messagesMutedUntilMs = mutedMsgs[id] ?: 0L,
+        callsMutedUntilMs = mutedCalls[id] ?: 0L,
+        reminderAtMs = reminders[id] ?: 0L,
+      )
+    }
+  }.stateIn(
+    scope = viewModelScope,
+    started = SharingStarted.Eagerly,
+    initialValue = emptyMap(),
+  )
+
+  private var activeStoryObserverJob: Job? = null
+  private val ownStoryViewsJobs = ConcurrentHashMap<String, Job>()
+  private var lastKnownOwnerUids: List<String> = listOf(currentUserId)
+
   init {
+    if (offlineCache != null) {
+      viewModelScope.launch(Dispatchers.IO) {
+        val cachedStories = pruneExpiredGroups(
+          offlineCache.loadStories(currentUserId),
+          System.currentTimeMillis(),
+        )
+        if (cachedStories.isNotEmpty() && _storyGroups.value.isEmpty()) {
+          _storyGroups.value = cachedStories
+        }
+      }
+    }
     viewModelScope.launch {
       try {
         chatService.cleanupExpiredRelayDocs(currentUserId)
@@ -239,15 +324,22 @@ class ChatListViewModel(
             .catch { /* Never crash main scope if stories listener fails */ }
         }
         .collect { freshGroups ->
-          val pruned = pruneExpiredGroups(freshGroups, System.currentTimeMillis())
-          _storyGroups.value = pruned
-          syncOwnStoryViewsObservers(pruned)
+          val nowMs = System.currentTimeMillis()
+          val pruned = pruneExpiredGroups(freshGroups, nowMs)
+          if (pruned.isEmpty() && _storyGroups.value.isNotEmpty() && !isNetworkOnline()) {
+            _storyGroups.value = pruneExpiredGroups(_storyGroups.value, nowMs)
+          } else {
+            _storyGroups.value = pruned
+            if (offlineCache != null) {
+              withContext(Dispatchers.IO) {
+                offlineCache.saveStories(currentUserId, pruned)
+              }
+            }
+          }
+          syncOwnStoryViewsObservers(_storyGroups.value)
         }
     }
   }
-
-  private var activeStoryObserverJob: Job? = null
-  private val ownStoryViewsJobs = ConcurrentHashMap<String, Job>()
 
   private fun syncOwnStoryViewsObservers(groups: List<OwnerStoryGroup>) {
     val service = storiesService ?: return
@@ -349,8 +441,6 @@ class ChatListViewModel(
     }
   }
 
-  private var lastKnownOwnerUids: List<String> = listOf(currentUserId)
-
   fun clearSearch() {
     _searchResult.value = null
     _searchError.value = null
@@ -363,9 +453,6 @@ class ChatListViewModel(
   fun showActionMessage(message: String) {
     _actionMessage.value = message
   }
-
-  private val _storyToastMessage = MutableStateFlow<String?>(null)
-  val storyToastMessage: StateFlow<String?> = _storyToastMessage.asStateFlow()
 
   fun clearStoryToast() {
     _storyToastMessage.value = null
@@ -383,7 +470,12 @@ class ChatListViewModel(
     _storyUploadError.value = null
   }
 
-  fun refreshStories() {
+  fun refreshStories(force: Boolean = false) {
+    val now = System.currentTimeMillis()
+    _storyGroups.value = pruneExpiredGroups(_storyGroups.value, now)
+    if (!isNetworkOnline()) return
+    if (!force && (now - lastStoryRefreshAtMs) < 3_000L) return
+    lastStoryRefreshAtMs = now
     storyRefreshTrigger.value += 1
     viewModelScope.launch {
       loadStoriesForOwners(lastKnownOwnerUids)
@@ -401,6 +493,11 @@ class ChatListViewModel(
         .onSuccess { freshGroups ->
           val pruned = pruneExpiredGroups(freshGroups, System.currentTimeMillis())
           _storyGroups.value = pruned
+          if (offlineCache != null) {
+            withContext(Dispatchers.IO) {
+              offlineCache.saveStories(currentUserId, pruned)
+            }
+          }
           syncOwnStoryViewsObservers(pruned)
         }
     } catch (e: CancellationException) {
@@ -516,12 +613,13 @@ class ChatListViewModel(
     }
   }
 
-  fun toggleStoryLike(story: StoryItem) {
+  fun toggleStoryLike(story: StoryItem, actorProfile: UserProfile? = null) {
     if (story.ownerUid == currentUserId) return
     val service = storiesService ?: return
     val currentGroups = _storyGroups.value
+    val wasLiked = story.hasLiked(currentUserId)
     // Optimistically update UI state while guarding against duplicate UIDs
-    val optimisticLikes = if (story.hasLiked(currentUserId)) {
+    val optimisticLikes = if (wasLiked) {
       story.likes.filter { it != currentUserId }
     } else {
       (story.likes + currentUserId).distinct()
@@ -532,6 +630,15 @@ class ChatListViewModel(
       service.toggleLike(story.id, currentUserId)
         .onSuccess { confirmedLikes ->
           updateStoryInState(story.id) { it.copy(likes = confirmedLikes) }
+          val isNowLiked = currentUserId in confirmedLikes
+          val notifService = notificationsService
+          if (notifService != null && actorProfile != null) {
+            if (isNowLiked && !wasLiked) {
+              notifService.createStoryLikeNotification(story, actorProfile)
+            } else if (!isNowLiked && wasLiked) {
+              notifService.removeStoryLikeNotification(story.id, story.ownerUid, actorProfile.uid)
+            }
+          }
         }
         .onFailure { err ->
           _storyGroups.value = currentGroups
@@ -576,6 +683,14 @@ class ChatListViewModel(
       storyImageUrl = story.imageUrl,
     )
     viewModelScope.launch {
+      moodFeedbackManager?.let { manager ->
+        val prefs = runCatching { preferences.settings.first() }
+          .getOrDefault(com.example.data.local.MioUserSettings())
+        manager.playMessageSentFeedback(
+          hapticsEnabled = prefs.hapticsEnabled,
+          soundsEnabled = prefs.soundsEnabled,
+        )
+      }
       chatService.sendMessage(
         chat = targetChat,
         myProfile = myProfile,
@@ -583,6 +698,12 @@ class ChatListViewModel(
         replyQuote = quote,
       ).onSuccess {
         preferences.setChatClearedAt(currentUserId, targetChat.chatId, 0L)
+        notificationsService?.createStoryCommentNotification(
+          story = story,
+          actor = myProfile,
+          chatId = targetChat.chatId,
+          commentText = cleanText,
+        )
         _storyViewerNotice.value = MioCopy.STORY_REPLY_SENT
       }.onFailure { err ->
         _storyViewerNotice.value = toHumanMessage(err, "Could not send story reply.")
@@ -660,6 +781,66 @@ class ChatListViewModel(
         .onFailure { err ->
           _actionMessage.value = toHumanMessage(err, "Could not delete chat history.")
         }
+    }
+  }
+
+  fun togglePinChat(chatId: String) {
+    viewModelScope.launch {
+      preferences.togglePinnedChat(currentUserId, chatId)
+    }
+  }
+
+  fun toggleManualUnread(chatId: String, currentlyMarkedUnread: Boolean) {
+    viewModelScope.launch {
+      preferences.setManualUnreadChat(currentUserId, chatId, !currentlyMarkedUnread)
+    }
+  }
+
+  fun clearManualUnreadOnOpen(chatId: String) {
+    val isMarked = chatMetaMap.value[chatId]?.isMarkedUnread == true
+    if (!isMarked) return
+    viewModelScope.launch {
+      preferences.setManualUnreadChat(currentUserId, chatId, false)
+    }
+  }
+
+  fun muteChatMessages(chatId: String, duration: ChatMuteDuration) {
+    viewModelScope.launch {
+      preferences.setChatMessagesMutedUntil(currentUserId, chatId, duration.computeUntilMs())
+    }
+  }
+
+  fun unmuteChatMessages(chatId: String) {
+    viewModelScope.launch {
+      preferences.setChatMessagesMutedUntil(currentUserId, chatId, 0L)
+    }
+  }
+
+  fun muteChatCalls(chatId: String, duration: ChatMuteDuration) {
+    viewModelScope.launch {
+      preferences.setChatCallsMutedUntil(currentUserId, chatId, duration.computeUntilMs())
+      _actionMessage.value = MioCopy.CHAT_MUTED_CALLS_NOTICE
+    }
+  }
+
+  fun unmuteChatCalls(chatId: String) {
+    viewModelScope.launch {
+      preferences.setChatCallsMutedUntil(currentUserId, chatId, 0L)
+      _actionMessage.value = MioCopy.CHAT_UNMUTED_CALLS_NOTICE
+    }
+  }
+
+  fun setChatReminder(chatId: String, preset: ChatReminderPreset) {
+    viewModelScope.launch {
+      preferences.setChatReminderAt(currentUserId, chatId, preset.computeAtMs())
+      _actionMessage.value = MioCopy.CHAT_REMINDER_SET_NOTICE
+    }
+  }
+
+  fun clearChatReminder(chatId: String) {
+    viewModelScope.launch {
+      preferences.setChatReminderAt(currentUserId, chatId, 0L)
+      _actionMessage.value = MioCopy.CHAT_REMINDER_CLEARED_NOTICE
     }
   }
 

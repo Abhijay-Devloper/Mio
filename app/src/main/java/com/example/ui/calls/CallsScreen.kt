@@ -63,7 +63,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -85,6 +88,7 @@ import com.example.data.model.UiState
 import com.example.ui.components.MioErrorState
 import com.example.ui.components.MioLoadingState
 import com.example.ui.components.WaxSealEmblem
+import com.example.ui.components.rememberCachedAvatarRequest
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
@@ -140,7 +144,7 @@ fun CallsScreen(
     }
   }
 
-  val allChats = (chatsState as? UiState.Success)?.data.orEmpty()
+  val allChats = remember(chatsState) { (chatsState as? UiState.Success)?.data.orEmpty() }
   val chatsByPartnerUid = remember(allChats) {
     allChats.associateBy { it.partnerUid }
   }
@@ -535,7 +539,41 @@ private fun CallsHeaderBar(
         color = MioColors.CardSurface,
         modifier = Modifier
           .fillMaxWidth()
-          .heightIn(min = MioSpacing.minTouchTarget),
+          .heightIn(min = MioSpacing.minTouchTarget)
+          .pointerInput(Unit) {
+            awaitPointerEventScope {
+              var downPos = Offset.Zero
+              var active = false
+              var lockedHorizontal = false
+              val thresholdPx = minOf(viewConfiguration.touchSlop * 0.35f, 8f)
+              while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull() ?: continue
+                when {
+                  change.pressed && !active -> {
+                    active = true
+                    lockedHorizontal = false
+                    downPos = change.position
+                  }
+                  change.pressed && active -> {
+                    if (!lockedHorizontal && kotlin.math.abs(change.position.x - downPos.x) > thresholdPx) {
+                      lockedHorizontal = true
+                    }
+                    if (lockedHorizontal) {
+                      change.consume()
+                    }
+                  }
+                  !change.pressed && active -> {
+                    if (lockedHorizontal) {
+                      change.consume()
+                    }
+                    active = false
+                    lockedHorizontal = false
+                  }
+                }
+              }
+            }
+          },
       ) {
         Row(
           modifier = Modifier
@@ -787,8 +825,11 @@ private fun CallLogRow(
           tint = arrowColor,
           modifier = Modifier.size(16.dp),
         )
+        val formattedTimestamp = remember(group.latest.timestampMs) {
+          formatCallTimestamp(group.latest.timestampMs)
+        }
         Text(
-          text = formatCallTimestamp(group.latest.timestampMs),
+          text = formattedTimestamp,
           style = MaterialTheme.typography.bodyMedium.copy(
             fontSize = 13.5.sp,
             fontWeight = FontWeight.Normal,
@@ -831,21 +872,17 @@ private fun CallContactAvatar(
     contentAlignment = Alignment.Center,
   ) {
     if (avatarUrl.isNotBlank()) {
-      var imageLoaded by remember(avatarUrl) { mutableStateOf(false) }
-      if (!imageLoaded) {
-        Icon(
-          painter = painterResource(id = R.drawable.ic_chat_avatar),
-          contentDescription = null,
-          tint = MioColors.PrimaryText,
-          modifier = Modifier.size(24.dp),
-        )
-      }
+      val avatarRequest = rememberCachedAvatarRequest(url = avatarUrl, sizeDp = 48.dp)
+      Icon(
+        painter = painterResource(id = R.drawable.ic_chat_avatar),
+        contentDescription = null,
+        tint = MioColors.PrimaryText,
+        modifier = Modifier.size(24.dp),
+      )
       AsyncImage(
-        model = avatarUrl,
+        model = avatarRequest,
         contentDescription = contentDescription,
         contentScale = ContentScale.Crop,
-        onSuccess = { imageLoaded = true },
-        onError = { imageLoaded = false },
         modifier = Modifier.fillMaxSize(),
       )
     } else if (isMipActive) {

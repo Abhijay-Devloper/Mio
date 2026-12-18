@@ -33,4 +33,5 @@ data class LocalMessageEntity(
   val timestampMs: Long,
   val audioFilePath: String? = null,
   val audioDurationMs: Long = 0L,
+  val editedAtMs: Long = 0L,
 )

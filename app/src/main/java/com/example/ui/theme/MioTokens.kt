@@ -29,6 +29,14 @@ object MioSpacing {
   val voiceSwipeDownCancelDp = 56.dp
   val hairline = 1.dp
   val badgeBorder = 1.5.dp
+  val typingBubbleWidth = 64.dp
+  val typingBubbleHeight = 35.dp
+  val typingBubbleTailOffset = 10.dp
+  val typingBubbleTotalWidth = 74.dp
+  val typingBubbleTotalHeight = 44.dp
+  val typingDotDiameter = 7.dp
+  val typingDotCenterStep = 13.dp
+  val typingDotBounceDp = 2.2.dp
 }
 
 object MioRadii {
@@ -40,6 +48,8 @@ object MioRadii {
   val wallpaperCardBottom = 32.dp
   val headerPill = 24.dp
   val profileCard = 24.dp
+  val contextMenu = 28.dp
+  val contextMenuSecondary = 24.dp
   val pill = 999.dp
 }
 
@@ -48,12 +58,18 @@ object MioMotion {
   const val standardMs = 280
   const val slowMs = 380
   const val typingCharFadeMs = 200
+  const val typingBubbleEnterMs = 220
+  const val typingDotCycleMs = 1100
   const val waterDropMorphMs = 350
   const val sealRevealMs = 700
   const val voiceStateCrossfadeMs = 220
   const val voiceBlurTransitionMs = 200
   const val voiceBlurRadiusDp = 6f
   const val voiceBarPulseMs = 460
+  const val overlayEnterMs = 175
+  const val overlayExitMs = 125
+  const val overlayInitialScale = 0.86f
+  const val overlayExitScale = 0.90f
 }
 
 object MioGradients {
@@ -99,11 +115,11 @@ object MioLiquidPhysics {
 
   // Strictly clamped magnification bounds: visible optical lens effect without text clipping
   const val minMagnification = 1.0f
-  const val searchBarFocusMaxMag = 1.035f
-  const val searchLensMaxMag = 1.18f
+  const val searchBarFocusMaxMag = 1.045f
+  const val searchLensMaxMag = 1.26f
   const val navLensRestMag = 1.0f
-  const val navLensMaxMag = 1.14f
-  const val navBackdropMaxMag = 1.16f
+  const val navLensMaxMag = 1.20f
+  const val navBackdropMaxMag = 1.24f
   const val pillRowPressScale = 0.985f
 
   // Area-preserving droplet stretch/squash bounds during rapid slides
@@ -112,26 +128,54 @@ object MioLiquidPhysics {
   const val velocityReferencePx = 2400f
 
   // Backdrop blur (crystal-clear glass) & Snell-refraction optical parameters (zero chromatic color fringing)
-  const val barBackdropBlurDp = 3.5f
-  const val barSaturation = 1.30f
-  const val barBezelDp = 16f
-  const val barRefractionDp = 8f
+  const val barBackdropBlurDp = 3.2f
+  const val barSaturation = 1.42f
+  const val barBezelDp = 22f
+  const val barRefractionDp = 13f
   const val barDispersionDp = 0f
 
-  const val lensRestBlurDp = 0.6f
+  const val lensRestBlurDp = 0.5f
   const val lensActiveBlurDp = 0f
-  const val lensSaturation = 1.40f
-  const val lensBezelDp = 20f
+  const val lensSaturation = 1.52f
+  const val lensBezelDp = 24f
   const val tirActiveDispersionDp = 0f
   const val tirRestDispersionDp = 0f
-  const val meniscusRefractionDp = 14f
-  const val tabsBezelDp = 14f
-  const val tabsRimRefractionDp = 4.5f
+  const val meniscusRefractionDp = 22f
+  const val tabsBezelDp = 17f
+  const val tabsRimRefractionDp = 7.5f
   const val tabsRimDispersionDp = 0f
 
-  const val recorderRestMag = 1.12f
-  const val recorderActiveMag = 1.16f
-  const val recorderRestRefractionDp = 10f
-  const val recorderActiveRefractionDp = 14f
+  const val recorderRestMag = 1.17f
+  const val recorderActiveMag = 1.23f
+  const val recorderRestRefractionDp = 15f
+  const val recorderActiveRefractionDp = 21f
+
+  // Floating Context Menu Liquid Glass optical refraction & backdrop magnification
+  const val contextMenuCornerRadiusDp = 28f
+  const val contextMenuBackdropBlurDp = 1.6f
+  const val contextMenuBezelDp = 28f
+  const val contextMenuRefractionDp = 24f
+  const val contextMenuMagnification = 1.14f
+  const val contextMenuSaturation = 1.44f
+  const val contextMenuWidthDp = 248f
+  const val contextMenuScreenMarginDp = 16f
+  const val contextMenuAnchorGapDp = 10f
+  const val contextMenuDragHandleHeightDp = 28f
+  const val contextMenuDragDotSizeDp = 4f
+  const val contextMenuDragDotGapDp = 5f
+
+  // Floating Chat List Option Tray & Duration Sub-Tray
+  const val chatOptionMenuWidthDp = 242f
+  const val chatOptionDurationTrayWidthDp = 166f
+  const val chatOptionDurationOverlapDp = 26f
+  const val chatOptionDurationBottomOffsetDp = 18f
+
+  // Double-tap Liquid Glass Reaction Pill & Expanded Emoji Tray
+  const val reactionPillHeightDp = 54f
+  const val reactionPillHorizontalPadDp = 12f
+  const val reactionTrayWidthDp = 316f
+  const val reactionTrayHeightDp = 342f
+  const val reactionTrayGridColumns = 6
+  const val reactionTrayGapDp = 10f
 }
 

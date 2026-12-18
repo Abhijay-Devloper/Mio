@@ -697,7 +697,10 @@ private fun VoiceOrWaitingBackdrop(
       ) {
         if (peerAvatarUrl.isNotBlank()) {
           coil.compose.AsyncImage(
-            model = peerAvatarUrl,
+            model = com.example.ui.components.rememberCachedAvatarRequest(
+              url = peerAvatarUrl,
+              sizeDp = 128.dp,
+            ),
             contentDescription = peerName,
             contentScale = androidx.compose.ui.layout.ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),

@@ -134,11 +134,21 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
       return
     }
 
+    val prefs = MioPreferences(appCtx)
     val settings = runCatching {
-      kotlinx.coroutines.runBlocking { MioPreferences(appCtx).settings.first() }
+      kotlinx.coroutines.runBlocking { prefs.settings.first() }
     }.getOrNull()
     if (settings != null && (!settings.notificationsEnabled || !settings.callNotificationsEnabled)) {
       return
+    }
+    if (!currentUid.isNullOrBlank()) {
+      val callsMutedUntil = runCatching {
+        runBlocking { prefs.observeMutedCallsMap(currentUid).first()[chatId] ?: 0L }
+      }.getOrDefault(0L)
+      val nowMs = System.currentTimeMillis()
+      if (callsMutedUntil == Long.MAX_VALUE || callsMutedUntil > nowMs) {
+        return
+      }
     }
 
     if (ActiveChatTracker.isAppForegrounded && manager != null) {
@@ -267,11 +277,21 @@ class MioFirebaseMessagingService : FirebaseMessagingService() {
 
     if (ActiveChatTracker.shouldSuppressMessageNotification(chatId)) return
 
+    val prefs = MioPreferences(appCtx)
     val settings = runCatching {
-      runBlocking { MioPreferences(appCtx).settings.first() }
+      runBlocking { prefs.settings.first() }
     }.getOrNull()
     if (settings != null && !settings.notificationsEnabled) {
       return
+    }
+    if (!currentUid.isNullOrBlank()) {
+      val messagesMutedUntil = runCatching {
+        runBlocking { prefs.observeMutedMessagesMap(currentUid).first()[chatId] ?: 0L }
+      }.getOrDefault(0L)
+      val nowMs = System.currentTimeMillis()
+      if (messagesMutedUntil == Long.MAX_VALUE || messagesMutedUntil > nowMs) {
+        return
+      }
     }
 
     val senderName = data["senderName"].orEmpty().trim().take(60)

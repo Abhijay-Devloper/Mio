@@ -1,6 +1,19 @@
 package com.example.ui.chats
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Shader
+import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -9,6 +22,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,11 +50,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -50,7 +67,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -62,34 +78,57 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.res.painterResource
-import com.example.R
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import coil.compose.AsyncImage
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import com.example.MainActivity
+import com.example.R
 import com.example.core.config.MioConstants
 import com.example.core.config.MioCopy
 import com.example.core.media.ImageUploadStage
 import com.example.core.media.StoryGallerySaver
+import com.example.core.notifications.MioNotificationHelper
+import com.example.data.model.ChatListThreadMeta
+import com.example.data.model.ChatMuteDuration
+import com.example.data.model.ChatReminderPreset
 import com.example.data.model.ChatRequestStatus
 import com.example.data.model.ChatThreadPreview
 import com.example.data.model.MessageStatus
@@ -103,10 +142,13 @@ import com.example.ui.components.MioEmptyState
 import com.example.ui.components.MioErrorState
 import com.example.ui.components.MioLoadingState
 import com.example.ui.components.WaxSealEmblem
+import com.example.ui.components.rememberCachedAvatarRequest
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -154,20 +196,60 @@ fun ChatListScreen(
   onClearStoryUploadError: () -> Unit = {},
   onRefreshStories: () -> Unit = {},
   onOpenStoryGroup: ((String) -> Unit)? = null,
+  unreadNotificationCount: Int = 0,
+  onOpenNotifications: () -> Unit = {},
+  chatMetaMap: Map<String, ChatListThreadMeta> = emptyMap(),
+  onTogglePinChat: (String) -> Unit = {},
+  onToggleManualUnread: (String, Boolean) -> Unit = { _, _ -> },
+  onMuteMessages: (String, ChatMuteDuration) -> Unit = { _, _ -> },
+  onUnmuteMessages: (String) -> Unit = {},
+  onMuteCalls: (String, ChatMuteDuration) -> Unit = { _, _ -> },
+  onUnmuteCalls: (String) -> Unit = {},
+  onSetReminder: (String, ChatReminderPreset) -> Unit = { _, _ -> },
+  onClearReminder: (String) -> Unit = {},
+  onShortcutFeedback: (String) -> Unit = {},
   onRetry: () -> Unit,
   onDismissActionMessage: () -> Unit,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
+  val haptic = LocalHapticFeedback.current
   val scope = androidx.compose.runtime.rememberCoroutineScope()
   var showConnectDialog by rememberSaveable(initialOpenConnectDialog) { mutableStateOf(initialOpenConnectDialog) }
   var searchQuery by rememberSaveable { mutableStateOf("") }
   var longPressedChatId by rememberSaveable { mutableStateOf<String?>(null) }
+  var longPressedChatBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
+  var isOptionMenuOverlayActive by remember { mutableStateOf(false) }
   var confirmDeleteChatId by rememberSaveable { mutableStateOf<String?>(null) }
   var pendingStoryUri by remember { mutableStateOf<Uri?>(null) }
   var viewingStoryOwnerUid by rememberSaveable { mutableStateOf<String?>(null) }
   var viewedStoryIds by rememberSaveable { mutableStateOf(setOf<String>()) }
+  var showShortcutDoneToast by remember { mutableStateOf(false) }
+  val chatListBackdropLayer = rememberGraphicsLayer()
+  var chatListBackdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+  val shouldCaptureBackdrop = longPressedChatId != null || isOptionMenuOverlayActive
   val listState = rememberLazyListState()
+
+  DisposableEffect(context) {
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(ctx: Context?, intent: Intent?) {
+        if (intent?.action == ACTION_CHAT_SHORTCUT_PINNED) {
+          showShortcutDoneToast = true
+        }
+      }
+    }
+    val filter = IntentFilter(ACTION_CHAT_SHORTCUT_PINNED)
+    ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+    onDispose {
+      runCatching { context.unregisterReceiver(receiver) }
+    }
+  }
+  val nowMs by produceState(initialValue = System.currentTimeMillis()) {
+    while (true) {
+      kotlinx.coroutines.delay(60_000L)
+      value = System.currentTimeMillis()
+    }
+  }
 
   // Zero-permission Photo Picker restricted to images only (excludes video & audio completely).
   // Future update note: Audio-with-photos and video stories will be supported in a later update.
@@ -214,18 +296,44 @@ fun ChatListScreen(
     maxEdgePx = 1600,
   )
 
-  BoxWithConstraints(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(MioColors.PureBlack),
-  ) {
-    val targetHeaderHeight = if (constraints.hasBoundedHeight) {
-      (maxHeight * 0.40f).coerceAtLeast(216.dp)
-    } else {
-      366.dp
-    }
-    Column(
-      modifier = Modifier.fillMaxSize(),
+  val allSuccessChats = (chatsState as? UiState.Success)?.data.orEmpty()
+  val longPressedChat = longPressedChatId?.let { id -> allSuccessChats.firstOrNull { it.chatId == id } }
+  val confirmDeleteChat = confirmDeleteChatId?.let { id -> allSuccessChats.firstOrNull { it.chatId == id } }
+  val longPressedMeta = longPressedChat?.let { chatMetaMap[it.chatId] } ?: ChatListThreadMeta()
+
+  Box(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(MioColors.PureBlack),
+    ) {
+      val targetHeaderHeight = if (constraints.hasBoundedHeight) {
+        (maxHeight * 0.40f).coerceAtLeast(216.dp)
+      } else {
+        366.dp
+      }
+      Column(
+        modifier = Modifier
+          .fillMaxSize()
+          .onGloballyPositioned { coords ->
+            if (coords.isAttached) {
+              chatListBackdropOriginInRoot = coords.positionInRoot()
+            }
+          }
+        .drawWithContent {
+          if (shouldCaptureBackdrop && size.width >= 1f && size.height >= 1f) {
+            chatListBackdropLayer.record {
+              this@drawWithContent.drawContent()
+            }
+            if (chatListBackdropLayer.size.width > 0 && chatListBackdropLayer.size.height > 0) {
+              drawLayer(chatListBackdropLayer)
+            } else {
+              drawContent()
+            }
+          } else {
+            drawContent()
+          }
+        },
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
       Column(
@@ -280,23 +388,43 @@ fun ChatListScreen(
           is UiState.Error -> MioErrorState(chatsState.message, onRetry = onRetry)
           is UiState.Success -> {
             val allChats = chatsState.data
-            val filteredChats = if (searchQuery.isBlank()) {
-              allChats
-            } else {
-              allChats.filter {
-                it.partnerDisplayName.contains(searchQuery, ignoreCase = true) ||
-                  it.partnerUsername.contains(searchQuery, ignoreCase = true) ||
-                  it.lastMessagePreview.contains(searchQuery, ignoreCase = true)
+            val storyGroupByOwnerUid = remember(storyGroups) {
+              storyGroups.associateBy { it.ownerUid }
+            }
+            val filteredChats = remember(allChats, searchQuery) {
+              if (searchQuery.isBlank()) {
+                allChats
+              } else {
+                allChats.filter {
+                  it.partnerDisplayName.contains(searchQuery, ignoreCase = true) ||
+                    it.partnerUsername.contains(searchQuery, ignoreCase = true) ||
+                    it.lastMessagePreview.contains(searchQuery, ignoreCase = true)
+                }
               }
             }
 
-            val incomingRequests = filteredChats.filter {
-              it.status == ChatRequestStatus.PENDING && it.initiatorUid != myProfile.uid
+            val incomingRequests = remember(filteredChats, myProfile.uid) {
+              filteredChats.filter {
+                it.status == ChatRequestStatus.PENDING && it.initiatorUid != myProfile.uid
+              }
             }
-            val acceptedChats = filteredChats.filter { it.status == ChatRequestStatus.ACCEPTED }
-            val activeAndOutgoing = filteredChats.filter {
-              it.status == ChatRequestStatus.ACCEPTED ||
-                (it.status == ChatRequestStatus.PENDING && it.initiatorUid == myProfile.uid)
+            val acceptedChats = remember(filteredChats) {
+              filteredChats.filter { it.status == ChatRequestStatus.ACCEPTED }
+            }
+            val activeAndOutgoing = remember(filteredChats, myProfile.uid, chatMetaMap) {
+              filteredChats
+                .filter {
+                  it.status == ChatRequestStatus.ACCEPTED ||
+                    (it.status == ChatRequestStatus.PENDING && it.initiatorUid == myProfile.uid)
+                }
+                .sortedByDescending { chatMetaMap[it.chatId]?.isPinned == true }
+            }
+            val myStoryGroup = storyGroupByOwnerUid[myProfile.uid]
+            val sortedAcceptedChats = remember(acceptedChats, storyGroupByOwnerUid) {
+              acceptedChats.sortedByDescending { chat ->
+                val group = storyGroupByOwnerUid[chat.partnerUid]
+                group != null && group.stories.isNotEmpty()
+              }
             }
 
             LazyColumn(
@@ -391,12 +519,6 @@ fun ChatListScreen(
                     // 13dp spacer + 6dp top inset inside the 78dp circle item = 19dp (~0.3 cm) above the 66dp circle
                     Spacer(modifier = Modifier.height(13.dp))
 
-                    val myStoryGroup = storyGroups.firstOrNull { it.ownerUid == myProfile.uid }
-                    val sortedAcceptedChats = acceptedChats.sortedByDescending { chat ->
-                      val group = storyGroups.firstOrNull { it.ownerUid == chat.partnerUid }
-                      group != null && group.stories.isNotEmpty()
-                    }
-
                     // Horizontal 24-Hour Stories Row: own story item first, followed by chat partners sorted with active stories at the start
                     LazyRow(
                       modifier = Modifier
@@ -432,7 +554,7 @@ fun ChatListScreen(
                         }
 
                       items(sortedAcceptedChats, key = { "chat_partner_story_${it.chatId}" }) { chat ->
-                        val group = storyGroups.firstOrNull { it.ownerUid == chat.partnerUid }
+                        val group = storyGroupByOwnerUid[chat.partnerUid]
                         val hasStory = group != null && group.stories.isNotEmpty()
                         val isViewed = hasStory && group != null && group.stories.all { viewedStoryIds.contains(it.id) }
                         ChatPartnerStoryItem(
@@ -454,6 +576,63 @@ fun ChatListScreen(
                             }
                           },
                         )
+                      }
+                    }
+                  }
+
+                  // Top-right Notification Bell Icon with red dot & count (1..99, then 99+)
+                  Box(
+                    modifier = Modifier
+                      .align(Alignment.TopEnd)
+                      .statusBarsPadding()
+                      .padding(top = 8.dp, end = 8.dp),
+                  ) {
+                    IconButton(
+                      onClick = onOpenNotifications,
+                      modifier = Modifier.testTag("chat_list_notifications_button"),
+                    ) {
+                      Box(
+                        modifier = Modifier.size(36.dp),
+                        contentAlignment = Alignment.Center,
+                      ) {
+                        Icon(
+                          painter = painterResource(id = R.drawable.ic_notifications_bell),
+                          contentDescription = MioCopy.NOTIFICATIONS_BELL_DESC,
+                          tint = MioColors.PrimaryText,
+                          modifier = Modifier.size(24.dp),
+                        )
+                        if (unreadNotificationCount > 0) {
+                          val badgeLabel = if (unreadNotificationCount > MioConstants.MAX_NOTIFICATION_BADGE_COUNT) {
+                            MioCopy.UNREAD_BADGE_OVERFLOW
+                          } else {
+                            unreadNotificationCount.toString()
+                          }
+                          Surface(
+                            shape = CircleShape,
+                            color = MioColors.NotificationRed,
+                            border = BorderStroke(1.5.dp, MioColors.CardSurface),
+                            modifier = Modifier
+                              .align(Alignment.TopEnd)
+                              .heightIn(min = 18.dp)
+                              .testTag("chat_list_notifications_badge"),
+                          ) {
+                            Box(
+                              contentAlignment = Alignment.Center,
+                              modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                            ) {
+                              Text(
+                                text = badgeLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                  fontSize = 10.sp,
+                                  lineHeight = 12.sp,
+                                  fontWeight = FontWeight.Bold,
+                                ),
+                                color = MioColors.PrimaryText,
+                                maxLines = 1,
+                              )
+                            }
+                          }
+                        }
                       }
                     }
                   }
@@ -508,16 +687,29 @@ fun ChatListScreen(
 
                 items(activeAndOutgoing, key = { it.chatId }) { chat ->
                   val resolvedPartnerAvatar = partnerAvatarUrls[chat.partnerUid].orEmpty()
-                    .ifBlank { storyGroups.firstOrNull { it.ownerUid == chat.partnerUid }?.ownerAvatarUrl.orEmpty() }
+                    .ifBlank { storyGroupByOwnerUid[chat.partnerUid]?.ownerAvatarUrl.orEmpty() }
+                  val threadMeta = chatMetaMap[chat.chatId] ?: ChatListThreadMeta()
+                  var rowBounds by remember { mutableStateOf(Rect.Zero) }
                   ChatListRow(
                     chat = chat,
                     myUid = myProfile.uid,
                     partnerAvatarUrl = resolvedPartnerAvatar,
+                    meta = threadMeta,
+                    nowMs = nowMs,
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                      if (coords.isAttached) {
+                        rowBounds = coords.boundsInRoot()
+                      }
+                    },
                     onClick = { onOpenChat(chat.chatId, false) },
                     onAvatarClick = {
                       onOpenUserProfile(chat.partnerUid, chat.partnerUsername, chat.partnerDisplayName)
                     },
-                    onLongClick = { longPressedChatId = chat.chatId },
+                    onLongClick = {
+                      haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                      longPressedChatBoundsInRoot = rowBounds
+                      longPressedChatId = chat.chatId
+                    },
                   )
                 }
               }
@@ -528,68 +720,102 @@ fun ChatListScreen(
     }
   }
 
-  val allSuccessChats = (chatsState as? UiState.Success)?.data.orEmpty()
-  val longPressedChat = longPressedChatId?.let { id -> allSuccessChats.firstOrNull { it.chatId == id } }
-  val confirmDeleteChat = confirmDeleteChatId?.let { id -> allSuccessChats.firstOrNull { it.chatId == id } }
+    ChatListOptionMenuOverlay(
+      visible = longPressedChat != null,
+      chat = longPressedChat,
+      meta = longPressedMeta,
+      anchorBoundsInRoot = longPressedChatBoundsInRoot,
+      backdropLayer = chatListBackdropLayer,
+      backdropOriginInRoot = chatListBackdropOriginInRoot,
+      onTogglePin = { chat -> onTogglePinChat(chat.chatId) },
+      onToggleUnread = { chat, currentlyUnread ->
+        onToggleManualUnread(chat.chatId, currentlyUnread)
+      },
+      onMuteMessages = { chat, duration -> onMuteMessages(chat.chatId, duration) },
+      onUnmuteMessages = { chat -> onUnmuteMessages(chat.chatId) },
+      onMuteCalls = { chat, duration -> onMuteCalls(chat.chatId, duration) },
+      onUnmuteCalls = { chat -> onUnmuteCalls(chat.chatId) },
+      onSetReminder = { chat, preset -> onSetReminder(chat.chatId, preset) },
+      onClearReminder = { chat -> onClearReminder(chat.chatId) },
+      onAddShortcut = { chat ->
+        val avatarUrl = partnerAvatarUrls[chat.partnerUid].orEmpty()
+          .ifBlank { storyGroups.firstOrNull { it.ownerUid == chat.partnerUid }?.ownerAvatarUrl.orEmpty() }
+        scope.launch {
+          requestPinnedChatShortcut(
+            context = context,
+            chat = chat,
+            avatarUrl = avatarUrl,
+            onUnsupported = { onShortcutFeedback(MioCopy.CHAT_SHORTCUT_UNSUPPORTED) },
+          )
+        }
+      },
+      onDeleteChat = { chat -> confirmDeleteChatId = chat.chatId },
+      onDismiss = { longPressedChatId = null },
+      onActiveStateChanged = { active -> isOptionMenuOverlayActive = active },
+      extraBottomInsetDp = contentPadding.calculateBottomPadding(),
+    )
 
-  if (longPressedChat != null) {
-    ModalBottomSheet(
-      onDismissRequest = { longPressedChatId = null },
-      containerColor = MioColors.CardSurface,
-    ) {
-      Column(
+    if (showShortcutDoneToast) {
+      Box(
         modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = MioSpacing.md)
-          .padding(bottom = MioSpacing.xl),
-        verticalArrangement = Arrangement.spacedBy(MioSpacing.sm),
+          .fillMaxSize()
+          .background(Color.Transparent),
+        contentAlignment = Alignment.Center,
       ) {
-        Column {
-          Text(
-            text = longPressedChat.partnerDisplayName,
-            style = MaterialTheme.typography.titleMedium,
-            color = MioColors.PrimaryText,
-          )
-          Text(
-            text = "@${longPressedChat.partnerUsername}",
-            style = MaterialTheme.typography.labelMedium,
-            color = MioColors.MutedText,
-          )
-        }
-        Row(
+        Surface(
+          shape = RoundedCornerShape(20.dp),
+          color = Color.Black.copy(alpha = 0.80f),
           modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = MioSpacing.minTouchTarget)
-            .clip(RoundedCornerShape(MioRadii.md))
-            .clickable {
-              val targetId = longPressedChat.chatId
-              longPressedChatId = null
-              confirmDeleteChatId = targetId
-            }
-            .padding(horizontal = MioSpacing.sm, vertical = 12.dp)
-            .testTag("sheet_delete_chats_${longPressedChat.chatId}"),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(MioSpacing.sm),
+            .padding(16.dp)
+            .testTag("shortcut_done_toast"),
         ) {
-          Icon(
-            imageVector = Icons.Outlined.DeleteOutline,
-            contentDescription = MioCopy.DELETE_CHATS_OPTION,
-            tint = MioColors.DangerEmber,
-          )
-          Column {
-            Text(
-              text = MioCopy.DELETE_CHATS_OPTION,
-              style = MaterialTheme.typography.bodyLarge,
-              color = MioColors.DangerEmber,
+          Text(
+            text = MioCopy.CHAT_SHORTCUT_DONE_TOAST,
+            style = MaterialTheme.typography.bodySmall.copy(
+              fontSize = 13.5.sp,
               fontWeight = FontWeight.Medium,
-            )
-            Text(
-              text = "Delete messages from internal storage",
-              style = MaterialTheme.typography.labelSmall,
-              color = MioColors.MutedText,
-            )
-          }
+            ),
+            color = Color.White,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+          )
         }
+      }
+      LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(500L)
+        showShortcutDoneToast = false
+      }
+    }
+
+    storyToastMessage?.let { msg ->
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(Color.Transparent),
+        contentAlignment = Alignment.Center,
+      ) {
+        Surface(
+          shape = RoundedCornerShape(20.dp),
+          color = Color.Black.copy(alpha = 0.75f),
+          modifier = Modifier
+            .padding(16.dp)
+            .testTag("story_toast_overlay"),
+        ) {
+          Text(
+            text = msg,
+            style = MaterialTheme.typography.bodySmall.copy(
+              fontSize = 13.sp,
+              fontWeight = FontWeight.Medium,
+            ),
+            color = Color.White,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+          )
+        }
+      }
+      LaunchedEffect(msg) {
+        kotlinx.coroutines.delay(1750L)
+        onClearStoryToast()
       }
     }
   }
@@ -720,38 +946,6 @@ fun ChatListScreen(
       },
     )
   }
-
-  storyToastMessage?.let { msg ->
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .background(Color.Transparent),
-      contentAlignment = Alignment.Center,
-    ) {
-      Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = Color.Black.copy(alpha = 0.75f),
-        modifier = Modifier
-          .padding(16.dp)
-          .testTag("story_toast_overlay"),
-      ) {
-        Text(
-          text = msg,
-          style = MaterialTheme.typography.bodySmall.copy(
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-          ),
-          color = Color.White,
-          textAlign = TextAlign.Center,
-          modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-        )
-      }
-    }
-    LaunchedEffect(msg) {
-      kotlinx.coroutines.delay(1750L)
-      onClearStoryToast()
-    }
-  }
 }
 
 @Composable
@@ -825,11 +1019,17 @@ private fun ChatListRow(
   chat: ChatThreadPreview,
   myUid: String,
   partnerAvatarUrl: String = "",
+  meta: ChatListThreadMeta = ChatListThreadMeta(),
+  nowMs: Long = System.currentTimeMillis(),
+  modifier: Modifier = Modifier,
   onClick: () -> Unit,
   onAvatarClick: () -> Unit = {},
   onLongClick: () -> Unit,
 ) {
-  val isUnread = chat.unreadCount > 0
+  val hasUnreadCount = chat.unreadCount > 0
+  val isUnread = hasUnreadCount || meta.isMarkedUnread
+  val isMuted = meta.areMessagesMuted(nowMs)
+  val hasReminder = meta.hasActiveReminder(nowMs)
   val isMe = chat.lastMessageSenderUid == myUid
   val rawPreview = chat.lastMessagePreview
   val previewText = when {
@@ -839,11 +1039,13 @@ private fun ChatListRow(
   }
 
   Column(
-    modifier = Modifier
+    modifier = modifier
       .fillMaxWidth()
       .heightIn(min = 72.dp)
       .background(MioColors.PureBlack)
       .combinedClickable(
+        interactionSource = remember { MutableInteractionSource() },
+        indication = null,
         onClick = onClick,
         onLongClick = onLongClick,
       )
@@ -873,21 +1075,17 @@ private fun ChatListRow(
           contentAlignment = Alignment.Center,
         ) {
           if (partnerAvatarUrl.isNotBlank()) {
-            var imageLoaded by remember(partnerAvatarUrl) { mutableStateOf(false) }
-            if (!imageLoaded) {
-              Icon(
-                painter = painterResource(id = R.drawable.ic_chat_avatar),
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(24.dp),
-              )
-            }
+            val avatarRequest = rememberCachedAvatarRequest(url = partnerAvatarUrl, sizeDp = 48.dp)
+            Icon(
+              painter = painterResource(id = R.drawable.ic_chat_avatar),
+              contentDescription = null,
+              tint = Color.White,
+              modifier = Modifier.size(24.dp),
+            )
             AsyncImage(
-              model = partnerAvatarUrl,
+              model = avatarRequest,
               contentDescription = chat.partnerDisplayName,
               contentScale = ContentScale.Crop,
-              onSuccess = { imageLoaded = true },
-              onError = { imageLoaded = false },
               modifier = Modifier.fillMaxSize(),
             )
           } else if (chat.isMipActive) {
@@ -989,32 +1187,131 @@ private fun ChatListRow(
             )
           }
         }
+
+        val showOnlinePresence = chat.status == ChatRequestStatus.ACCEPTED &&
+          !chat.isBlockedAny &&
+          chat.partnerOnline
+        val lastActiveLabel = remember(
+          showOnlinePresence,
+          chat.status,
+          chat.isBlockedAny,
+          chat.partnerLastActiveMs,
+          nowMs,
+        ) {
+          if (
+            !showOnlinePresence &&
+            chat.status == ChatRequestStatus.ACCEPTED &&
+            !chat.isBlockedAny &&
+            chat.partnerLastActiveMs > 0L
+          ) {
+            formatLastActive(chat.partnerLastActiveMs, nowMs)
+          } else {
+            ""
+          }
+        }
+        if (showOnlinePresence) {
+          Spacer(Modifier.height(2.dp))
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.testTag("chat_list_presence_${chat.chatId}"),
+          ) {
+            Box(
+              modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(MioColors.OnlineGreen),
+            )
+            Text(
+              text = MioCopy.ACTIVE_NOW_LABEL,
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+              ),
+              color = MioColors.OnlineGreen,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        } else if (lastActiveLabel.isNotBlank()) {
+          Spacer(Modifier.height(2.dp))
+          Text(
+            text = lastActiveLabel,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+            color = MioColors.MutedText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("chat_list_presence_${chat.chatId}"),
+          )
+        }
       }
 
       // Right-aligned column: timestamp top, unread pill below
+      val formattedTime = remember(chat.lastMessageTimeMs, nowMs) {
+        if (chat.lastMessageTimeMs > 0L) formatChatTimestamp(chat.lastMessageTimeMs, nowMs) else ""
+      }
       Column(
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.Center,
       ) {
-        if (chat.lastMessageTimeMs > 0L) {
+        if (formattedTime.isNotEmpty()) {
           Text(
-            text = formatChatTimestamp(chat.lastMessageTimeMs),
+            text = formattedTime,
             style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
             color = if (isUnread) MioColors.RoseAccent else MioColors.MutedText,
           )
         }
-        if (isUnread) {
+        if (isUnread || meta.isPinned || isMuted || hasReminder) {
           Spacer(Modifier.height(4.dp))
-          Surface(
-            shape = CircleShape,
-            color = MioColors.RoseAccent,
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
           ) {
-            Text(
-              text = if (chat.unreadCount > 99) "99+" else chat.unreadCount.toString(),
-              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 11.sp),
-              color = MioColors.PureBlack,
-              modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-            )
+            if (hasReminder) {
+              Icon(
+                imageVector = Icons.Outlined.Alarm,
+                contentDescription = MioCopy.CHAT_OPTION_SET_REMINDER,
+                tint = MioColors.MutedText,
+                modifier = Modifier.size(13.dp),
+              )
+            }
+            if (isMuted) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Outlined.VolumeOff,
+                contentDescription = MioCopy.CHAT_OPTION_MUTE_MESSAGES,
+                tint = MioColors.MutedText,
+                modifier = Modifier.size(13.dp),
+              )
+            }
+            if (meta.isPinned) {
+              Icon(
+                imageVector = Icons.Outlined.PushPin,
+                contentDescription = MioCopy.CHAT_OPTION_PIN,
+                tint = MioColors.MutedText,
+                modifier = Modifier.size(13.dp),
+              )
+            }
+            if (hasUnreadCount) {
+              Surface(
+                shape = CircleShape,
+                color = MioColors.RoseAccent,
+              ) {
+                Text(
+                  text = if (chat.unreadCount > 99) "99+" else chat.unreadCount.toString(),
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 11.sp),
+                  color = MioColors.PureBlack,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+              }
+            } else if (meta.isMarkedUnread) {
+              Box(
+                modifier = Modifier
+                  .size(10.dp)
+                  .clip(CircleShape)
+                  .background(MioColors.RoseAccent)
+                  .testTag("chat_manual_unread_dot_${chat.chatId}"),
+              )
+            }
           }
         }
       }
@@ -1159,10 +1456,12 @@ private fun ConnectExactUsernameDialog(
   )
 }
 
-fun formatChatTimestamp(timeMs: Long): String {
+fun formatChatTimestamp(
+  timeMs: Long,
+  nowMs: Long = System.currentTimeMillis(),
+): String {
   if (timeMs <= 0L) return ""
-  val now = System.currentTimeMillis()
-  val diff = now - timeMs
+  val diff = nowMs - timeMs
   val dayMs = 86_400_000L
   return if (diff < dayMs) {
     SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(timeMs))
@@ -1172,3 +1471,111 @@ fun formatChatTimestamp(timeMs: Long): String {
     SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(timeMs))
   }
 }
+
+private const val ACTION_CHAT_SHORTCUT_PINNED = "com.example.action.CHAT_SHORTCUT_PINNED"
+
+private suspend fun requestPinnedChatShortcut(
+  context: Context,
+  chat: ChatThreadPreview,
+  avatarUrl: String,
+  onUnsupported: () -> Unit,
+) {
+  if (!ShortcutManagerCompat.isRequestPinShortcutSupported(context)) {
+    onUnsupported()
+    return
+  }
+
+  val shortcutIcon = withContext(Dispatchers.IO) {
+    loadCircularAvatarBitmap(context, avatarUrl, sizePx = 256)?.let { bitmap ->
+      IconCompat.createWithBitmap(bitmap)
+    }
+  } ?: IconCompat.createWithResource(context, R.drawable.ic_chat_avatar)
+
+  val launchIntent = Intent(context, MainActivity::class.java).apply {
+    action = Intent.ACTION_VIEW
+    putExtra(MioNotificationHelper.EXTRA_OPEN_CHAT_ID, chat.chatId)
+    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+  }
+  val shortcutLabel = chat.partnerDisplayName.ifBlank { "@${chat.partnerUsername}" }.take(25)
+  val shortcutInfo = ShortcutInfoCompat.Builder(context, "mio_chat_${chat.chatId}")
+    .setShortLabel(shortcutLabel)
+    .setLongLabel(shortcutLabel)
+    .setIcon(shortcutIcon)
+    .setIntent(launchIntent)
+    .build()
+
+  val callbackIntent = Intent(ACTION_CHAT_SHORTCUT_PINNED).apply {
+    setPackage(context.packageName)
+  }
+  val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+  } else {
+    PendingIntent.FLAG_UPDATE_CURRENT
+  }
+  val successCallback = PendingIntent.getBroadcast(
+    context,
+    chat.chatId.hashCode(),
+    callbackIntent,
+    pendingFlags,
+  )
+
+  val requested = runCatching {
+    ShortcutManagerCompat.requestPinShortcut(context, shortcutInfo, successCallback.intentSender)
+  }.getOrDefault(false)
+
+  if (!requested) {
+    onUnsupported()
+  }
+}
+
+private suspend fun loadCircularAvatarBitmap(
+  context: Context,
+  avatarUrl: String,
+  sizePx: Int,
+): Bitmap? {
+  if (avatarUrl.isBlank()) return null
+  return runCatching {
+    val request = ImageRequest.Builder(context)
+      .data(avatarUrl)
+      .size(sizePx, sizePx)
+      .allowHardware(false)
+      .build()
+    val result = context.imageLoader.execute(request) as? SuccessResult ?: return@runCatching null
+    val drawable = result.drawable
+    val srcBitmap = if (drawable is BitmapDrawable && drawable.bitmap != null) {
+      drawable.bitmap
+    } else {
+      val w = drawable.intrinsicWidth.coerceAtLeast(1)
+      val h = drawable.intrinsicHeight.coerceAtLeast(1)
+      Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+        val c = Canvas(bmp)
+        drawable.setBounds(0, 0, c.width, c.height)
+        drawable.draw(c)
+      }
+    }
+    cropToCircleBitmap(srcBitmap, sizePx)
+  }.getOrNull()
+}
+
+private fun cropToCircleBitmap(source: Bitmap, sizePx: Int): Bitmap {
+  val output = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+  val canvas = Canvas(output)
+  val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+  val shader = BitmapShader(source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+  val scale = maxOf(
+    sizePx.toFloat() / source.width.toFloat().coerceAtLeast(1f),
+    sizePx.toFloat() / source.height.toFloat().coerceAtLeast(1f),
+  )
+  val dx = (sizePx - source.width * scale) * 0.5f
+  val dy = (sizePx - source.height * scale) * 0.5f
+  val matrix = Matrix().apply {
+    setScale(scale, scale)
+    postTranslate(dx, dy)
+  }
+  shader.setLocalMatrix(matrix)
+  paint.shader = shader
+  val radius = sizePx * 0.5f
+  canvas.drawCircle(radius, radius, radius, paint)
+  return output
+}
+

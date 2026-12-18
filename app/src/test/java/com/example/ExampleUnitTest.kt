@@ -1071,6 +1071,115 @@ class ExampleUnitTest {
     }
   }
 
+  @Test
+  fun resolveMergedPresence_handles_spark_firestore_only_staleness_and_rtdb_merge() {
+    val now = 1_000_000L
+    val freshFs = com.example.data.remote.FirestorePresenceSnapshot(
+      state = "online",
+      lastActiveMs = now - 10_000L,
+      updatedAtMs = now - 30_000L,
+    )
+    // Spark-plan case (RTDB denied/null): fresh Firestore heartbeat resolves online with lastActiveMs
+    val sparkOnline = com.example.data.remote.resolveMergedPresence(
+      rtdbStatus = null,
+      fsSnapshot = freshFs,
+      nowMs = now,
+    )
+    assertNotNull(sparkOnline)
+    assertTrue(sparkOnline!!.isOnline)
+    assertEquals(now - 10_000L, sparkOnline.lastActiveMs)
+
+    // Crashed/killed client whose heartbeat exceeded stale window expires cleanly to offline with lastActive preserved
+    val staleFs = freshFs.copy(updatedAtMs = now - com.example.core.config.MioConstants.PRESENCE_ONLINE_STALE_MS - 1_000L)
+    val expired = com.example.data.remote.resolveMergedPresence(
+      rtdbStatus = null,
+      fsSnapshot = staleFs,
+      nowMs = now,
+    )
+    assertNotNull(expired)
+    assertFalse(expired!!.isOnline)
+    assertEquals(now - 10_000L, expired.lastActiveMs)
+
+    // Privacy toggle lastActiveEnabled=false keeps lastActiveMs at 0 while showing online
+    val noLastActiveFs = com.example.data.remote.FirestorePresenceSnapshot(
+      state = "online",
+      lastActiveMs = 0L,
+      updatedAtMs = now - 5_000L,
+    )
+    val onlineOnly = com.example.data.remote.resolveMergedPresence(
+      rtdbStatus = null,
+      fsSnapshot = noLastActiveFs,
+      nowMs = now,
+    )
+    assertNotNull(onlineOnly)
+    assertTrue(onlineOnly!!.isOnline)
+    assertEquals(0L, onlineOnly.lastActiveMs)
+
+    // RTDB onDisconnect offline newer than Firestore write overrides stale online
+    val rtdbOfflineNewer = PresenceStatus(
+      state = "offline",
+      lastActiveMs = now - 2_000L,
+    )
+    val rtdbOverride = com.example.data.remote.resolveMergedPresence(
+      rtdbStatus = rtdbOfflineNewer,
+      fsSnapshot = freshFs,
+      nowMs = now,
+    )
+    assertNotNull(rtdbOverride)
+    assertFalse(rtdbOverride!!.isOnline)
+    assertEquals(now - 2_000L, rtdbOverride.lastActiveMs)
+  }
+
+  @Test
+  fun computeEffectiveServerNowMs_keeps_live_online_status_when_device_clock_is_far_ahead_of_server() {
+    val realServerNow = 1_700_000_000_000L
+    val skewedClientNow = realServerNow + 86_400_000L * 240L // +240 days emulator clock skew
+    val calibratedOffset = realServerNow - skewedClientNow
+    val partnerOnlineFs = com.example.data.remote.FirestorePresenceSnapshot(
+      state = "online",
+      lastActiveMs = realServerNow - 15_000L,
+      updatedAtMs = realServerNow - 15_000L,
+    )
+
+    // Without offset calibration, skewed device clock mistakenly marks partner as stale offline
+    val uncalibrated = com.example.data.remote.resolveMergedPresence(
+      rtdbStatus = null,
+      fsSnapshot = partnerOnlineFs,
+      nowMs = skewedClientNow,
+    )
+    assertFalse(uncalibrated!!.isOnline)
+
+    // With calibrated Firestore server clock offset, partner resolves as online cleanly
+    val effectiveServerNow = com.example.data.remote.computeEffectiveServerNowMs(
+      clientNowMs = skewedClientNow,
+      serverClockOffsetMs = calibratedOffset,
+      fsSnapshot = partnerOnlineFs,
+      lastLiveHeartbeatClientMs = 0L,
+    )
+    val calibrated = com.example.data.remote.resolveMergedPresence(
+      rtdbStatus = null,
+      fsSnapshot = partnerOnlineFs,
+      nowMs = effectiveServerNow,
+    )
+    assertNotNull(calibrated)
+    assertTrue(calibrated!!.isOnline)
+    assertEquals(realServerNow - 15_000L, calibrated.lastActiveMs)
+
+    // Pre-calibration fallback still treats advancing live heartbeat as online
+    val liveHeartbeatNow = com.example.data.remote.computeEffectiveServerNowMs(
+      clientNowMs = skewedClientNow,
+      serverClockOffsetMs = null,
+      fsSnapshot = partnerOnlineFs,
+      lastLiveHeartbeatClientMs = skewedClientNow - 20_000L,
+    )
+    val preCalibrationLive = com.example.data.remote.resolveMergedPresence(
+      rtdbStatus = null,
+      fsSnapshot = partnerOnlineFs,
+      nowMs = liveHeartbeatNow,
+    )
+    assertTrue(preCalibrationLive!!.isOnline)
+  }
+
   private class FakePresenceService : PresenceService {
     val typingWrites = mutableListOf<Boolean>()
     val partnerStatus = MutableStateFlow<PresenceStatus?>(null)

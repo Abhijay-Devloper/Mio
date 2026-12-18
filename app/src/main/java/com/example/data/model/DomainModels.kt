@@ -84,7 +84,10 @@ data class ChatMessage(
   val deletedForEveryone: Boolean = false,
   val reactions: Map<String, String> = emptyMap(),
   val timestampMs: Long,
-)
+  val editedAtMs: Long = 0L,
+) {
+  val isEdited: Boolean get() = editedAtMs > 0L
+}
 
 data class PresenceStatus(
   val state: String = "offline",
@@ -121,6 +124,40 @@ data class ChatThreadPreview(
 ) {
   val isBlockedAny: Boolean get() = blockedByMe || blockedByPartner
   val isMipActive: Boolean get() = mipStatus == MipStatus.ACCEPTED
+}
+
+enum class ChatMuteDuration(val label: String, val durationMs: Long) {
+  EIGHT_HOURS(MioCopy.CHAT_MUTE_8_HOURS, com.example.core.config.MioConstants.MUTE_8_HOURS_MS),
+  ONE_WEEK(MioCopy.CHAT_MUTE_1_WEEK, com.example.core.config.MioConstants.MUTE_1_WEEK_MS),
+  ALWAYS(MioCopy.CHAT_MUTE_ALWAYS, com.example.core.config.MioConstants.MUTE_FOREVER_MS);
+
+  fun computeUntilMs(nowMs: Long = System.currentTimeMillis()): Long =
+    if (durationMs == Long.MAX_VALUE) Long.MAX_VALUE else nowMs + durationMs
+}
+
+enum class ChatReminderPreset(val label: String, val offsetMs: Long) {
+  ONE_HOUR(MioCopy.CHAT_REMINDER_1_HOUR, com.example.core.config.MioConstants.REMINDER_1_HOUR_MS),
+  THREE_HOURS(MioCopy.CHAT_REMINDER_3_HOURS, com.example.core.config.MioConstants.REMINDER_3_HOURS_MS),
+  TOMORROW(MioCopy.CHAT_REMINDER_TOMORROW, com.example.core.config.MioConstants.REMINDER_TOMORROW_MS);
+
+  fun computeAtMs(nowMs: Long = System.currentTimeMillis()): Long = nowMs + offsetMs
+}
+
+data class ChatListThreadMeta(
+  val isPinned: Boolean = false,
+  val isMarkedUnread: Boolean = false,
+  val messagesMutedUntilMs: Long = 0L,
+  val callsMutedUntilMs: Long = 0L,
+  val reminderAtMs: Long = 0L,
+) {
+  fun areMessagesMuted(nowMs: Long = System.currentTimeMillis()): Boolean =
+    messagesMutedUntilMs == Long.MAX_VALUE || messagesMutedUntilMs > nowMs
+
+  fun areCallsMuted(nowMs: Long = System.currentTimeMillis()): Boolean =
+    callsMutedUntilMs == Long.MAX_VALUE || callsMutedUntilMs > nowMs
+
+  fun hasActiveReminder(nowMs: Long = System.currentTimeMillis()): Boolean =
+    reminderAtMs > 0L
 }
 
 enum class FriendConnectionStatus {
@@ -183,3 +220,94 @@ data class StoryViewRecord(
   val viewerAvatarUrl: String = "",
   val viewedAtMs: Long,
 )
+
+enum class AppNotificationType(val wire: String) {
+  STORY_LIKE("story_like"),
+  STORY_COMMENT("story_comment"),
+  NEW_DEVICE_LOGIN("new_device_login");
+
+  companion object {
+    fun fromWire(raw: String?): AppNotificationType? =
+      entries.firstOrNull { it.wire == raw }
+  }
+}
+
+enum class LoginAlertDecision(val wire: String) {
+  PENDING("pending"),
+  OKAY("okay"),
+  LOGGED_OUT("logged_out");
+
+  companion object {
+    fun fromWire(raw: String?): LoginAlertDecision =
+      entries.firstOrNull { it.wire == raw } ?: PENDING
+  }
+}
+
+data class AppNotificationItem(
+  val id: String,
+  val recipientUid: String,
+  val type: AppNotificationType,
+  val actorUid: String,
+  val actorUsername: String = "",
+  val actorDisplayName: String = "",
+  val actorAvatarUrl: String = "",
+  val storyId: String = "",
+  val storyImageUrl: String = "",
+  val commentText: String = "",
+  val chatId: String = "",
+  val targetDeviceId: String = "",
+  val deviceModel: String = "",
+  val osVersion: String = "",
+  val locationLabel: String = "",
+  val loginDecision: LoginAlertDecision = LoginAlertDecision.PENDING,
+  val loginDecidedAtMs: Long = 0L,
+  val read: Boolean = false,
+  val createdAtMs: Long = 0L,
+) {
+  /**
+   * True when the user clicked "Okay" and the 1-hour reopen window is still open.
+   */
+  fun canReopenLoginDecision(nowMs: Long): Boolean {
+    if (type != AppNotificationType.NEW_DEVICE_LOGIN) return false
+    if (loginDecision != LoginAlertDecision.OKAY) return false
+    if (loginDecidedAtMs <= 0L) return false
+    val elapsed = nowMs - loginDecidedAtMs
+    return elapsed in 0L..com.example.core.config.MioConstants.LOGIN_ALERT_REOPEN_WINDOW_MS
+  }
+
+  /**
+   * Remaining milliseconds in the 1-hour reopen window after clicking "Okay".
+   */
+  fun remainingReopenMs(nowMs: Long): Long {
+    if (!canReopenLoginDecision(nowMs)) return 0L
+    return (com.example.core.config.MioConstants.LOGIN_ALERT_REOPEN_WINDOW_MS - (nowMs - loginDecidedAtMs))
+      .coerceAtLeast(0L)
+  }
+
+  fun isActionableLoginAlert(currentDeviceId: String): Boolean {
+    return type == AppNotificationType.NEW_DEVICE_LOGIN &&
+      targetDeviceId.isNotBlank() &&
+      targetDeviceId != currentDeviceId
+  }
+
+  fun isUnreadForBadge(currentDeviceId: String): Boolean {
+    return when (type) {
+      AppNotificationType.NEW_DEVICE_LOGIN ->
+        isActionableLoginAlert(currentDeviceId) &&
+          loginDecision == LoginAlertDecision.PENDING
+      AppNotificationType.STORY_LIKE,
+      AppNotificationType.STORY_COMMENT -> !read
+    }
+  }
+}
+
+data class DeviceSessionItem(
+  val deviceId: String,
+  val deviceModel: String,
+  val osVersion: String,
+  val locationLabel: String,
+  val status: String,
+  val loginAtMs: Long,
+  val lastActiveAtMs: Long,
+)
+

@@ -11,7 +11,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,6 +62,7 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -163,6 +164,9 @@ fun MioDiscreteBottomBar(
   var isDragging by remember { mutableStateOf(false) }
   var isPressed by remember { mutableStateOf(false) }
   var dragVelocityX by remember { mutableFloatStateOf(0f) }
+  var pagerVelocityX by remember { mutableFloatStateOf(0f) }
+  var lastPagerCenterPx by remember { mutableFloatStateOf(0f) }
+  var lastPagerTimeNs by remember { mutableLongStateOf(0L) }
   var lastHapticSlot by remember { mutableIntStateOf(selectedIndex) }
 
   val tabCount = tabs.size
@@ -174,9 +178,25 @@ fun MioDiscreteBottomBar(
   val transitionPulseAnim = remember { Animatable(0f) }
 
   LaunchedEffect(pagerPosition, isPagerScrolling, slotWidthPx, isDragging) {
-    if (slotWidthPx <= 0f || isDragging || !isPagerScrolling || pagerPosition == null) return@LaunchedEffect
+    if (slotWidthPx <= 0f || isDragging || !isPagerScrolling || pagerPosition == null) {
+      pagerVelocityX = 0f
+      lastPagerTimeNs = 0L
+      return@LaunchedEffect
+    }
     val clampedPos = pagerPosition.coerceIn(0f, (tabCount - 1).toFloat())
     val targetCenter = (clampedPos + 0.5f) * slotWidthPx
+    val nowNs = System.nanoTime()
+    if (lastPagerTimeNs > 0L) {
+      val dtSec = ((nowNs - lastPagerTimeNs) / 1_000_000_000f).coerceAtLeast(0.004f)
+      pagerVelocityX = ((targetCenter - lastPagerCenterPx) / dtSec).coerceIn(
+        -MioLiquidPhysics.velocityReferencePx,
+        MioLiquidPhysics.velocityReferencePx,
+      )
+    } else {
+      pagerVelocityX = 0f
+    }
+    lastPagerCenterPx = targetCenter
+    lastPagerTimeNs = nowNs
     lensCenterXAnim.snapTo(targetCenter)
   }
 
@@ -212,8 +232,8 @@ fun MioDiscreteBottomBar(
   val interactionLift by animateFloatAsState(
     targetValue = when {
       isDragging -> 1f
+      isPagerScrolling -> 1f
       isPressed -> 0.90f
-      isPagerScrolling -> 0.72f
       else -> 0f
     },
     animationSpec = spring(
@@ -223,10 +243,10 @@ fun MioDiscreteBottomBar(
     label = "NavLensInteractionLift",
   )
 
-  val activeVelocityX = if (isDragging) {
-    dragVelocityX
-  } else {
-    lensCenterXAnim.velocity
+  val activeVelocityX = when {
+    isDragging -> dragVelocityX
+    isPagerScrolling -> pagerVelocityX
+    else -> lensCenterXAnim.velocity
   }
   val rawStretch = (activeVelocityX / MioLiquidPhysics.velocityReferencePx)
     .coerceIn(-1f, 1f) * MioLiquidPhysics.maxStretchFraction
@@ -371,30 +391,52 @@ fun MioDiscreteBottomBar(
             awaitEachGesture {
               val down = awaitFirstDown(requireUnconsumed = false)
               isPressed = true
-              lastHapticSlot = currentSelectedIndex
+              val dragStartSlot = currentSelectedIndex
+              lastHapticSlot = dragStartSlot
 
               var lastTimeMs = down.uptimeMillis
               var latestDragX = down.position.x
+              var dragPointerId = down.id
+              var dragStartChange: PointerInputChange? = null
 
-              val dragStart = awaitHorizontalTouchSlopOrCancellation(down.id) { change, overSlop ->
-                isDragging = true
-                change.consume()
-                latestDragX = change.position.x
-                val w = size.width.toFloat().coerceAtLeast(1f)
-                val sw = w / tabCount
-                val nextCenter = change.position.x.coerceIn(sw * 0.5f, w - sw * 0.5f)
-                scope.launch { lensCenterXAnim.snapTo(nextCenter) }
-                currentOnScrubTabFraction?.invoke(
-                  ((nextCenter / sw) - 0.5f).coerceIn(0f, (tabCount - 1).toFloat())
-                )
-                dragVelocityX = (overSlop * 45f).coerceIn(
-                  -MioLiquidPhysics.velocityReferencePx,
-                  MioLiquidPhysics.velocityReferencePx,
-                )
+              while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == dragPointerId }
+                  ?: event.changes.firstOrNull { it.pressed }?.also { dragPointerId = it.id }
+                  ?: break
+                if (!change.pressed) {
+                  break
+                }
+                val dxTotal = change.position.x - down.position.x
+                if (abs(dxTotal) > viewConfiguration.touchSlop) {
+                  isDragging = true
+                  change.consume()
+                  dragStartChange = change
+                  latestDragX = change.position.x
+                  val w = size.width.toFloat().coerceAtLeast(1f)
+                  val sw = w / tabCount
+                  val nextCenter = change.position.x.coerceIn(sw * 0.5f, w - sw * 0.5f)
+                  val newSlot = (nextCenter / sw).toInt().coerceIn(0, tabCount - 1)
+                  if (newSlot != lastHapticSlot) {
+                    lastHapticSlot = newSlot
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                  }
+                  scope.launch { lensCenterXAnim.snapTo(nextCenter) }
+                  currentOnScrubTabFraction?.invoke(
+                    ((nextCenter / sw) - 0.5f).coerceIn(0f, (tabCount - 1).toFloat())
+                  )
+                  val dtSec = ((change.uptimeMillis - lastTimeMs).coerceAtLeast(4L)) / 1000f
+                  dragVelocityX = (dxTotal / dtSec).coerceIn(
+                    -MioLiquidPhysics.velocityReferencePx,
+                    MioLiquidPhysics.velocityReferencePx,
+                  )
+                  lastTimeMs = change.uptimeMillis
+                  break
+                }
               }
 
-              if (dragStart != null) {
-                horizontalDrag(dragStart.id) { change ->
+              if (dragStartChange != null) {
+                horizontalDrag(dragStartChange.id) { change ->
                   val w = size.width.toFloat().coerceAtLeast(1f)
                   val sw = w / tabCount
                   val dx = change.positionChange().x
@@ -424,21 +466,22 @@ fun MioDiscreteBottomBar(
               val sw = w / tabCount
               if (isDragging && sw > 0f) {
                 val totalDeltaX = latestDragX - down.position.x
-                val positionalSlot = (lensCenterXAnim.value / sw).toInt().coerceIn(0, tabCount - 1)
+                val finalCenter = latestDragX.coerceIn(sw * 0.5f, w - sw * 0.5f)
+                val positionalSlot = (finalCenter / sw).toInt().coerceIn(0, tabCount - 1)
                 val targetSlot = when {
-                  positionalSlot != currentSelectedIndex -> positionalSlot
-                  dragVelocityX > 380f || totalDeltaX > sw * 0.22f ->
-                    (currentSelectedIndex + 1).coerceAtMost(tabCount - 1)
-                  dragVelocityX < -380f || totalDeltaX < -sw * 0.22f ->
-                    (currentSelectedIndex - 1).coerceAtLeast(0)
-                  else -> positionalSlot
+                  positionalSlot != dragStartSlot -> positionalSlot
+                  dragVelocityX > 380f || totalDeltaX > sw * 0.25f ->
+                    (dragStartSlot + 1).coerceAtMost(tabCount - 1)
+                  dragVelocityX < -380f || totalDeltaX < -sw * 0.25f ->
+                    (dragStartSlot - 1).coerceAtLeast(0)
+                  else -> dragStartSlot
                 }
                 val targetTab = tabs[targetSlot]
                 val targetCenter = (targetSlot + 0.5f) * sw
                 isDragging = false
                 dragVelocityX = 0f
                 isPressed = false
-                if (targetSlot != currentSelectedIndex) {
+                if (targetSlot != dragStartSlot) {
                   haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 }
                 currentOnTabSelected(targetTab)

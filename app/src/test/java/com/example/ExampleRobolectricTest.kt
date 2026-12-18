@@ -8,12 +8,15 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -29,6 +32,7 @@ import com.example.core.feedback.MoodFeedbackManager
 import com.example.core.media.WebpImageCompressor
 import com.example.data.remote.MeteredIceServerProvider
 import com.example.ui.chats.cm
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -47,7 +51,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [36])
 class ExampleRobolectricTest {
 
   @get:Rule
@@ -820,6 +824,7 @@ class ExampleRobolectricTest {
         com.example.data.local.MioDatabase.MIGRATION_2_3,
         com.example.data.local.MioDatabase.MIGRATION_3_4,
         com.example.data.local.MioDatabase.MIGRATION_4_5,
+        com.example.data.local.MioDatabase.MIGRATION_5_6,
       )
       .allowMainThreadQueries()
       .build()
@@ -831,6 +836,7 @@ class ExampleRobolectricTest {
       assertEquals(null, existing?.replyStoryImageUrl)
       assertEquals(null, existing?.audioFilePath)
       assertEquals(0L, existing?.audioDurationMs)
+      assertEquals(0L, existing?.editedAtMs)
 
       val callDao = migratedDb.localCallLogDao()
       callDao.upsert(
@@ -2119,6 +2125,86 @@ class ExampleRobolectricTest {
   }
 
   @Test
+  fun `chat list row displays Active online and last active status on chats thread screen`() {
+    val now = System.currentTimeMillis()
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val baseThread = com.example.data.model.ChatThreadPreview(
+      chatId = "chat_list_p1",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      partnerOnline = true,
+      partnerLastActiveMs = now,
+      unreadCount = 0,
+      lastMessagePreview = "Hey there",
+      lastMessageSenderUid = "uid_partner",
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = now,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val threadState = androidx.compose.runtime.mutableStateOf(baseThread)
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatListScreen(
+          myProfile = myProfile,
+          chatsState = com.example.data.model.UiState.Success(listOf(threadState.value)),
+          searchResult = null,
+          searchError = null,
+          isSearching = false,
+          actionMessage = null,
+          chatWallpaperPath = null,
+          contentPadding = androidx.compose.foundation.layout.PaddingValues(),
+          onOpenChat = { _, _ -> },
+          onDeleteChatHistory = {},
+          onSearchExactUsername = {},
+          onClearSearch = {},
+          onSendChatRequest = {},
+          onRespondToRequest = { _, _ -> },
+          onRetry = {},
+          onDismissActionMessage = {},
+        )
+      }
+    }
+
+    composeRule.onNodeWithTag("chat_list_lazy_column")
+      .performScrollToNode(hasTestTag("chat_row_chat_list_p1"))
+    composeRule.onNodeWithTag("online_dot_chat_list_p1", useUnmergedTree = true).assertIsDisplayed()
+    composeRule.onNodeWithTag("chat_list_presence_chat_list_p1", useUnmergedTree = true).assertIsDisplayed()
+    composeRule.onNodeWithText("Active", useUnmergedTree = true).assertIsDisplayed()
+
+    // Transition to offline with lastActive timestamp
+    threadState.value = baseThread.copy(
+      partnerOnline = false,
+      partnerLastActiveMs = now - 60_000L,
+    )
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("online_dot_chat_list_p1", useUnmergedTree = true).assertDoesNotExist()
+    composeRule.onNodeWithTag("chat_list_presence_chat_list_p1", useUnmergedTree = true).assertIsDisplayed()
+    composeRule.onNodeWithText("Active on ", substring = true, useUnmergedTree = true).assertIsDisplayed()
+
+    // Blocking hides presence entirely
+    threadState.value = baseThread.copy(blockedByMe = true)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("online_dot_chat_list_p1", useUnmergedTree = true).assertDoesNotExist()
+    composeRule.onNodeWithTag("chat_list_presence_chat_list_p1", useUnmergedTree = true).assertDoesNotExist()
+  }
+
+  @Test
   fun `chatListScreen renders horizontal story scroll row with own story and contact avatars edge-to-edge`() {
     val myProfile = com.example.data.model.UserProfile(
       uid = "uid_me",
@@ -2877,6 +2963,98 @@ class ExampleRobolectricTest {
   }
 
   @Test
+  fun `partner typing thought bubble animates on left side of chat messages and updates with typing state`() {
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "uid_me",
+      username = "me",
+      displayName = "Me",
+      publicKey = "pub_me",
+    )
+    val baseThread = com.example.data.model.ChatThreadPreview(
+      chatId = "uid_me_uid_partner",
+      partnerUid = "uid_partner",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_partner",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Hey",
+      lastMessageSenderUid = "uid_partner",
+      lastMessageStatus = com.example.data.model.MessageStatus.READ,
+      lastMessageTimeMs = 1_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val threadState = androidx.compose.runtime.mutableStateOf(baseThread)
+    val testMessages = listOf(
+      com.example.data.model.ChatMessage(
+        id = "msg_1",
+        chatId = baseThread.chatId,
+        senderUid = "uid_partner",
+        recipientUid = "uid_me",
+        content = com.example.data.model.MessageContent.Text("Hey sweetheart!"),
+        status = com.example.data.model.MessageStatus.READ,
+        timestampMs = 1_000L,
+      )
+    )
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(threadState.value),
+          messagesState = com.example.data.model.UiState.Success(testMessages),
+          replyQuote = null,
+          selectedMood = null,
+          bannerNotice = null,
+          readReceiptsEnabled = true,
+          useWallpaperMode = false,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+
+    composeRule.waitForIdle()
+    // Initially not typing -> bubble does not exist
+    composeRule.onNodeWithTag("chat_partner_typing_indicator").assertDoesNotExist()
+
+    // Partner starts typing -> thought bubble indicator appears on left side
+    threadState.value = baseThread.copy(partnerTyping = true)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("chat_partner_typing_indicator").assertIsDisplayed()
+    composeRule.onNodeWithTag("partner_typing_bubble").assertIsDisplayed()
+
+    // Partner stops typing -> bubble indicator disappears
+    threadState.value = baseThread.copy(partnerTyping = false)
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("chat_partner_typing_indicator").assertDoesNotExist()
+  }
+
+  @Test
   fun `ime insets lift composer and newest message when at bottom without jumping when scrolled up`() {
     val myProfile = com.example.data.model.UserProfile(
       uid = "uid_me",
@@ -3115,5 +3293,884 @@ class ExampleRobolectricTest {
       gapFromTitle,
       2.0f,
     )
+  }
+
+  @Test
+  fun `message send and receive haptic wav assets are bundled as valid riff wave files`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    listOf(R.raw.mio_msg_send, R.raw.mio_msg_receive).forEach { resId ->
+      context.resources.openRawResource(resId).use { input ->
+        val bytes = input.readBytes()
+        assertTrue("Expected non-empty wave resource $resId", bytes.size > 44)
+        assertEquals("RIFF", String(bytes.copyOfRange(0, 4), Charsets.US_ASCII))
+        assertEquals("WAVE", String(bytes.copyOfRange(8, 12), Charsets.US_ASCII))
+      }
+    }
+  }
+
+  @Test
+  fun `moodFeedbackManager silences sounds in silent and vibrate modes and dnd`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+    val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNm = org.robolectric.Shadows.shadowOf(notificationManager)
+    val manager = MoodFeedbackManager(context)
+
+    try {
+      shadowNm.setNotificationPolicyAccessGranted(true)
+      audioManager.ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL
+      notificationManager.setInterruptionFilter(android.app.NotificationManager.INTERRUPTION_FILTER_ALL)
+      assertTrue(manager.canPlaySound())
+      assertTrue(manager.canPlayHaptic())
+
+      // Vibrate mode: sound MUST be silent, subtle haptic still allowed
+      audioManager.ringerMode = android.media.AudioManager.RINGER_MODE_VIBRATE
+      assertFalse(manager.canPlaySound())
+      assertTrue(manager.canPlayHaptic())
+
+      // Silent mode: both sound and haptic MUST be suppressed
+      audioManager.ringerMode = android.media.AudioManager.RINGER_MODE_SILENT
+      assertFalse(manager.canPlaySound())
+      assertFalse(manager.canPlayHaptic())
+
+      // DND Total Silence suppresses sound & haptic even if ringerMode is normal
+      audioManager.ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL
+      notificationManager.setInterruptionFilter(android.app.NotificationManager.INTERRUPTION_FILTER_NONE)
+      assertFalse(manager.canPlaySound())
+      assertFalse(manager.canPlayHaptic())
+
+      // DND Alarms Only suppresses message sound
+      notificationManager.setInterruptionFilter(android.app.NotificationManager.INTERRUPTION_FILTER_ALARMS)
+      assertFalse(manager.canPlaySound())
+      assertTrue(manager.canPlayHaptic())
+
+      // Calling feedback methods under all modes & after release must never crash
+      for (mode in listOf(
+        android.media.AudioManager.RINGER_MODE_NORMAL,
+        android.media.AudioManager.RINGER_MODE_VIBRATE,
+        android.media.AudioManager.RINGER_MODE_SILENT,
+      )) {
+        audioManager.ringerMode = mode
+        manager.playMessageSentFeedback(hapticsEnabled = true, soundsEnabled = true)
+        manager.playMessageReceivedFeedback(hapticsEnabled = true, soundsEnabled = true)
+      }
+      manager.release()
+      manager.playMessageSentFeedback()
+      manager.playMessageReceivedFeedback()
+    } finally {
+      audioManager.ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL
+      notificationManager.setInterruptionFilter(android.app.NotificationManager.INTERRUPTION_FILTER_ALL)
+    }
+  }
+
+  @Test
+  fun `chatDetailViewModel triggers message send and receive feedback appropriately`() = runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Context>()
+
+    class RecordingFeedbackManager : MoodFeedbackManager(app) {
+      val sentCalls = mutableListOf<Pair<Boolean, Boolean>>()
+      val receivedCalls = mutableListOf<Pair<Boolean, Boolean>>()
+      val moodCalls = mutableListOf<Triple<CatMood, Boolean, Boolean>>()
+
+      override fun playMessageSentFeedback(hapticsEnabled: Boolean, soundsEnabled: Boolean) {
+        sentCalls += (hapticsEnabled to soundsEnabled)
+      }
+
+      override fun playMessageReceivedFeedback(hapticsEnabled: Boolean, soundsEnabled: Boolean) {
+        receivedCalls += (hapticsEnabled to soundsEnabled)
+      }
+
+      override fun triggerMoodFeedback(mood: CatMood, hapticsEnabled: Boolean, soundsEnabled: Boolean) {
+        moodCalls += Triple(mood, hapticsEnabled, soundsEnabled)
+      }
+    }
+
+    val recordingFeedback = RecordingFeedbackManager()
+    val settingsFlow = kotlinx.coroutines.flow.MutableStateFlow(
+      com.example.data.local.MioUserSettings(hapticsEnabled = true, soundsEnabled = true),
+    )
+    val thread = com.example.data.model.ChatThreadPreview(
+      chatId = "chat_fb",
+      partnerUid = "uid_2",
+      partnerUsername = "partner",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pub_2",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "uid_1",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Hi",
+      lastMessageSenderUid = "uid_2",
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = 1_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val initialMsg = com.example.data.model.ChatMessage(
+      id = "m_hist",
+      chatId = "chat_fb",
+      senderUid = "uid_2",
+      recipientUid = "uid_1",
+      content = com.example.data.model.MessageContent.Text("History"),
+      status = com.example.data.model.MessageStatus.READ,
+      timestampMs = 500L,
+    )
+    val messagesFlow = kotlinx.coroutines.flow.MutableStateFlow(listOf(initialMsg))
+
+    val fakeChatService = object : com.example.data.remote.ChatService {
+      override fun observeChats(myUid: String) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.ChatThreadPreview>())
+      override suspend fun cleanupExpiredRelayDocs(myUid: String) = Unit
+      override fun observeChat(chatId: String, myUid: String) = kotlinx.coroutines.flow.flowOf<com.example.data.model.ChatThreadPreview?>(thread)
+      override fun observeMessages(chatId: String, myUid: String, partnerDisplayName: String, partnerPublicKey: String) = messagesFlow
+      override suspend fun findUserByExactUsername(rawUsername: String, myUid: String) = Result.success<com.example.data.model.UsernameClaim?>(null)
+      override suspend fun sendChatRequest(myProfile: com.example.data.model.UserProfile, target: com.example.data.model.UsernameClaim) = Result.success("chat_fb")
+      override suspend fun respondToChatRequest(chatId: String, accept: Boolean) = Result.success(Unit)
+      override suspend fun sendMessage(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, content: com.example.data.model.MessageContent, replyQuote: com.example.data.model.ReplyQuote?) = Result.success(Unit)
+      override suspend fun retryFailedMessage(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, messageId: String) = Result.success(Unit)
+      override suspend fun markChatAsRead(chatId: String, myUid: String, unreadMessageIds: List<String>, updateLastMessagePreviewStatus: Boolean, sendReadReceipt: Boolean) = Unit
+      override suspend fun syncOutgoingReceiptStatus(chatId: String, myUid: String, lastMessageStatus: com.example.data.model.MessageStatus?, lastMessageTimeMs: Long, partnerLastReadAtMs: Long, partnerRepliedAtMs: Long, partnerLastDeliveredMessageId: String, partnerLastReadMessageId: String) = Unit
+      override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
+      override suspend fun acknowledgeIncomingDelivery(chatId: String, myUid: String, partnerPublicKey: String) = Unit
+      override suspend fun toggleReaction(chatId: String, messageId: String, myUid: String, emoji: String) = Result.success(Unit)
+      override suspend fun deleteMessageForMe(chatId: String, messageId: String, myUid: String) = Result.success(Unit)
+      override suspend fun deleteMessageForEveryone(chatId: String, messageId: String, myUid: String) = Result.success(Unit)
+      override suspend fun clearChatMessages(chatId: String, myUid: String) = Result.success(Unit)
+      override suspend fun blockUser(chatId: String, myUid: String, partnerUid: String, partnerUsername: String) = Result.success(Unit)
+      override suspend fun unblockUser(chatId: String, myUid: String, partnerUid: String) = Result.success(Unit)
+      override fun observeBlockedUsers(myUid: String) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.BlockRecord>())
+      override suspend fun unblockUserRecord(myUid: String, blockedUid: String) = Result.success(Unit)
+      override suspend fun submitReport(myUid: String, reportedUid: String, chatId: String, reason: com.example.data.model.ReportReason, excerpt: String?) = Result.success(Unit)
+    }
+    val noopPresence = object : com.example.data.remote.PresenceService {
+      override fun bindPresence(myUid: String, enabled: Boolean) = Unit
+      override suspend fun goOfflineAndClear(myUid: String, removeNode: Boolean) = Unit
+      override fun observeUserStatus(uid: String) = kotlinx.coroutines.flow.flowOf<com.example.data.model.PresenceStatus?>(null)
+      override suspend fun setTyping(chatId: String, myUid: String, typing: Boolean) = Unit
+      override fun observeTyping(chatId: String, partnerUid: String) = kotlinx.coroutines.flow.flowOf(false)
+    }
+    val noopMip = object : com.example.data.remote.MipService {
+      override suspend fun sendMipLetter(chat: com.example.data.model.ChatThreadPreview, myProfile: com.example.data.model.UserProfile, note: String) = Result.success(Unit)
+      override suspend fun respondToMipLetter(chatId: String, myProfile: com.example.data.model.UserProfile, partnerUid: String, accept: Boolean) = Result.success(Unit)
+      override suspend fun unlinkMip(chatId: String, myProfile: com.example.data.model.UserProfile) = Result.success(Unit)
+    }
+    val settingsStore = object : com.example.data.local.UserSettingsStore {
+      override val settings = settingsFlow
+    }
+
+    val vm = com.example.ui.chats.ChatDetailViewModel(
+      chatService = fakeChatService,
+      presenceService = noopPresence,
+      mipService = noopMip,
+      moodFeedbackManager = recordingFeedback,
+      preferences = settingsStore,
+      chatId = "chat_fb",
+      currentUserId = "uid_1",
+    )
+
+    val myProfile = com.example.data.model.UserProfile(uid = "uid_1", username = "me", displayName = "Me", publicKey = "pub_1")
+    val chatJob = launch { vm.chatState.collect {} }
+    val messagesJob = launch { vm.messagesState.collect {} }
+    try {
+      kotlinx.coroutines.yield()
+      org.robolectric.shadows.ShadowLooper.idleMainLooper()
+      kotlinx.coroutines.yield()
+      org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+      // Initial history sync should not trigger receive chime
+      assertEquals(0, recordingFeedback.receivedCalls.size)
+      assertEquals(0, recordingFeedback.moodCalls.size)
+
+      // Sending a text message triggers sent feedback
+      assertTrue(vm.sendMessage(thread, myProfile, "Hey there"))
+      org.robolectric.shadows.ShadowLooper.idleMainLooper()
+      assertEquals(listOf(true to true), recordingFeedback.sentCalls)
+
+      // Sending a voice note with an existing file triggers sent feedback with updated prefs
+      settingsFlow.value = com.example.data.local.MioUserSettings(hapticsEnabled = true, soundsEnabled = false)
+      val voiceFile = File(app.cacheDir, "voice_feedback_test.m4a").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+      try {
+        vm.sendVoiceNote(thread, myProfile, voiceFile)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(listOf(true to true, true to false), recordingFeedback.sentCalls)
+      } finally {
+        voiceFile.delete()
+      }
+
+      // Own outgoing echo does NOT trigger receive feedback
+      settingsFlow.value = com.example.data.local.MioUserSettings(hapticsEnabled = true, soundsEnabled = true)
+      messagesFlow.value = messagesFlow.value + com.example.data.model.ChatMessage(
+        id = "m_own_echo",
+        chatId = "chat_fb",
+        senderUid = "uid_1",
+        recipientUid = "uid_2",
+        content = com.example.data.model.MessageContent.Text("Hey there"),
+        status = com.example.data.model.MessageStatus.SENT,
+        timestampMs = 1_500L,
+      )
+      kotlinx.coroutines.yield()
+      org.robolectric.shadows.ShadowLooper.idleMainLooper()
+      assertEquals(0, recordingFeedback.receivedCalls.size)
+
+      // New incoming partner text batch triggers receive feedback once
+      messagesFlow.value = messagesFlow.value + listOf(
+        com.example.data.model.ChatMessage(
+          id = "m_partner_1",
+          chatId = "chat_fb",
+          senderUid = "uid_2",
+          recipientUid = "uid_1",
+          content = com.example.data.model.MessageContent.Text("Hi!"),
+          status = com.example.data.model.MessageStatus.DELIVERED,
+          timestampMs = 2_000L,
+        ),
+        com.example.data.model.ChatMessage(
+          id = "m_partner_2",
+          chatId = "chat_fb",
+          senderUid = "uid_2",
+          recipientUid = "uid_1",
+          content = com.example.data.model.MessageContent.Voice("", 1_200L),
+          status = com.example.data.model.MessageStatus.DELIVERED,
+          timestampMs = 2_100L,
+        ),
+      )
+      kotlinx.coroutines.yield()
+      org.robolectric.shadows.ShadowLooper.idleMainLooper()
+      assertEquals(listOf(true to true), recordingFeedback.receivedCalls)
+
+      // New incoming partner mood triggers mood feedback
+      messagesFlow.value = messagesFlow.value + com.example.data.model.ChatMessage(
+        id = "m_partner_mood",
+        chatId = "chat_fb",
+        senderUid = "uid_2",
+        recipientUid = "uid_1",
+        content = com.example.data.model.MessageContent.Mood(CatMood.HAPPY, "Happy"),
+        status = com.example.data.model.MessageStatus.DELIVERED,
+        timestampMs = 2_500L,
+      )
+      kotlinx.coroutines.yield()
+      org.robolectric.shadows.ShadowLooper.idleMainLooper()
+      assertEquals(listOf(Triple(CatMood.HAPPY, true, true)), recordingFeedback.moodCalls)
+    } finally {
+      chatJob.cancel()
+      messagesJob.cancel()
+    }
+  }
+
+  @Test
+  fun `bottom bar lens slide from Search to Calls lands on Calls even when scrub updates route`() {
+    var activeTab = com.example.ui.components.MioDiscreteTab.SEARCH
+    val currentRouteState = androidx.compose.runtime.mutableStateOf(activeTab.route)
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        androidx.compose.foundation.layout.Box(
+          modifier = androidx.compose.ui.Modifier.fillMaxSize()
+        ) {
+          com.example.ui.components.MioDiscreteBottomBar(
+            currentRoute = currentRouteState.value,
+            chatBadgeCount = 0,
+            onTabSelected = { tab ->
+              activeTab = tab
+              currentRouteState.value = tab.route
+            },
+            onScrubTabFraction = { fraction ->
+              val idx = kotlin.math.round(fraction).toInt().coerceIn(0, com.example.ui.components.MioDiscreteTab.entries.lastIndex)
+              currentRouteState.value = com.example.ui.components.MioDiscreteTab.entries[idx].route
+            },
+            modifier = androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.BottomCenter),
+          )
+        }
+      }
+    }
+    composeRule.waitForIdle()
+
+    val searchBounds = composeRule.onNodeWithTag("nav_search").getBoundsInRoot()
+    val callsBounds = composeRule.onNodeWithTag("nav_calls").getBoundsInRoot()
+    val rootNode = composeRule.onNodeWithTag("nav_search")
+    val searchCenterX = (searchBounds.left + searchBounds.right) / 2f
+    val callsCenterX = (callsBounds.left + callsBounds.right) / 2f
+    val centerY = (searchBounds.top + searchBounds.bottom) / 2f
+
+    rootNode.performTouchInput {
+      val localStart = androidx.compose.ui.geometry.Offset(width / 2f, height / 2f)
+      val deltaX = with(this) { (callsCenterX - searchCenterX).toPx() }
+      down(localStart)
+      moveBy(androidx.compose.ui.geometry.Offset(deltaX * 0.5f, 8f))
+      moveBy(androidx.compose.ui.geometry.Offset(deltaX * 0.5f, -6f))
+      up()
+    }
+    composeRule.waitForIdle()
+
+    assertEquals(com.example.ui.components.MioDiscreteTab.CALLS, activeTab)
+    assertEquals(com.example.ui.components.MioDiscreteTab.CALLS.route, currentRouteState.value)
+  }
+
+  @Test
+  fun `horizontal swipe starting on LiquidGlassSearchPill does not swipe HorizontalPager tab`() {
+    var settledPage = 1
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        val pagerState = androidx.compose.foundation.pager.rememberPagerState(
+          initialPage = 1,
+          pageCount = { 4 },
+        )
+        settledPage = pagerState.currentPage
+        androidx.compose.foundation.pager.HorizontalPager(
+          state = pagerState,
+          modifier = androidx.compose.ui.Modifier.fillMaxSize(),
+        ) { page ->
+          if (page == 1) {
+            androidx.compose.foundation.layout.Box(
+              modifier = androidx.compose.ui.Modifier
+                .fillMaxSize()
+                .padding(androidx.compose.ui.unit.Dp(20f)),
+            ) {
+              com.example.ui.components.LiquidGlassSearchPill(
+                query = "",
+                onQueryChange = {},
+                onClear = {},
+                placeholder = "Search name or @username...",
+                inputTestTag = "search_pill_swipe_test",
+              )
+            }
+          } else {
+            androidx.compose.foundation.layout.Box(modifier = androidx.compose.ui.Modifier.fillMaxSize())
+          }
+        }
+      }
+    }
+    composeRule.waitForIdle()
+
+    composeRule.onNodeWithTag("search_pill_swipe_test").performTouchInput {
+      val start = androidx.compose.ui.geometry.Offset(width * 0.2f, height * 0.5f)
+      down(start)
+      moveBy(androidx.compose.ui.geometry.Offset(220f, 0f))
+      moveBy(androidx.compose.ui.geometry.Offset(220f, 0f))
+      up()
+    }
+    composeRule.waitForIdle()
+
+    assertEquals(1, settledPage)
+  }
+
+  @Test
+  fun `bottom bar tracks pagerPosition smoothly with backdropLayer when isPagerScrolling is true`() {
+    val pagerPosState = androidx.compose.runtime.mutableFloatStateOf(1f)
+    val isPagerScrollingState = androidx.compose.runtime.mutableStateOf(false)
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        val backdropLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
+        androidx.compose.foundation.layout.Box(
+          modifier = androidx.compose.ui.Modifier.fillMaxSize()
+        ) {
+          com.example.ui.components.MioDiscreteBottomBar(
+            currentRoute = com.example.ui.components.MioDiscreteTab.SEARCH.route,
+            chatBadgeCount = 0,
+            onTabSelected = {},
+            backdropLayer = backdropLayer,
+            pagerPosition = pagerPosState.floatValue,
+            isPagerScrolling = isPagerScrollingState.value,
+            modifier = androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.BottomCenter),
+          )
+        }
+      }
+    }
+    composeRule.waitForIdle()
+
+    isPagerScrollingState.value = true
+    pagerPosState.floatValue = 1.45f
+    composeRule.waitForIdle()
+
+    pagerPosState.floatValue = 1.85f
+    composeRule.waitForIdle()
+
+    pagerPosState.floatValue = 2.0f
+    isPagerScrollingState.value = false
+    composeRule.waitForIdle()
+
+    composeRule.onNodeWithTag("nav_calls").assertIsDisplayed()
+  }
+
+  @Test
+  fun `chat detail screen shows Edit action for recent own text message and updates inline composer`() {
+    val now = System.currentTimeMillis()
+    val myProfile = com.example.data.model.UserProfile(
+      uid = "me",
+      username = "me_user",
+      displayName = "Me",
+    )
+    val chat = com.example.data.model.ChatThreadPreview(
+      chatId = "me_partner",
+      partnerUid = "partner",
+      partnerUsername = "partner_user",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pk_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Partner hello",
+      lastMessageSenderUid = "partner",
+      lastMessageStatus = com.example.data.model.MessageStatus.READ,
+      lastMessageTimeMs = now - 30_000L,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val editableMsg = com.example.data.model.ChatMessage(
+      id = "msg_recent",
+      chatId = "me_partner",
+      senderUid = "me",
+      recipientUid = "partner",
+      content = com.example.data.model.MessageContent.Text("Original typo"),
+      status = com.example.data.model.MessageStatus.SENT,
+      timestampMs = now - 60_000L,
+    )
+    val partnerMsg = com.example.data.model.ChatMessage(
+      id = "msg_partner",
+      chatId = "me_partner",
+      senderUid = "partner",
+      recipientUid = "me",
+      content = com.example.data.model.MessageContent.Text("Partner hello"),
+      status = com.example.data.model.MessageStatus.READ,
+      timestampMs = now - 30_000L,
+      editedAtMs = now - 10_000L,
+    )
+    val messagesState = androidx.compose.runtime.mutableStateOf(listOf(editableMsg, partnerMsg))
+    val editingState = androidx.compose.runtime.mutableStateOf<com.example.data.model.ChatMessage?>(null)
+    var savedEditText: String? = null
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(chat),
+          messagesState = com.example.data.model.UiState.Success(messagesState.value),
+          replyQuote = null,
+          selectedMood = null,
+          editingMessage = editingState.value,
+          bannerNotice = null,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onStartEditing = { msg -> editingState.value = msg },
+          onCancelEditing = { editingState.value = null },
+          onSaveEdit = { _, target, newText ->
+            savedEditText = newText.trim()
+            messagesState.value = messagesState.value.map {
+              if (it.id == target.id) {
+                it.copy(
+                  content = com.example.data.model.MessageContent.Text(newText.trim()),
+                  editedAtMs = System.currentTimeMillis(),
+                )
+              } else {
+                it
+              }
+            }
+            editingState.value = null
+            true
+          },
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+    composeRule.waitForIdle()
+
+    // Edited partner message displays Edited indicator in bubble
+    composeRule.onNode(
+      androidx.compose.ui.test.hasText(com.example.core.config.MioCopy.MESSAGE_EDITED_LABEL, substring = true)
+    ).assertIsDisplayed()
+
+    // Partner message action menu does NOT expose Edit and requires 0.7s hold
+    composeRule.onNodeWithTag("message_bubble_msg_partner").performTouchInput {
+      longClick(durationMillis = 750L)
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_context_menu_tray").assertIsDisplayed()
+    composeRule.onNodeWithText("Reply").assertIsDisplayed()
+    composeRule.onNodeWithTag("action_edit_message").assertDoesNotExist()
+    composeRule.onNodeWithText("Reply").performClick()
+    composeRule.waitForIdle()
+
+    // Recent own message action menu exposes Edit Message
+    composeRule.onNodeWithTag("message_bubble_msg_recent").performTouchInput {
+      longClick(durationMillis = 750L)
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("action_edit_message").assertIsDisplayed().performClick()
+    composeRule.waitForIdle()
+
+    // Edit banner appears and composer is pre-filled
+    composeRule.onNodeWithTag("edit_preview_bar").assertIsDisplayed()
+    composeRule.onNodeWithTag("message_composer_input").performTextClearance()
+    composeRule.onNodeWithTag("message_composer_input").performTextInput("Corrected text")
+    composeRule.onNodeWithTag("send_message_button").performClick()
+    composeRule.waitForIdle()
+
+    assertEquals("Corrected text", savedEditText)
+    composeRule.onNodeWithTag("edit_preview_bar").assertDoesNotExist()
+    composeRule.onNodeWithText("Corrected text").assertIsDisplayed()
+  }
+
+  @Test
+  fun chatDetailScreen_floatingLiquidGlassContextMenu_supports07sHoldMoreFeaturesAndDragHandle() {
+    val now = System.currentTimeMillis()
+    val myProfile = com.example.data.model.UserProfile(
+      id = "me",
+      uid = "me",
+      username = "me_user",
+      displayName = "Me",
+      publicKey = "pk_me",
+      ageConfirmed = true,
+    )
+    val chat = com.example.data.model.ChatThreadPreview(
+      chatId = "c_menu",
+      partnerUid = "partner",
+      partnerUsername = "partner_user",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pk_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Hold me",
+      lastMessageSenderUid = "me",
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = now,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val partnerMsg = com.example.data.model.ChatMessage(
+      id = "msg_partner_menu",
+      chatId = "c_menu",
+      senderUid = "partner",
+      recipientUid = "me",
+      content = com.example.data.model.MessageContent.Text("Partner message"),
+      status = com.example.data.model.MessageStatus.DELIVERED,
+      timestampMs = now - 60_000L,
+    )
+    val ownMsg2 = com.example.data.model.ChatMessage(
+      id = "msg_own_menu_2",
+      chatId = "c_menu",
+      senderUid = "me",
+      recipientUid = "partner",
+      content = com.example.data.model.MessageContent.Text("Second own message"),
+      status = com.example.data.model.MessageStatus.DELIVERED,
+      timestampMs = now - 45_000L,
+    )
+    val ownMsg = com.example.data.model.ChatMessage(
+      id = "msg_own_menu",
+      chatId = "c_menu",
+      senderUid = "me",
+      recipientUid = "partner",
+      content = com.example.data.model.MessageContent.Text("Liquid glass check"),
+      status = com.example.data.model.MessageStatus.DELIVERED,
+      timestampMs = now - 30_000L,
+    )
+    val deletedForMeIds = mutableListOf<String>()
+    val deletedForEveryoneIds = mutableListOf<String>()
+    var replyTriggered = false
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(chat),
+          messagesState = com.example.data.model.UiState.Success(listOf(partnerMsg, ownMsg2, ownMsg)),
+          replyQuote = null,
+          selectedMood = null,
+          editingMessage = null,
+          bannerNotice = null,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> replyTriggered = true },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { _, _ -> },
+          onDeleteForMe = { deletedForMeIds.add(it) },
+          onDeleteForEveryone = { deletedForEveryoneIds.add(it) },
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+    composeRule.waitForIdle()
+
+    // Holding less than 0.7s (e.g., 450ms) must NOT trigger the context menu
+    composeRule.onNodeWithTag("message_bubble_msg_own_menu").performTouchInput {
+      down(center)
+      advanceEventTime(450L)
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_context_menu_tray").assertDoesNotExist()
+
+    // Holding for 0.7s triggers the floating glass tray with rearranged primary actions
+    composeRule.onNodeWithTag("message_bubble_msg_own_menu").performTouchInput {
+      longClick(durationMillis = 750L)
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_context_menu_tray").assertIsDisplayed()
+    composeRule.onNodeWithTag("reaction_pick_❤️").assertDoesNotExist()
+    composeRule.onNodeWithTag("context_menu_action_reply").assertIsDisplayed()
+    composeRule.onNodeWithTag("action_edit_message").assertIsDisplayed()
+    composeRule.onNodeWithTag("context_menu_action_copy").assertIsDisplayed()
+    composeRule.onNodeWithTag("context_menu_action_delete_me").assertIsDisplayed()
+    composeRule.onNodeWithTag("context_menu_action_delete_everyone").assertIsDisplayed()
+    composeRule.onNodeWithTag("context_menu_more_features").assertIsDisplayed()
+
+    // Select & Report start behind " More "
+    composeRule.onNodeWithTag("context_menu_action_select").assertDoesNotExist()
+    composeRule.onNodeWithTag("context_menu_action_report").assertDoesNotExist()
+
+    // Dragging the "..." handle moves the floating tray
+    val beforeDragBounds = composeRule.onNodeWithTag("message_context_menu_tray").getBoundsInRoot()
+    composeRule.onNodeWithTag("context_menu_drag_handle").performTouchInput {
+      down(center)
+      advanceEventTime(40L)
+      moveBy(androidx.compose.ui.geometry.Offset(-30f, 0f))
+      advanceEventTime(40L)
+      moveBy(androidx.compose.ui.geometry.Offset(-60f, 0f))
+      advanceEventTime(40L)
+      up()
+    }
+    composeRule.waitForIdle()
+    val afterDragBounds = composeRule.onNodeWithTag("message_context_menu_tray").getBoundsInRoot()
+    assertTrue(afterDragBounds.left < beforeDragBounds.left)
+
+    // Opening " More " shows layered secondary card with Select + Report and NO Back button
+    composeRule.onNodeWithTag("context_menu_more_features").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_context_menu_more_tray").assertIsDisplayed()
+    composeRule.onNodeWithTag("context_menu_action_select").assertIsDisplayed()
+    composeRule.onNodeWithTag("context_menu_action_report").assertIsDisplayed()
+    composeRule.onNodeWithTag("context_menu_collapse_more").assertDoesNotExist()
+
+    // Tapping the peeking previous floating bar switches back to primary without triggering Reply/etc.
+    composeRule.onNodeWithTag("context_menu_switch_to_primary").performClick()
+    composeRule.waitForIdle()
+    assertTrue(!replyTriggered)
+    composeRule.onNodeWithTag("message_context_menu_more_tray").assertDoesNotExist()
+    composeRule.onNodeWithTag("message_context_menu_tray").assertIsDisplayed()
+
+    // Re-open " More " and tap outside scrim -> closes the entire floating option bar immediately
+    composeRule.onNodeWithTag("context_menu_more_features").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_context_menu_more_tray").assertIsDisplayed()
+    composeRule.onNodeWithTag("context_menu_scrim").performTouchInput {
+      down(androidx.compose.ui.geometry.Offset(10f, 10f))
+      advanceEventTime(20L)
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("message_context_menu_tray").assertDoesNotExist()
+    composeRule.onNodeWithTag("message_context_menu_more_tray").assertDoesNotExist()
+
+    // Re-open menu, open " More ", click "Select" -> enters multi-message selection mode
+    composeRule.onNodeWithTag("message_bubble_msg_own_menu").performTouchInput {
+      longClick(durationMillis = 750L)
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("context_menu_more_features").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("context_menu_action_select").performClick()
+    composeRule.waitForIdle()
+
+    composeRule.onNodeWithTag("selection_top_bar").assertIsDisplayed()
+    composeRule.onNodeWithText("1 selected").assertIsDisplayed()
+
+    // Select second own message -> still own-only, so Delete for everyone is offered
+    composeRule.onNodeWithTag("message_select_row_msg_own_menu_2").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("2 selected").assertIsDisplayed()
+    composeRule.onNodeWithTag("selection_delete_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("selection_confirm_delete_everyone").assertIsDisplayed()
+    composeRule.onNodeWithTag("selection_confirm_delete_me").assertIsDisplayed()
+    composeRule.onNodeWithTag("selection_confirm_cancel").performClick()
+    composeRule.waitForIdle()
+
+    // Also select partner's message -> mixed selection only allows Delete for me (like WhatsApp)
+    composeRule.onNodeWithTag("message_select_row_msg_partner_menu").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("3 selected").assertIsDisplayed()
+    composeRule.onNodeWithTag("selection_delete_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("selection_confirm_delete_everyone").assertDoesNotExist()
+    composeRule.onNodeWithTag("selection_confirm_delete_me").assertIsDisplayed().performClick()
+    composeRule.waitForIdle()
+
+    assertEquals(listOf("msg_partner_menu", "msg_own_menu_2", "msg_own_menu"), deletedForMeIds)
+    assertTrue(deletedForEveryoneIds.isEmpty())
+    composeRule.onNodeWithTag("selection_top_bar").assertDoesNotExist()
+  }
+
+  @Test
+  fun chatDetailScreen_doubleTapReactionPill_expandsTraySearchesAndEditsFavorites() {
+    val now = System.currentTimeMillis()
+    val myProfile = com.example.data.model.UserProfile(
+      id = "me",
+      uid = "me",
+      username = "me_user",
+      displayName = "Me",
+      publicKey = "pk_me",
+      ageConfirmed = true,
+    )
+    val chat = com.example.data.model.ChatThreadPreview(
+      chatId = "c_react",
+      partnerUid = "partner",
+      partnerUsername = "partner_user",
+      partnerDisplayName = "Partner",
+      partnerPublicKey = "pk_partner",
+      status = com.example.data.model.ChatRequestStatus.ACCEPTED,
+      initiatorUid = "me",
+      blockedByMe = false,
+      blockedByPartner = false,
+      partnerTyping = false,
+      unreadCount = 0,
+      lastMessagePreview = "Double tap me",
+      lastMessageSenderUid = "partner",
+      lastMessageStatus = com.example.data.model.MessageStatus.DELIVERED,
+      lastMessageTimeMs = now,
+      mipStatus = com.example.data.model.MipStatus.NONE,
+      mipSenderUid = "",
+      mipNoteDecrypted = "",
+      mipUpdatedTimeMs = 0L,
+    )
+    val targetMsg = com.example.data.model.ChatMessage(
+      id = "msg_react_1",
+      chatId = "c_react",
+      senderUid = "partner",
+      recipientUid = "me",
+      content = com.example.data.model.MessageContent.Text("Double tap me"),
+      status = com.example.data.model.MessageStatus.DELIVERED,
+      timestampMs = now - 20_000L,
+    )
+    var reactedEmoji: Pair<String, String>? = null
+    var savedFavorites: List<String>? = null
+
+    composeRule.setContent {
+      com.example.ui.theme.MioTheme {
+        com.example.ui.chats.ChatDetailScreen(
+          myProfile = myProfile,
+          chatState = com.example.data.model.UiState.Success(chat),
+          messagesState = com.example.data.model.UiState.Success(listOf(targetMsg)),
+          replyQuote = null,
+          selectedMood = null,
+          editingMessage = null,
+          bannerNotice = null,
+          onBack = {},
+          onTextChanged = {},
+          onSendMessage = { _, _ -> false },
+          onRetryFailedMessage = { _, _ -> },
+          onSetReplyQuote = { _, _ -> },
+          onClearReplyQuote = {},
+          onSelectMood = {},
+          onToggleReaction = { msgId, emoji -> reactedEmoji = msgId to emoji },
+          onUpdateFavoriteReactionEmojis = { savedFavorites = it },
+          onDeleteForMe = {},
+          onDeleteForEveryone = {},
+          onClearChat = {},
+          onRespondToChatInvite = {},
+          onBlockPartner = {},
+          onUnblockPartner = {},
+          onReportPartner = { _, _, _ -> },
+          onSendMipLetter = { _, _, _ -> },
+          onRespondToMip = { _, _ -> },
+          onDismissBanner = {},
+          onRetry = {},
+        )
+      }
+    }
+    composeRule.waitForIdle()
+
+    // Double-tap bubble opens the 6-emoji reaction pill with '+' action button
+    composeRule.onNodeWithTag("message_bubble_msg_react_1").performTouchInput {
+      down(center)
+      advanceEventTime(20L)
+      up()
+      advanceEventTime(60L)
+      down(center)
+      advanceEventTime(20L)
+      up()
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("reaction_pill_tray").assertIsDisplayed()
+    composeRule.onNodeWithTag("reaction_pill_emoji_0").assertIsDisplayed()
+    composeRule.onNodeWithTag("reaction_pill_emoji_5").assertIsDisplayed()
+    composeRule.onNodeWithTag("reaction_pill_action_button").assertIsDisplayed()
+    composeRule.onNodeWithTag("expanded_emoji_tray").assertDoesNotExist()
+
+    // Clicking '+' expands the floating system emoji tray with search bar & bottom categories,
+    // and transforms '+' into Pencil button
+    composeRule.onNodeWithTag("reaction_pill_action_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("expanded_emoji_tray").assertIsDisplayed()
+    composeRule.onNodeWithTag("emoji_search_input").assertIsDisplayed()
+    composeRule.onNodeWithTag("emoji_category_bar").assertIsDisplayed()
+    composeRule.onNodeWithTag("emoji_category_ANIMALS").assertIsDisplayed()
+
+    // Click Pencil button -> enters favorite edit mode, pick slot 1 ("😂"), search "fire", select "🔥"
+    composeRule.onNodeWithTag("reaction_pill_action_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("emoji_edit_hint_text").assertIsDisplayed()
+    composeRule.onNodeWithTag("reaction_pill_emoji_1").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("emoji_search_input").performTextInput("fire")
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("emoji_grid_item_🔥").assertIsDisplayed().performClick()
+    composeRule.waitForIdle()
+
+    assertEquals(listOf("❤️", "🔥", "😮", "😢", "🙏", "👍"), savedFavorites)
+    // Editing favorites did NOT accidentally react on the message
+    assertEquals(null, reactedEmoji)
+
+    // Exit edit mode by clicking Pencil again, clear search via category tap, and react directly from tray
+    composeRule.onNodeWithTag("reaction_pill_action_button").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("emoji_category_FOOD").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("emoji_search_input").performTextInput("pizza")
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("emoji_grid_item_🍕").assertIsDisplayed().performClick()
+    composeRule.waitForIdle()
+
+    assertEquals("msg_react_1" to "🍕", reactedEmoji)
+    composeRule.onNodeWithTag("reaction_pill_tray").assertDoesNotExist()
   }
 }

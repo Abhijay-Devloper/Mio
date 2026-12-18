@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
   entities = [LocalMessageEntity::class, LocalMomentEntity::class, LocalCallLogEntity::class],
-  version = 5,
+  version = 6,
   exportSchema = false,
 )
 abstract class MioDatabase : RoomDatabase() {
@@ -89,6 +89,12 @@ abstract class MioDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_5_6 = object : Migration(5, 6) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `local_messages` ADD COLUMN `editedAtMs` INTEGER NOT NULL DEFAULT 0")
+      }
+    }
+
     fun getInstance(context: Context): MioDatabase {
       return instance ?: synchronized(this) {
         instance ?: Room.databaseBuilder(
@@ -96,7 +102,7 @@ abstract class MioDatabase : RoomDatabase() {
           MioDatabase::class.java,
           "mio_local_history.db",
         )
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
           .fallbackToDestructiveMigration(dropAllTables = true)
           .build()
           .also { instance = it }

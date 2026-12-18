@@ -6,12 +6,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -22,25 +26,40 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
@@ -82,6 +101,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
@@ -113,6 +133,7 @@ import com.example.data.local.LocalMomentEntity
 import com.example.data.local.MioDatabase
 import com.example.data.local.MioPreferences
 import com.example.data.local.MioUserSettings
+import com.example.data.local.OfflineSnapshotCache
 import com.example.data.model.CallErrorNotice
 import com.example.data.model.CallStatus
 import com.example.data.model.CallType
@@ -126,6 +147,7 @@ import com.example.data.remote.FirebaseAuthRepository
 import com.example.data.remote.FirebaseChatRepository
 import com.example.data.remote.FirebaseMipRepository
 import com.example.data.remote.FirebaseMomentsRepository
+import com.example.data.remote.FirebaseNotificationsRepository
 import com.example.data.remote.FirebasePublicProfileRepository
 import com.example.data.remote.FirebaseStoriesRepository
 import com.example.data.remote.PresenceService
@@ -155,6 +177,8 @@ import com.example.ui.components.MioLoadingState
 import com.example.ui.components.MomentExpansionOverlay
 import com.example.ui.components.MomentOverlayController
 import com.example.ui.components.OpeningIntroVideo
+import com.example.ui.notifications.NotificationsScreen
+import com.example.ui.notifications.NotificationsViewModel
 import com.example.ui.profile.OtherUserProfileScreen
 import com.example.ui.profile.OtherUserProfileViewModel
 import com.example.ui.settings.CategoryPickerScreen
@@ -173,9 +197,9 @@ import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
@@ -186,6 +210,53 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import kotlin.math.roundToInt
+
+private fun isNetworkCurrentlyAvailable(cm: ConnectivityManager?): Boolean {
+  if (cm == null) return true
+  return runCatching {
+    val activeNetwork = cm.activeNetwork ?: return@runCatching false
+    val caps = cm.getNetworkCapabilities(activeNetwork) ?: return@runCatching false
+    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+  }.getOrDefault(true)
+}
+
+@Composable
+fun rememberNetworkConnectivityState(): androidx.compose.runtime.State<Boolean> {
+  val context = LocalContext.current
+  val cm = remember(context) {
+    context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+  }
+  val isConnected = remember(cm) { mutableStateOf(isNetworkCurrentlyAvailable(cm)) }
+  DisposableEffect(cm) {
+    val refresh = {
+      isConnected.value = isNetworkCurrentlyAvailable(cm)
+    }
+    refresh()
+    val callback = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        isConnected.value = true
+      }
+
+      override fun onLost(network: Network) {
+        refresh()
+      }
+
+      override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+        isConnected.value = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+          isNetworkCurrentlyAvailable(cm)
+      }
+
+      override fun onUnavailable() {
+        refresh()
+      }
+    }
+    runCatching { cm?.registerDefaultNetworkCallback(callback) }
+    onDispose {
+      runCatching { cm?.unregisterNetworkCallback(callback) }
+    }
+  }
+  return isConnected
+}
 
 object MioRoutes {
   const val ROUTE_MAIN_TABS = "main_tabs"
@@ -199,6 +270,7 @@ object MioRoutes {
   const val ROUTE_TERMS = "terms"
   const val ROUTE_EDIT_PROFILE = "edit_profile"
   const val ROUTE_CATEGORY_PICKER = "category_picker"
+  const val ROUTE_NOTIFICATIONS = "notifications"
 
   fun chatDetail(chatId: String, fromCircle: Boolean = false): String =
     "chat_detail/$chatId?fromCircle=$fromCircle"
@@ -477,6 +549,9 @@ private fun MioRootApp(
                 onClearLocalArtifacts = {
                   clearRemoteToken()
                   CallSessionHolder.disposeSession(uid)
+                  withContext(Dispatchers.IO) {
+                    OfflineSnapshotCache(context.applicationContext).clearUser(uid)
+                  }
                 },
               ) {
                 currentUser = null
@@ -522,7 +597,14 @@ private fun AuthenticatedMioSession(
   val context = LocalContext.current
   var reloadTick by remember { mutableIntStateOf(0) }
   var onboardingLegalPage by rememberSaveable { mutableStateOf<LegalDocumentType?>(null) }
-  val presenceService: PresenceService = remember(currentUserId) { RtdbPresenceRepository() }
+  val isConnectedState = rememberNetworkConnectivityState()
+  val offlineCache = remember(context) { OfflineSnapshotCache(context.applicationContext) }
+  val presenceService: PresenceService = remember(currentUserId) {
+    val appCtx = context.applicationContext
+    RtdbPresenceRepository(
+      firestoreProvider = { com.example.core.config.FirebaseAppGuard.safeFirestoreOrNull(appCtx) },
+    )
+  }
   val callManager = remember(currentUserId) {
     CallSessionHolder.getOrCreate(context.applicationContext, currentUserId)
   }
@@ -544,10 +626,22 @@ private fun AuthenticatedMioSession(
             storyCleanupHelper = StoryCleanupHelper(db),
           ),
           currentUserId = currentUserId,
+          offlineCache = offlineCache,
+          isNetworkOnline = { isConnectedState.value },
         )
       }
     },
   )
+
+  var wasOffline by remember(currentUserId) { mutableStateOf(!isConnectedState.value) }
+  LaunchedEffect(isConnectedState.value) {
+    if (!isConnectedState.value) {
+      wasOffline = true
+    } else if (wasOffline) {
+      wasOffline = false
+      profileViewModel.retryProfileLoad()
+    }
+  }
 
   val profileState by profileViewModel.profileState.collectAsStateWithLifecycle()
   val isSubmitting by profileViewModel.isSubmitting.collectAsStateWithLifecycle()
@@ -557,7 +651,10 @@ private fun AuthenticatedMioSession(
     is UiState.Loading -> MioLoadingState("Signing into Mio...")
     is UiState.Error -> MioErrorState(
       message = state.message,
-      onRetry = { reloadTick++ },
+      onRetry = {
+        profileViewModel.retryProfileLoad()
+        reloadTick++
+      },
     )
     is UiState.Success -> {
       val profile = state.data
@@ -586,6 +683,8 @@ private fun AuthenticatedMioSession(
           profileViewModel = profileViewModel,
           presenceService = presenceService,
           callManager = callManager,
+          offlineCache = offlineCache,
+          isConnectedState = isConnectedState,
           pendingChatId = pendingChatId,
           pendingOpenActiveCall = pendingOpenActiveCall,
           pendingIncomingCallAction = pendingIncomingCallAction,
@@ -596,8 +695,16 @@ private fun AuthenticatedMioSession(
           onSignOut = {
             onSignOut {
               callManager.endCall(CallStatus.ENDED)
+              val prefs = MioPreferences(context.applicationContext)
+              val deviceId = runCatching { prefs.getOrCreateDeviceId() }.getOrNull().orEmpty()
+              if (deviceId.isNotBlank()) {
+                val db = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
+                runCatching {
+                  FirebaseNotificationsRepository(db).removeSession(currentUserId, deviceId)
+                }
+              }
               val hidePresence = runCatching {
-                !MioPreferences(context.applicationContext).settings.first().showOnlineStatus
+                !prefs.settings.first().showOnlineStatus
               }.getOrDefault(false)
               presenceService.goOfflineAndClear(currentUserId, removeNode = hidePresence)
             }
@@ -615,6 +722,8 @@ private fun MioMainScaffold(
   profileViewModel: ProfileViewModel,
   presenceService: PresenceService,
   callManager: WebRtcCallManager,
+  offlineCache: OfflineSnapshotCache,
+  isConnectedState: androidx.compose.runtime.State<Boolean>,
   pendingChatId: String?,
   pendingOpenActiveCall: Boolean,
   pendingIncomingCallAction: PendingIncomingCallAction?,
@@ -637,14 +746,29 @@ private fun MioMainScaffold(
   val currentRoute = navBackStackEntry?.destination?.route
   val pagerTabs = MioDiscreteTab.entries
   val pagerState = rememberPagerState(initialPage = 0, pageCount = { pagerTabs.size })
-  val tabScrubChannel = remember { Channel<Float>(Channel.CONFLATED) }
+  val tabPagerChannel = remember { Channel<Pair<Boolean, Float>>(Channel.CONFLATED) }
 
   LaunchedEffect(pagerState) {
-    for (fraction in tabScrubChannel) {
-      val clamped = fraction.coerceIn(0f, (pagerTabs.size - 1).toFloat())
-      val basePage = clamped.roundToInt().coerceIn(0, pagerTabs.lastIndex)
-      val offset = (clamped - basePage).coerceIn(-0.5f, 0.5f)
-      pagerState.scrollToPage(page = basePage, pageOffsetFraction = offset)
+    var settleJob: Job? = null
+    for ((isSettle, value) in tabPagerChannel) {
+      settleJob?.cancel()
+      if (isSettle) {
+        val targetPage = value.roundToInt().coerceIn(0, pagerTabs.lastIndex)
+        settleJob = launch {
+          pagerState.animateScrollToPage(
+            page = targetPage,
+            animationSpec = tween(
+              durationMillis = MioMotion.standardMs,
+              easing = FastOutSlowInEasing,
+            ),
+          )
+        }
+      } else {
+        val clamped = value.coerceIn(0f, (pagerTabs.size - 1).toFloat())
+        val basePage = clamped.roundToInt().coerceIn(0, pagerTabs.lastIndex)
+        val offset = (clamped - basePage).coerceIn(-0.5f, 0.5f)
+        pagerState.scrollToPage(page = basePage, pageOffsetFraction = offset)
+      }
     }
   }
 
@@ -657,6 +781,12 @@ private fun MioMainScaffold(
 
   val preferences = remember(context) { MioPreferences(context.applicationContext) }
   val settings by preferences.settings.collectAsStateWithLifecycle(initialValue = MioUserSettings())
+  val moodFeedbackManager = remember(context) { MoodFeedbackManager(context.applicationContext) }
+  DisposableEffect(moodFeedbackManager) {
+    onDispose {
+      moodFeedbackManager.release()
+    }
+  }
   val cryptoService: CryptoService = remember(context) { EcdhAesCryptoService(context.applicationContext) }
   val keyFingerprint by produceState(initialValue = "Loading...", key1 = currentUserId) {
     value = runCatching { cryptoService.getKeyFingerprint(currentUserId) }
@@ -687,6 +817,50 @@ private fun MioMainScaffold(
   val momentsRepo = remember(currentUserId) {
     val db = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
     FirebaseMomentsRepository(db)
+  }
+  val notificationsRepo = remember(currentUserId) {
+    val db = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
+    FirebaseNotificationsRepository(db)
+  }
+  val currentDeviceIdState by produceState<String?>(initialValue = null, key1 = currentUserId) {
+    value = runCatching { preferences.getOrCreateDeviceId() }.getOrNull()
+  }
+  val resolvedDeviceId = currentDeviceIdState.orEmpty()
+  val notificationsViewModel: NotificationsViewModel? = currentDeviceIdState?.let { deviceId ->
+    viewModel(
+      key = "${currentUserId}_notifications_$deviceId",
+      factory = viewModelFactory {
+        initializer {
+          NotificationsViewModel(
+            notificationsService = notificationsRepo,
+            currentUserId = currentUserId,
+            currentDeviceId = deviceId,
+          )
+        }
+      },
+    )
+  }
+  val notificationsState = notificationsViewModel?.notificationsState?.collectAsStateWithLifecycle()?.value
+    ?: UiState.Loading
+  val unreadNotificationCount = notificationsViewModel?.unreadCount?.collectAsStateWithLifecycle()?.value ?: 0
+  val notifActionMessage = notificationsViewModel?.actionMessage?.collectAsStateWithLifecycle()?.value
+  val notifActionError = notificationsViewModel?.actionError?.collectAsStateWithLifecycle()?.value
+  val busyNotificationIds = notificationsViewModel?.busyNotificationIds?.collectAsStateWithLifecycle()?.value
+    ?: emptySet()
+  val notifNowMs = notificationsViewModel?.nowMs?.collectAsStateWithLifecycle()?.value
+    ?: System.currentTimeMillis()
+  val sessionRevoked = notificationsViewModel?.sessionRevoked?.collectAsStateWithLifecycle()?.value ?: false
+  var handledSessionRevocation by remember(currentUserId) { mutableStateOf(false) }
+  LaunchedEffect(sessionRevoked) {
+    if (sessionRevoked && !handledSessionRevocation) {
+      handledSessionRevocation = true
+      Toast.makeText(
+        context,
+        MioCopy.NOTIFICATIONS_SESSION_REVOKED_NOTICE,
+        Toast.LENGTH_LONG,
+      ).show()
+      onSignOut()
+    }
   }
   val blockedUsers by remember(chatRepo, currentUserId) {
     chatRepo.observeBlockedUsers(currentUserId)
@@ -748,12 +922,17 @@ private fun MioMainScaffold(
           preferences = prefs,
           currentUserId = currentUserId,
           storiesService = FirebaseStoriesRepository(db, StoryCleanupHelper(db)),
+          moodFeedbackManager = moodFeedbackManager,
+          offlineCache = offlineCache,
+          isNetworkOnline = { isConnectedState.value },
+          notificationsService = notificationsRepo,
         )
       }
     },
   )
 
   val chatsState by chatListViewModel.chatsState.collectAsStateWithLifecycle()
+  val chatMetaMap by chatListViewModel.chatMetaMap.collectAsStateWithLifecycle()
   val storyGroups by chatListViewModel.storyGroups.collectAsStateWithLifecycle()
   val storyViews by chatListViewModel.storyViews.collectAsStateWithLifecycle()
   val storyViewRecords by chatListViewModel.storyViewRecords.collectAsStateWithLifecycle()
@@ -777,20 +956,42 @@ private fun MioMainScaffold(
     preferences.setReadReceiptsEnabled(myProfile.readReceiptsEnabled)
   }
 
-  val allChatsForSync = (chatsState as? UiState.Success)?.data.orEmpty()
-  val activeMipPartnerForSync = allChatsForSync.firstOrNull { it.isMipActive }?.partnerDisplayName
-  val connectionsCountForSync = allChatsForSync.count {
-    it.status == ChatRequestStatus.ACCEPTED && !it.isBlockedAny
+  val isConnected = isConnectedState.value
+  val allChatsForSync = remember(chatsState) { (chatsState as? UiState.Success)?.data.orEmpty() }
+  val activeMipChatForScaffold = remember(allChatsForSync) { allChatsForSync.firstOrNull { it.isMipActive } }
+  val activeMipPartnerForSync = activeMipChatForScaffold?.partnerDisplayName
+  val connectionsCountForSync = remember(allChatsForSync) {
+    allChatsForSync.count { it.status == ChatRequestStatus.ACCEPTED && !it.isBlockedAny }
   }
-  LaunchedEffect(myProfile, connectionsCountForSync, activeMipPartnerForSync) {
-    publicProfileRepo.syncOwnPublicProfile(
-      profile = myProfile,
-      connectionsCount = connectionsCountForSync,
-      activeMipPartnerName = activeMipPartnerForSync,
-    )
+  LaunchedEffect(myProfile, connectionsCountForSync, activeMipPartnerForSync, isConnected) {
+    if (isConnected) {
+      publicProfileRepo.syncOwnPublicProfile(
+        profile = myProfile,
+        connectionsCount = connectionsCountForSync,
+        activeMipPartnerName = activeMipPartnerForSync,
+      )
+    }
+  }
+
+  var wasScaffoldOffline by remember(currentUserId) { mutableStateOf(!isConnected) }
+  LaunchedEffect(isConnected) {
+    if (!isConnected) {
+      wasScaffoldOffline = true
+    } else if (wasScaffoldOffline) {
+      wasScaffoldOffline = false
+      chatListViewModel.refreshStories(force = true)
+    }
   }
 
   var partnerAvatarUrls by remember(currentUserId) { mutableStateOf<Map<String, String>>(emptyMap()) }
+  LaunchedEffect(currentUserId) {
+    val cachedAvatars = withContext(Dispatchers.IO) {
+      offlineCache.loadAvatarUrls(currentUserId)
+    }
+    if (cachedAvatars.isNotEmpty()) {
+      partnerAvatarUrls = cachedAvatars + partnerAvatarUrls
+    }
+  }
   val blockedPartnerUids = remember(allChatsForSync) {
     allChatsForSync.filter { it.isBlockedAny }.map { it.partnerUid }.toSet()
   }
@@ -810,38 +1011,49 @@ private fun MioMainScaffold(
       .sorted()
       .take(MioConstants.CHATS_QUERY_LIMIT.toInt())
   }
+  val avatarWatchJobs = remember(currentUserId) { mutableMapOf<String, Job>() }
+  DisposableEffect(currentUserId) {
+    onDispose {
+      avatarWatchJobs.values.forEach { it.cancel() }
+      avatarWatchJobs.clear()
+    }
+  }
   LaunchedEffect(currentUserId, avatarWatchUids) {
-    if (avatarWatchUids.isEmpty()) return@LaunchedEffect
-    coroutineScope {
-      for (uid in avatarWatchUids) {
-        launch {
-          publicProfileRepo.observePublicProfile(uid)
-            .catch { /* Blocked or missing public profile falls back to empty avatar URL */ }
-            .collect { doc ->
-              val url = doc?.resolvedAvatarUrl().orEmpty()
-              if (partnerAvatarUrls[uid] != url) {
-                partnerAvatarUrls = partnerAvatarUrls + (uid to url)
+    val targetSet = avatarWatchUids.toSet()
+    val stale = avatarWatchJobs.keys.filter { it !in targetSet }
+    for (uid in stale) {
+      avatarWatchJobs.remove(uid)?.cancel()
+    }
+    for (uid in avatarWatchUids) {
+      if (avatarWatchJobs.containsKey(uid)) continue
+      avatarWatchJobs[uid] = scope.launch {
+        publicProfileRepo.observePublicProfile(uid)
+          .catch { /* Blocked or missing public profile falls back to cached/empty avatar URL */ }
+          .collect { doc ->
+            val url = doc?.resolvedAvatarUrl().orEmpty()
+            if (url.isNotBlank() && partnerAvatarUrls[uid] != url) {
+              val updated = partnerAvatarUrls + (uid to url)
+              partnerAvatarUrls = updated
+              withContext(Dispatchers.IO) {
+                offlineCache.saveAvatarUrls(currentUserId, updated)
               }
             }
-        }
+          }
       }
     }
   }
 
-  val navigateToUserProfile: (String, String, String) -> Unit = { targetUid, username, displayName ->
-    if (targetUid == currentUserId) {
-      if (currentRoute != MioRoutes.ROUTE_MAIN_TABS) {
-        navController.popBackStack(MioRoutes.ROUTE_MAIN_TABS, inclusive = false)
-      }
-      scope.launch {
-        pagerState.animateScrollToPage(
-          page = MioDiscreteTab.PROFILE.ordinal,
-          animationSpec = tween(durationMillis = MioMotion.standardMs, easing = FastOutSlowInEasing),
-        )
-      }
-    } else if (MioConstants.SAFE_ID_REGEX.matches(targetUid)) {
-      navController.navigate(MioRoutes.otherProfile(targetUid, username, displayName)) {
-        launchSingleTop = true
+  val navigateToUserProfile: (String, String, String) -> Unit = remember(currentUserId, navController, scope, pagerState) {
+    { targetUid, username, displayName ->
+      if (targetUid == currentUserId) {
+        if (navController.currentDestination?.route != MioRoutes.ROUTE_MAIN_TABS) {
+          navController.popBackStack(MioRoutes.ROUTE_MAIN_TABS, inclusive = false)
+        }
+        tabPagerChannel.trySend(true to MioDiscreteTab.PROFILE.ordinal.toFloat())
+      } else if (MioConstants.SAFE_ID_REGEX.matches(targetUid)) {
+        navController.navigate(MioRoutes.otherProfile(targetUid, username, displayName)) {
+          launchSingleTop = true
+        }
       }
     }
   }
@@ -1000,7 +1212,8 @@ private fun MioMainScaffold(
     }
   }
 
-  LaunchedEffect(currentUserId, settings.pendingFcmToken, myProfile.fcmToken) {
+  LaunchedEffect(currentUserId, settings.pendingFcmToken, myProfile.fcmToken, isConnected) {
+    if (!isConnected) return@LaunchedEffect
     val pending = settings.pendingFcmToken
     if (pending.isNotBlank() && pending != myProfile.fcmToken) {
       profileViewModel.syncFcmToken(pending)
@@ -1060,7 +1273,8 @@ private fun MioMainScaffold(
     }
   }.collectAsStateWithLifecycle(initialValue = null)
 
-  LaunchedEffect(currentUserId, persistedPresenceSettings) {
+  LaunchedEffect(currentUserId, persistedPresenceSettings, isConnected) {
+    if (!isConnected) return@LaunchedEffect
     val (activeNow, lastActive) = persistedPresenceSettings ?: return@LaunchedEffect
     presenceService.bindPresence(
       myUid = currentUserId,
@@ -1216,7 +1430,7 @@ private fun MioMainScaffold(
           },
           isPagerScrolling = isOnMainTabs && pagerState.isScrollInProgress,
           onScrubTabFraction = if (isOnMainTabs) {
-            { fraction -> tabScrubChannel.trySend(fraction) }
+            { fraction -> tabPagerChannel.trySend(false to fraction) }
           } else {
             null
           },
@@ -1224,20 +1438,30 @@ private fun MioMainScaffold(
             if (currentRoute != MioRoutes.ROUTE_MAIN_TABS) {
               navController.popBackStack(MioRoutes.ROUTE_MAIN_TABS, inclusive = false)
             }
-            scope.launch {
-              pagerState.animateScrollToPage(
-                page = tab.ordinal,
-                animationSpec = tween(
-                  durationMillis = MioMotion.standardMs,
-                  easing = FastOutSlowInEasing,
-                ),
-              )
-            }
+            tabPagerChannel.trySend(true to tab.ordinal.toFloat())
           },
         )
       }
     },
   ) { innerPadding ->
+    var profileUploadError by rememberSaveable { mutableStateOf<String?>(null) }
+    val onOpenChatFromList = remember(context, navController, chatListViewModel) {
+      { chatId: String, fromCircle: Boolean ->
+        chatListViewModel.clearManualUnreadOnOpen(chatId)
+        MioNotificationHelper.cancelMessageNotification(context, chatId)
+        navController.navigate(MioRoutes.chatDetail(chatId, fromCircle)) {
+          launchSingleTop = true
+        }
+      }
+    }
+    val onOpenChatFromTab = remember(context, navController) {
+      { chatId: String ->
+        MioNotificationHelper.cancelMessageNotification(context, chatId)
+        navController.navigate(MioRoutes.chatDetail(chatId)) {
+          launchSingleTop = true
+        }
+      }
+    }
     Box(
       modifier = Modifier
         .fillMaxSize()
@@ -1245,7 +1469,7 @@ private fun MioMainScaffold(
           backdropOriginInRoot = coords.positionInRoot()
         }
         .drawWithContent {
-          if (size.width >= 1f && size.height >= 1f) {
+          if (showChrome && size.width >= 1f && size.height >= 1f) {
             screenBackdropLayer.record {
               this@drawWithContent.drawContent()
             }
@@ -1259,7 +1483,7 @@ private fun MioMainScaffold(
           }
         },
     ) {
-    NavHost(
+      NavHost(
       navController = navController,
       startDestination = MioRoutes.ROUTE_MAIN_TABS,
       modifier = Modifier.fillMaxSize(),
@@ -1290,16 +1514,12 @@ private fun MioMainScaffold(
     ) {
       composable(MioRoutes.ROUTE_MAIN_TABS) {
         BackHandler(enabled = pagerState.currentPage != 0) {
-          scope.launch {
-            pagerState.animateScrollToPage(
-              page = 0,
-              animationSpec = tween(durationMillis = MioMotion.standardMs, easing = FastOutSlowInEasing),
-            )
-          }
+          tabPagerChannel.trySend(true to 0f)
         }
         HorizontalPager(
           state = pagerState,
-          beyondViewportPageCount = 1,
+          beyondViewportPageCount = 3,
+          key = { pagerTabs[it].route },
           modifier = Modifier.fillMaxSize(),
         ) { page ->
           when (pagerTabs[page]) {
@@ -1325,12 +1545,27 @@ private fun MioMainScaffold(
           actionMessage = actionMessage,
           chatWallpaperPath = settings.chatWallpaperPath,
           contentPadding = innerPadding,
+          unreadNotificationCount = unreadNotificationCount,
+          chatMetaMap = chatMetaMap,
+          onTogglePinChat = { chatId -> chatListViewModel.togglePinChat(chatId) },
+          onToggleManualUnread = { chatId, currentlyUnread ->
+            chatListViewModel.toggleManualUnread(chatId, currentlyUnread)
+          },
+          onMuteMessages = { chatId, duration -> chatListViewModel.muteChatMessages(chatId, duration) },
+          onUnmuteMessages = { chatId -> chatListViewModel.unmuteChatMessages(chatId) },
+          onMuteCalls = { chatId, duration -> chatListViewModel.muteChatCalls(chatId, duration) },
+          onUnmuteCalls = { chatId -> chatListViewModel.unmuteChatCalls(chatId) },
+          onSetReminder = { chatId, preset -> chatListViewModel.setChatReminder(chatId, preset) },
+          onClearReminder = { chatId -> chatListViewModel.clearChatReminder(chatId) },
+          onShortcutFeedback = { msg -> chatListViewModel.showActionMessage(msg) },
+          onOpenNotifications = {
+            navController.navigate(MioRoutes.ROUTE_NOTIFICATIONS) {
+              launchSingleTop = true
+            }
+          },
           initialOpenConnectDialog = openConnectDialogState,
           onConnectDialogDismissed = { openConnectDialogState = false },
-          onOpenChat = { chatId, fromCircle ->
-            MioNotificationHelper.cancelMessageNotification(context, chatId)
-            navController.navigate(MioRoutes.chatDetail(chatId, fromCircle))
-          },
+          onOpenChat = onOpenChatFromList,
           onOpenUserProfile = navigateToUserProfile,
           onDeleteChatHistory = { chat ->
             MioNotificationHelper.cancelMessageNotification(context, chat.chatId)
@@ -1356,7 +1591,7 @@ private fun MioMainScaffold(
             )
           },
           onInvalidStoryFormat = { msg -> chatListViewModel.showStoryToast(msg) },
-          onToggleStoryLike = { story -> chatListViewModel.toggleStoryLike(story) },
+          onToggleStoryLike = { story -> chatListViewModel.toggleStoryLike(story, myProfile) },
           onDeleteStory = { story -> chatListViewModel.deleteStory(story) },
           onSendStoryReply = { story, replyText ->
             chatListViewModel.replyToStory(story, myProfile, replyText)
@@ -1372,7 +1607,6 @@ private fun MioMainScaffold(
             }
 
             MioDiscreteTab.SEARCH -> {
-        val existingChats = (chatsState as? UiState.Success)?.data ?: emptyList()
         SearchScreen(
           myProfile = myProfile,
           searchResult = searchResult,
@@ -1386,9 +1620,9 @@ private fun MioMainScaffold(
               navController.navigate(MioRoutes.chatDetail(chatId))
             }
           },
-          onOpenChat = { chatId -> navController.navigate(MioRoutes.chatDetail(chatId)) },
+          onOpenChat = onOpenChatFromTab,
           onOpenUserProfile = navigateToUserProfile,
-          existingChats = existingChats,
+          existingChats = allChatsForSync,
           partnerAvatarUrls = partnerAvatarUrls,
         )
             }
@@ -1403,10 +1637,7 @@ private fun MioMainScaffold(
           onStartCall = { chat, isVideo ->
             launchCallWithPermissions(chat, isVideo = isVideo)
           },
-          onOpenChat = { chatId ->
-            MioNotificationHelper.cancelMessageNotification(context, chatId)
-            navController.navigate(MioRoutes.chatDetail(chatId))
-          },
+          onOpenChat = onOpenChatFromTab,
           onOpenUserProfile = navigateToUserProfile,
           onDeleteCallLogIds = { ids ->
             scope.launch(Dispatchers.IO) {
@@ -1424,19 +1655,13 @@ private fun MioMainScaffold(
             }
 
             MioDiscreteTab.PROFILE -> {
-        val allChats = (chatsState as? UiState.Success)?.data.orEmpty()
-        val activeMipChat = allChats.firstOrNull { it.isMipActive }
-        val connectionsCount = allChats.count {
-          it.status == ChatRequestStatus.ACCEPTED && !it.isBlockedAny
-        }
-        var profileUploadError by rememberSaveable { mutableStateOf<String?>(null) }
         SettingsScreen(
           profile = myProfile,
           keyFingerprint = keyFingerprint,
           settings = settings,
           blockedUsers = blockedUsers,
-          activeMipPartnerName = activeMipChat?.partnerDisplayName,
-          connectionsCount = connectionsCount,
+          activeMipPartnerName = activeMipPartnerForSync,
+          connectionsCount = connectionsCountForSync,
           moments = ownMoments,
           isSubmitting = profileSubmitting,
           actionError = profileUploadError ?: profileError,
@@ -1516,11 +1741,12 @@ private fun MioMainScaffold(
             scope.launch { chatRepo.unblockUserRecord(currentUserId, blockedUid) }
           },
           onUnlinkMip = {
-            if (activeMipChat != null) {
+            val activeMip = activeMipChatForScaffold
+            if (activeMip != null) {
               scope.launch {
                 val db = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
                 val mipRepo = FirebaseMipRepository(db, cryptoService)
-                mipRepo.unlinkMip(activeMipChat.chatId, myProfile)
+                mipRepo.unlinkMip(activeMip.chatId, myProfile)
               }
             }
           },
@@ -1655,6 +1881,7 @@ private fun MioMainScaffold(
               scope.launch(Dispatchers.IO) {
                 localMomentDao.deleteAllForUser(currentUserId)
                 localCallLogDao.deleteAllForUser(currentUserId)
+                offlineCache.clearUser(currentUserId)
                 runCatching { File(context.filesDir, "moments/$currentUserId").deleteRecursively() }
               }
               onSignOut()
@@ -1727,10 +1954,11 @@ private fun MioMainScaffold(
                     ),
                     presenceService = presenceService,
                     mipService = FirebaseMipRepository(db, crypto),
-                    moodFeedbackManager = MoodFeedbackManager(app),
+                    moodFeedbackManager = moodFeedbackManager,
                     preferences = prefs,
                     chatId = chatId,
                     currentUserId = currentUserId,
+                    offlineCache = offlineCache,
                   )
                 }
               },
@@ -1740,8 +1968,10 @@ private fun MioMainScaffold(
             val messagesState by detailViewModel.messagesState.collectAsStateWithLifecycle()
             val replyQuote by detailViewModel.replyQuote.collectAsStateWithLifecycle()
             val selectedMood by detailViewModel.selectedMood.collectAsStateWithLifecycle()
+            val editingMessage by detailViewModel.editingMessage.collectAsStateWithLifecycle()
             val bannerNotice by detailViewModel.bannerNotice.collectAsStateWithLifecycle()
             val readReceiptsEnabled by detailViewModel.readReceiptsEnabled.collectAsStateWithLifecycle()
+            val favoriteReactionEmojis by detailViewModel.favoriteReactionEmojis.collectAsStateWithLifecycle()
 
             val resolvedChatPartnerUid = (chatState as? UiState.Success)?.data?.partnerUid
               ?: allChatsForSync.firstOrNull { it.chatId == chatId }?.partnerUid
@@ -1762,8 +1992,10 @@ private fun MioMainScaffold(
               messagesState = messagesState,
               replyQuote = replyQuote,
               selectedMood = selectedMood,
+              editingMessage = editingMessage,
               bannerNotice = bannerNotice,
               readReceiptsEnabled = readReceiptsEnabled,
+              favoriteReactionEmojis = favoriteReactionEmojis,
               useWallpaperMode = fromCircle,
               chatWallpaperPath = settings.chatWallpaperPath,
               partnerAvatarUrl = resolvedDetailAvatar,
@@ -1779,8 +2011,16 @@ private fun MioMainScaffold(
                 detailViewModel.setReplyQuote(msg, myProfile.displayName, partnerName)
               },
               onClearReplyQuote = { detailViewModel.clearReplyQuote() },
+              onStartEditing = { msg -> detailViewModel.startEditingMessage(msg) },
+              onCancelEditing = { detailViewModel.cancelEditingMessage() },
+              onSaveEdit = { chat, targetMsg, newText ->
+                detailViewModel.saveEditedMessage(chat, targetMsg, newText)
+              },
               onSelectMood = { mood -> detailViewModel.selectMood(mood) },
               onToggleReaction = { msgId, emoji -> detailViewModel.toggleReaction(msgId, emoji) },
+              onUpdateFavoriteReactionEmojis = { emojis ->
+                detailViewModel.updateFavoriteReactionEmojis(emojis)
+              },
               onDeleteForMe = { msgId -> detailViewModel.deleteForMe(msgId) },
               onDeleteForEveryone = { msgId -> detailViewModel.deleteForEveryone(msgId) },
               onClearChat = { chat ->
@@ -1947,9 +2187,84 @@ private fun MioMainScaffold(
               onClearError = { profileViewModel.clearError() },
             )
           }
+
+          composable(MioRoutes.ROUTE_NOTIFICATIONS) {
+            NotificationsScreen(
+              notificationsState = notificationsState,
+              currentDeviceId = resolvedDeviceId,
+              nowMs = notifNowMs,
+              busyNotificationIds = busyNotificationIds,
+              actionMessage = notifActionMessage,
+              actionError = notifActionError,
+              onBack = { navController.popBackStack() },
+              onMarkSocialRead = { notificationsViewModel?.markSocialAsRead() },
+              onLoginAlertOkay = { item, onDone ->
+                notificationsViewModel?.respondOkayToLoginAlert(item, onDone)
+              },
+              onLoginAlertLogoutDevice = { item, onDone ->
+                notificationsViewModel?.logoutOtherDevice(item, onDone)
+              },
+              onOpenStoryLike = { item ->
+                if (storyGroups.any { it.ownerUid == myProfile.uid }) {
+                  navController.popBackStack()
+                  viewingStoryOwnerUid = myProfile.uid
+                } else if (item.actorUid.isNotBlank()) {
+                  navigateToUserProfile(item.actorUid, item.actorUsername, item.actorDisplayName)
+                }
+              },
+              onOpenStoryComment = { item ->
+                if (item.chatId.isNotBlank() && MioConstants.SAFE_ID_REGEX.matches(item.chatId)) {
+                  navController.navigate(MioRoutes.chatDetail(item.chatId)) {
+                    launchSingleTop = true
+                  }
+                } else if (item.actorUid.isNotBlank()) {
+                  navigateToUserProfile(item.actorUid, item.actorUsername, item.actorDisplayName)
+                }
+              },
+              onRetry = { notificationsViewModel?.retry() },
+              onDismissFeedback = { notificationsViewModel?.clearFeedback() },
+            )
+          }
+        }
+
+        androidx.compose.animation.AnimatedVisibility(
+          visible = !isConnected,
+          enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it },
+          exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { -it },
+          modifier = Modifier
+            .align(Alignment.TopCenter)
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .zIndex(20f),
+        ) {
+          Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MioColors.CardSurface.copy(alpha = 0.94f),
+            border = BorderStroke(1.dp, MioColors.DangerEmber.copy(alpha = 0.55f)),
+            shadowElevation = 6.dp,
+            modifier = Modifier.testTag("offline_status_banner"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Default.CloudOff,
+                contentDescription = "Offline",
+                tint = MioColors.DangerEmber,
+                modifier = Modifier.size(15.dp),
+              )
+              Text(
+                text = "Offline · Showing saved chats",
+                style = MaterialTheme.typography.labelMedium,
+                color = MioColors.PrimaryText,
+              )
+            }
+          }
         }
       }
-      }
+    }
     }
 
   val currentIncomingInvite = incomingInvite
@@ -2055,7 +2370,7 @@ private fun MioMainScaffold(
         chatListViewModel.clearStoryViewerNotice()
         viewingStoryOwnerUid = null
       },
-      onToggleLike = { story -> chatListViewModel.toggleStoryLike(story) },
+      onToggleLike = { story -> chatListViewModel.toggleStoryLike(story, myProfile) },
       onDeleteStory = { story -> chatListViewModel.deleteStory(story) },
       onSendReply = { story, replyText ->
         chatListViewModel.replyToStory(story, myProfile, replyText)

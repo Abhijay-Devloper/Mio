@@ -78,6 +78,39 @@ object MioColors {
   val GlassTirCyan = Color(0x9938BDF8)
   val GlassTirWarm = Color(0x99FF8C42)
 
+  // Floating Message Context Menu Ultra-Clear Liquid Glass Tokens
+  val ContextMenuScrim = Color(0x1F000000)
+  val ContextMenuGlassTop = Color(0x261A1A22)
+  val ContextMenuGlassBottom = Color(0x400E0E14)
+  val ContextMenuGlassFallback = Color(0xCC141418)
+  val ContextMenuTextPrimary = Color(0xFFF7F7FA)
+  val ContextMenuTextDestructive = Color(0xFFFF6B4A)
+  val ContextMenuChevronMuted = Color(0xFFD6D6DE)
+  val ContextMenuTextShadow = Color(0xA6000000)
+  val ContextMenuInnerDivider = Color(0x24FFFFFF)
+  val ContextMenuGroupDivider = Color(0x3DFFFFFF)
+  val ContextMenuSecondaryCardFill = Color(0x380E0E14)
+  val ContextMenuSecondaryGlassTop = Color(0x2E1A1A22)
+  val ContextMenuSecondaryGlassBottom = Color(0x4A0E0E14)
+  val ContextMenuRimTop = Color(0x78FFFFFF)
+  val ContextMenuRimMid = Color(0x38FFFFFF)
+  val ContextMenuRimBottom = Color(0x36FFFFFF)
+  val ContextMenuRimHighlightCorner = Color(0x9EFFFFFF)
+  val DurationPillFillTop = Color(0x2EFFFFFF)
+  val DurationPillFillBottom = Color(0x14FFFFFF)
+  val DurationPillFillPressed = Color(0x42FFFFFF)
+  val DurationPillRimTop = Color(0x75FFFFFF)
+  val DurationPillRimBottom = Color(0x36FFFFFF)
+  val ContextMenuDragDots = Color(0xD9FFFFFF)
+  val ContextMenuDragDotsActive = Color(0xFFFFFFFF)
+  val SelectionRowHighlight = Color(0x24FE8492)
+  val ReactionPillButtonFill = Color(0x2EFFFFFF)
+  val ReactionActiveSlotBg = Color(0x36FFFFFF)
+  val ReactionEditSlotBg = Color(0x2BFFFFFF)
+  val ReactionEditSlotBorder = Color(0x9EFFFFFF)
+  val ReactionSearchFieldFill = Color(0x4D000000)
+  val ReactionCategoryInactive = Color(0x9EFFFFFF)
+
   // Chat Header Call Action Icon Tints
   val CallIconGreen = Color(0xFF2DC653)
   val CallMissedRed = Color(0xFFEF5350)
@@ -99,6 +132,9 @@ object MioColors {
   val VoicePreviewPillBorder = Color(0x55FE8492)
   val VoiceCancelHighlightFill = Color(0x33FF6B35)
   val VoiceConfirmFill = RoseAccent
+
+  // Notifications badge & alert tokens
+  val NotificationRed = Color(0xFFFF3B30)
 }
 
 

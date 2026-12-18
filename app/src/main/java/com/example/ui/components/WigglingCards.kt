@@ -468,7 +468,7 @@ private fun WigglingImageCardItem(
             )
           } else if (!card.avatarUrl.isNullOrBlank()) {
             AsyncImage(
-              model = card.avatarUrl,
+              model = rememberCachedAvatarRequest(url = card.avatarUrl.orEmpty(), sizeDp = 32.dp),
               contentDescription = null,
               contentScale = ContentScale.Crop,
               modifier = Modifier.size(32.dp).clip(CircleShape),
@@ -552,7 +552,7 @@ private fun WigglingImageCardItem(
           )
         } else if (!card.imageUrl.isNullOrBlank()) {
           AsyncImage(
-            model = card.imageUrl,
+            model = rememberCachedMediaRequest(url = card.imageUrl.orEmpty(), maxEdgePx = 1440),
             contentDescription = card.contentDescription,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
@@ -746,7 +746,7 @@ internal fun FrostedMomentCardContainer(
         )
       } else if (!card.imageUrl.isNullOrBlank()) {
         AsyncImage(
-          model = card.imageUrl,
+          model = rememberCachedMediaRequest(url = card.imageUrl.orEmpty(), maxEdgePx = 360),
           contentDescription = null,
           contentScale = ContentScale.Crop,
           modifier =

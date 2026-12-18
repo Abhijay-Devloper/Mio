@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -56,6 +57,7 @@ class ChatDetailViewModel(
   private val preferences: UserSettingsStore,
   private val chatId: String,
   private val currentUserId: String,
+  private val offlineCache: com.example.data.local.OfflineSnapshotCache? = null,
 ) : ViewModel() {
 
   private var typingJob: Job? = null
@@ -66,7 +68,7 @@ class ChatDetailViewModel(
   private var lastSentMood: CatMood? = null
   private val lastMarkedReadIds = mutableSetOf<String>()
   private var lastMarkedUnreadCount: Int = -1
-  private val seenMoodIds = mutableSetOf<String>()
+  private val seenMessageIds = mutableSetOf<String>()
   private var initialMessagesSynced = false
 
   private data class OutgoingReceiptSyncKey(
@@ -79,7 +81,28 @@ class ChatDetailViewModel(
     val partnerRepliedAtMs: Long,
   )
 
-  private val baseChatFlow: Flow<ChatThreadPreview?> = chatService.observeChat(chatId, currentUserId)
+  @Volatile
+  private var lastKnownChat: ChatThreadPreview? = null
+
+  private val baseChatFlow: Flow<ChatThreadPreview?> = flow {
+    if (offlineCache != null) {
+      val cached = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        offlineCache.loadChat(currentUserId, chatId)
+      }
+      if (cached != null) {
+        lastKnownChat = cached
+        emit(cached)
+      }
+    }
+    emitAll(
+      chatService.observeChat(chatId, currentUserId).map { live ->
+        if (live != null) {
+          lastKnownChat = live
+        }
+        live
+      }
+    )
+  }
 
   init {
     viewModelScope.launch {
@@ -183,6 +206,15 @@ class ChatDetailViewModel(
       initialValue = true,
     )
 
+  val favoriteReactionEmojis: StateFlow<List<String>> = preferences.settings
+    .map { it.favoriteReactionEmojis }
+    .distinctUntilChanged()
+    .stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000L),
+      initialValue = MioConstants.DEFAULT_REACTION_PILL_EMOJIS,
+    )
+
   val chatState: StateFlow<UiState<ChatThreadPreview?>> = combine(
     baseChatFlow,
     rtdbOverlayFlow,
@@ -210,7 +242,12 @@ class ChatDetailViewModel(
   }
     .catch { error ->
       val root = unwrapFirestoreError(error) ?: throw error
-      emit(UiState.Error(toHumanMessage(root, "Unable to open conversation.")))
+      val fallback = lastKnownChat
+      if (fallback != null) {
+        emit(UiState.Success(fallback))
+      } else {
+        emit(UiState.Error(toHumanMessage(root, "Unable to open conversation.")))
+      }
     }
     .stateIn(
       scope = viewModelScope,
@@ -259,11 +296,52 @@ class ChatDetailViewModel(
   private val _selectedMood = MutableStateFlow<CatMood?>(null)
   val selectedMood: StateFlow<CatMood?> = _selectedMood.asStateFlow()
 
+  private val _editingMessage = MutableStateFlow<ChatMessage?>(null)
+  val editingMessage: StateFlow<ChatMessage?> = _editingMessage.asStateFlow()
+
   private val _bannerNotice = MutableStateFlow<String?>(null)
   val bannerNotice: StateFlow<String?> = _bannerNotice.asStateFlow()
 
   fun clearBannerNotice() {
     _bannerNotice.value = null
+  }
+
+  fun startEditingMessage(message: ChatMessage) {
+    if (!canEditMessage(message)) return
+    _replyQuote.value = null
+    _selectedMood.value = null
+    _editingMessage.value = message
+    moodFeedbackManager?.playLightTick()
+  }
+
+  fun cancelEditingMessage() {
+    _editingMessage.value = null
+  }
+
+  fun canEditMessage(message: ChatMessage, nowMs: Long = System.currentTimeMillis()): Boolean {
+    return message.senderUid == currentUserId &&
+      message.content is MessageContent.Text &&
+      !message.deletedForEveryone &&
+      message.status != MessageStatus.FAILED &&
+      message.status != MessageStatus.SENDING &&
+      (nowMs - message.timestampMs) <= MioConstants.MESSAGE_EDIT_WINDOW_MS
+  }
+
+  fun saveEditedMessage(chat: ChatThreadPreview, targetMessage: ChatMessage, rawText: String): Boolean {
+    val trimmed = rawText.trim()
+    if (trimmed.isEmpty()) return false
+    _editingMessage.value = null
+    val existingText = (targetMessage.content as? MessageContent.Text)?.body
+    if (existingText == trimmed) {
+      return true
+    }
+    viewModelScope.launch {
+      chatService.editMessage(chat.chatId, targetMessage.id, currentUserId, trimmed)
+        .onFailure { err ->
+          _bannerNotice.value = toHumanMessage(err, "Message could not be edited.")
+        }
+    }
+    return true
   }
 
   fun setReplyQuote(message: ChatMessage, myDisplayName: String, partnerDisplayName: String) {
@@ -273,6 +351,7 @@ class ChatDetailViewModel(
       is MessageContent.Mood -> if (c.caption.isNotBlank()) "${c.mood.label} cat · ${c.caption}" else "${c.mood.label} mood cat"
       is MessageContent.Voice -> "${MioCopy.VOICE_NOTE_LABEL} (${formatVoiceDuration(c.durationMs)})"
     }
+    _editingMessage.value = null
     _replyQuote.value = ReplyQuote(
       messageId = message.id,
       senderName = senderName,
@@ -286,6 +365,9 @@ class ChatDetailViewModel(
   }
 
   fun selectMood(mood: CatMood?) {
+    if (mood != null) {
+      _editingMessage.value = null
+    }
     _selectedMood.value = mood
     if (mood != null) {
       moodFeedbackManager?.playLightTick()
@@ -363,6 +445,7 @@ class ChatDetailViewModel(
     val wasTyping = isTypingSent
     isTypingSent = false
 
+    triggerSentFeedback()
     viewModelScope.launch {
       if (wasTyping) {
         launch {
@@ -399,6 +482,7 @@ class ChatDetailViewModel(
     val wasTyping = isTypingSent
     isTypingSent = false
 
+    triggerSentFeedback()
     viewModelScope.launch {
       if (wasTyping) {
         launch {
@@ -425,11 +509,24 @@ class ChatDetailViewModel(
   }
 
   fun retryFailedMessage(chat: ChatThreadPreview, myProfile: UserProfile, messageId: String) {
+    triggerSentFeedback()
     viewModelScope.launch {
       chatService.retryFailedMessage(chat, myProfile, messageId)
         .onFailure { err ->
           _bannerNotice.value = toHumanMessage(err, "Retry failed. Check your connection.")
         }
+    }
+  }
+
+  private fun triggerSentFeedback() {
+    val manager = moodFeedbackManager ?: return
+    viewModelScope.launch {
+      val prefs = runCatching { preferences.settings.first() }
+        .getOrDefault(com.example.data.local.MioUserSettings())
+      manager.playMessageSentFeedback(
+        hapticsEnabled = prefs.hapticsEnabled,
+        soundsEnabled = prefs.soundsEnabled,
+      )
     }
   }
 
@@ -440,6 +537,12 @@ class ChatDetailViewModel(
         .onFailure { err ->
           _bannerNotice.value = toHumanMessage(err, "Could not update reaction.")
         }
+    }
+  }
+
+  fun updateFavoriteReactionEmojis(emojis: List<String>) {
+    viewModelScope.launch {
+      preferences.setFavoriteReactionEmojis(emojis)
     }
   }
 
@@ -464,8 +567,9 @@ class ChatDetailViewModel(
   fun clearChatHistory(chat: ChatThreadPreview) {
     lastMarkedReadIds.clear()
     lastMarkedUnreadCount = -1
-    seenMoodIds.clear()
+    seenMessageIds.clear()
     _replyQuote.value = null
+    _editingMessage.value = null
     viewModelScope.launch {
       val watermark = maxOf(chat.lastMessageTimeMs, 1L)
       preferences.advanceChatClearedAt(currentUserId, chat.chatId, watermark)
@@ -559,21 +663,36 @@ class ChatDetailViewModel(
       )
     }
 
-    // 2. Trigger mood cat haptic + sound for newly arriving partner mood messages
+    // 2. Trigger subtle iOS-style feedback or mood cat haptic + sound for newly arriving partner messages
     if (!initialMessagesSynced) {
-      messages.forEach { seenMoodIds.add(it.id) }
+      messages.forEach { seenMessageIds.add(it.id) }
       initialMessagesSynced = true
       return
     }
+    var playedStandardReceiveForBatch = false
     for (msg in messages) {
-      if (msg.id !in seenMoodIds) {
-        seenMoodIds.add(msg.id)
-        if (msg.senderUid != currentUserId && !msg.deletedForEveryone && msg.content is MessageContent.Mood) {
-          moodFeedbackManager?.triggerMoodFeedback(
-            mood = msg.content.mood,
-            hapticsEnabled = prefs.hapticsEnabled,
-            soundsEnabled = prefs.soundsEnabled,
-          )
+      if (msg.id !in seenMessageIds) {
+        seenMessageIds.add(msg.id)
+        if (msg.senderUid != currentUserId && !msg.deletedForEveryone) {
+          when (val content = msg.content) {
+            is MessageContent.Mood -> {
+              moodFeedbackManager?.triggerMoodFeedback(
+                mood = content.mood,
+                hapticsEnabled = prefs.hapticsEnabled,
+                soundsEnabled = prefs.soundsEnabled,
+              )
+            }
+            is MessageContent.Text,
+            is MessageContent.Voice -> {
+              if (!playedStandardReceiveForBatch) {
+                playedStandardReceiveForBatch = true
+                moodFeedbackManager?.playMessageReceivedFeedback(
+                  hapticsEnabled = prefs.hapticsEnabled,
+                  soundsEnabled = prefs.soundsEnabled,
+                )
+              }
+            }
+          }
         }
       }
     }

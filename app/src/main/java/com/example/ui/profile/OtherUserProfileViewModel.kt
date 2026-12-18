@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -141,7 +142,18 @@ class OtherUserProfileViewModel(
   }
 
   private val presenceFlow = if (targetUid.isNotBlank() && MioConstants.SAFE_ID_REGEX.matches(targetUid)) {
-    presenceService.observeUserStatus(targetUid)
+    if (targetUid == myProfile.uid) {
+      presenceService.observeUserStatus(targetUid)
+    } else {
+      chatFlow
+        .map { chat ->
+          chat != null && chat.status == ChatRequestStatus.ACCEPTED && !chat.isBlockedAny
+        }
+        .distinctUntilChanged()
+        .flatMapLatest { isFriend ->
+          if (isFriend) presenceService.observeUserStatus(targetUid) else flowOf(null)
+        }
+    }
       .catch { emit(null) }
       .stateIn(
         scope = viewModelScope,

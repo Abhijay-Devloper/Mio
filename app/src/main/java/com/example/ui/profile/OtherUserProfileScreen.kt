@@ -99,6 +99,12 @@ fun OtherUserProfileScreen(
   var showFriendOptionsDialog by rememberSaveable { mutableStateOf(false) }
   var showRemoveFriendConfirm by rememberSaveable { mutableStateOf(false) }
   var showUnblockConfirm by rememberSaveable { mutableStateOf(false) }
+  val nowMs by androidx.compose.runtime.produceState(initialValue = System.currentTimeMillis()) {
+    while (true) {
+      kotlinx.coroutines.delay(60_000L)
+      value = System.currentTimeMillis()
+    }
+  }
 
   Column(
     modifier = Modifier
@@ -456,10 +462,22 @@ fun OtherUserProfileScreen(
                         .background(if (uiState.isOnline) MioColors.OnlineGreen else MioColors.MutedText)
                     )
                   }
+                  val lastActiveLabel = if (!uiState.isOnline && uiState.lastActiveMs > 0L) {
+                    com.example.ui.chats.formatLastActive(uiState.lastActiveMs, nowMs)
+                  } else {
+                    ""
+                  }
                   Text(
-                    text = "Status",
+                    text = lastActiveLabel.ifBlank { "Status" },
                     style = MaterialTheme.typography.labelSmall,
                     color = MioColors.MutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = if (lastActiveLabel.isNotBlank()) {
+                      Modifier.testTag("other_profile_last_active_text")
+                    } else {
+                      Modifier
+                    },
                   )
                 }
               }

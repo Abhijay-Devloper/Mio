@@ -596,12 +596,26 @@ class FirebaseAuthRepository(
         )
       }
 
-      // 1. Delete user blocks
+      // 1. Delete user blocks, notifications, and device sessions
       val blocksSnap = db.collection("users").document(uid).collection("blocks")
         .limit(MioConstants.CHATS_QUERY_LIMIT)
         .get()
         .await()
       for (doc in blocksSnap.documents) {
+        doc.reference.delete().await()
+      }
+      val notifSnap = db.collection("users").document(uid).collection("notifications")
+        .limit(MioConstants.NOTIFICATIONS_QUERY_LIMIT)
+        .get()
+        .await()
+      for (doc in notifSnap.documents) {
+        doc.reference.delete().await()
+      }
+      val sessionsSnap = db.collection("users").document(uid).collection("sessions")
+        .limit(MioConstants.SESSIONS_QUERY_LIMIT)
+        .get()
+        .await()
+      for (doc in sessionsSnap.documents) {
         doc.reference.delete().await()
       }
 
@@ -664,13 +678,14 @@ class FirebaseAuthRepository(
         batch.commit().await()
       }
       runCatching { db.collection("publicProfiles").document(uid).delete().await() }
+      runCatching { db.collection("presence").document(uid).delete().await() }
 
       if (username.isNotBlank()) {
         db.collection("usernames").document(username).delete().await()
       }
       db.collection("users").document(uid).delete().await()
 
-      // 4. Remove RTDB presence node, wipe local Room messages & Android Keystore keys
+      // 4. Remove RTDB & Firestore presence, wipe local Room messages & Android Keystore keys
       presenceService?.goOfflineAndClear(uid, removeNode = true)
       localMessageDao.deleteAllForUser(uid)
       cryptoService.clearKeys(uid)

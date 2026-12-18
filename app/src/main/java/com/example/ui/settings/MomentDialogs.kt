@@ -52,6 +52,7 @@ import com.example.core.media.ImageUploadStage
 import com.example.core.media.PreparedImageUpload
 import com.example.core.media.WebpImageCompressor
 import com.example.data.model.MomentItem
+import com.example.ui.components.rememberCachedMediaRequest
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
@@ -328,7 +329,7 @@ fun MomentViewerDialog(
             )
           } else if (moment.imageUrl.isNotBlank()) {
             AsyncImage(
-              model = moment.imageUrl,
+              model = rememberCachedMediaRequest(url = moment.imageUrl, maxEdgePx = 1440),
               contentDescription = moment.caption.ifBlank { "Moment" },
               contentScale = ContentScale.Crop,
               modifier = Modifier.fillMaxSize(),

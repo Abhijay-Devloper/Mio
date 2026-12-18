@@ -108,11 +108,13 @@ private const val LIQUID_GLASS_CAPSULE_AGSL_SHADER = """
   uniform float uTirGlow;
   uniform float uSaturation;
   uniform float uVerticalRefractScale;
+  uniform float uCornerRadiusPx;
 
   half4 main(float2 fragCoord) {
     float2 safeRes = max(uResolution, float2(2.0));
     float2 halfSize = safeRes * 0.5;
-    float radius = max(min(halfSize.x, halfSize.y), 1.0);
+    float maxRadius = max(min(halfSize.x, halfSize.y), 1.0);
+    float radius = (uCornerRadiusPx > 0.5) ? clamp(uCornerRadiusPx, 1.0, maxRadius) : maxRadius;
     float2 boxHalf = max(halfSize - float2(radius), float2(0.0));
 
     // Exact signed distance to capsule/rounded rect (dist < 0 inside)
@@ -138,10 +140,10 @@ private const val LIQUID_GLASS_CAPSULE_AGSL_SHADER = """
     float theta1 = atan(slope);
     float theta2 = asin(clamp(sin(theta1) / 1.5, -0.999, 0.999));
     float deflection = max(tan(theta1 - theta2), 0.0);
-    // Max deflection for n=1.5 is sqrt(1.5^2 - 1) = 1.118034
-    float bezelMag = inBezel * clamp(deflection / 1.118034, 0.0, 1.0);
+    // Max deflection for n=1.5 is sqrt(1.5^2 - 1) = 1.118034; slightly fuller shoulder curve for richer meniscus bend
+    float bezelMag = inBezel * pow(clamp(deflection / 1.118034, 0.0, 1.0), 0.80);
 
-    float mag = clamp(uMagnification, 1.0, 1.35);
+    float mag = clamp(uMagnification, 1.0, 1.45);
     float2 focalPx = float2(
       clamp(uFocal.x, 0.15, 0.85) * safeRes.x,
       clamp(uFocal.y, 0.15, 0.85) * safeRes.y
@@ -191,11 +193,12 @@ private const val LIQUID_GLASS_CAPSULE_AGSL_SHADER = """
 @Composable
 fun rememberBackdropBlurEffect(radiusDp: Dp): androidx.compose.ui.graphics.RenderEffect? {
   val density = LocalDensity.current
-  val radiusPx = with(density) { radiusDp.toPx() }.coerceAtLeast(0f)
-  if (radiusPx < 0.5f) return null
-  return remember(radiusPx) {
+  val rawRadiusPx = with(density) { radiusDp.toPx() }.coerceAtLeast(0f)
+  if (rawRadiusPx < 0.5f) return null
+  val quantizedRadiusPx = ((rawRadiusPx * 2f).roundToInt().coerceAtLeast(1)) / 2f
+  return remember(quantizedRadiusPx) {
     runCatching {
-      RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP).asComposeRenderEffect()
+      RenderEffect.createBlurEffect(quantizedRadiusPx, quantizedRadiusPx, Shader.TileMode.CLAMP).asComposeRenderEffect()
     }.getOrNull()
   }
 }
@@ -224,6 +227,7 @@ private fun rememberLiquidGlassShaderEffect(
   tirGlow: Float,
   saturation: Float,
   verticalRefractScale: Float,
+  cornerRadiusPx: Float,
 ): androidx.compose.ui.graphics.RenderEffect? {
   val shader = remember {
     runCatching { RuntimeShader(LIQUID_GLASS_CAPSULE_AGSL_SHADER) }.getOrNull()
@@ -231,26 +235,65 @@ private fun rememberLiquidGlassShaderEffect(
 
   if (widthPx <= 2f || heightPx <= 2f) return null
 
-  return runCatching {
-    shader.setFloatUniform("uResolution", widthPx, heightPx)
-    shader.setFloatUniform("uFocal", focalX.coerceIn(0.15f, 0.85f), focalY.coerceIn(0.15f, 0.85f))
-    shader.setFloatUniform("uMagnification", magnification.coerceIn(MioLiquidPhysics.minMagnification, 1.35f))
-    shader.setFloatUniform("uBezelPx", bezelPx.coerceIn(2f, minOf(widthPx, heightPx) * 0.5f))
-    shader.setFloatUniform("uRefractionPx", refractionPx.coerceIn(0f, 60f))
-    shader.setFloatUniform("uDispersionPx", dispersionPx.coerceIn(0f, 32f))
-    shader.setFloatUniform(
-      "uStretch",
-      stretch.coerceIn(-MioLiquidPhysics.maxStretchFraction, MioLiquidPhysics.maxStretchFraction),
-    )
-    shader.setFloatUniform("uTirGlow", tirGlow.coerceIn(0f, 1f))
-    shader.setFloatUniform("uSaturation", saturation.coerceIn(0.8f, 2.5f))
-    shader.setFloatUniform("uVerticalRefractScale", verticalRefractScale.coerceIn(0f, 1f))
-    RenderEffect.createRuntimeShaderEffect(shader, "composable").asComposeRenderEffect()
-  }.getOrNull()
+  val safeFocalX = focalX.coerceIn(0.15f, 0.85f)
+  val safeFocalY = focalY.coerceIn(0.15f, 0.85f)
+  val safeMag = magnification.coerceIn(MioLiquidPhysics.minMagnification, 1.45f)
+  val safeBezel = bezelPx.coerceIn(2f, minOf(widthPx, heightPx) * 0.5f)
+  val safeRefraction = refractionPx.coerceIn(0f, 120f)
+  val safeDispersion = dispersionPx.coerceIn(0f, 32f)
+  val safeStretch = stretch.coerceIn(-MioLiquidPhysics.maxStretchFraction, MioLiquidPhysics.maxStretchFraction)
+  val safeTir = tirGlow.coerceIn(0f, 1f)
+  val safeSat = saturation.coerceIn(0.8f, 2.5f)
+  val safeVScale = verticalRefractScale.coerceIn(0f, 1f)
+  val safeCornerRadius = cornerRadiusPx.coerceAtLeast(0f)
+
+  val qFocalX = (safeFocalX * 200f).roundToInt()
+  val qFocalY = (safeFocalY * 200f).roundToInt()
+  val qMag = (safeMag * 200f).roundToInt()
+  val qBezel = (safeBezel * 4f).roundToInt()
+  val qRefraction = (safeRefraction * 4f).roundToInt()
+  val qDispersion = (safeDispersion * 4f).roundToInt()
+  val qStretch = (safeStretch * 200f).roundToInt()
+  val qTir = (safeTir * 100f).roundToInt()
+  val qSat = (safeSat * 100f).roundToInt()
+  val qVScale = (safeVScale * 100f).roundToInt()
+  val qCornerRadius = (safeCornerRadius * 2f).roundToInt()
+
+  return remember(
+    shader,
+    widthPx.roundToInt(),
+    heightPx.roundToInt(),
+    qFocalX,
+    qFocalY,
+    qMag,
+    qBezel,
+    qRefraction,
+    qDispersion,
+    qStretch,
+    qTir,
+    qSat,
+    qVScale,
+    qCornerRadius,
+  ) {
+    runCatching {
+      shader.setFloatUniform("uResolution", widthPx, heightPx)
+      shader.setFloatUniform("uFocal", safeFocalX, safeFocalY)
+      shader.setFloatUniform("uMagnification", safeMag)
+      shader.setFloatUniform("uBezelPx", safeBezel)
+      shader.setFloatUniform("uRefractionPx", safeRefraction)
+      shader.setFloatUniform("uDispersionPx", safeDispersion)
+      shader.setFloatUniform("uStretch", safeStretch)
+      shader.setFloatUniform("uTirGlow", safeTir)
+      shader.setFloatUniform("uSaturation", safeSat)
+      shader.setFloatUniform("uVerticalRefractScale", safeVScale)
+      shader.setFloatUniform("uCornerRadiusPx", safeCornerRadius)
+      RenderEffect.createRuntimeShaderEffect(shader, "composable").asComposeRenderEffect()
+    }.getOrNull()
+  }
 }
 
 /**
- * Applies API 33+ AGSL capsule-SDF convex squircle + Snell's law edge refraction,
+ * Applies API 33+ AGSL capsule-SDF or rounded-rect convex squircle + Snell's law edge refraction,
  * lens magnification, saturation boost, and TIR chromatic dispersion.
  */
 @Composable
@@ -266,6 +309,7 @@ fun Modifier.liquidGlassLensShader(
   tirGlow: Float = 0f,
   saturation: Float = 1f,
   verticalRefractScale: Float = 1f,
+  cornerRadiusDp: Dp? = null,
   enabled: Boolean = true,
 ): Modifier {
   if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -275,6 +319,7 @@ fun Modifier.liquidGlassLensShader(
   val bezelPx = with(density) { bezelDp.toPx() }
   val refractionPx = with(density) { refractionDp.toPx() }
   val dispersionPx = with(density) { dispersionDp.toPx() }
+  val cornerRadiusPx = cornerRadiusDp?.let { with(density) { it.toPx() } } ?: 0f
   if (
     magnification <= 1.001f &&
     refractionPx <= 0.1f &&
@@ -297,6 +342,7 @@ fun Modifier.liquidGlassLensShader(
     tirGlow = tirGlow,
     saturation = saturation,
     verticalRefractScale = verticalRefractScale,
+    cornerRadiusPx = cornerRadiusPx,
   ) ?: return this
   return this.graphicsLayer {
     renderEffect = effect
@@ -340,6 +386,56 @@ fun DrawScope.drawLiquidGlassDropletRim(
     color = Color.White.copy(alpha = 0.13f + g * 0.07f),
     cornerRadius = corner,
     style = Stroke(width = 0.85.dp.toPx()),
+  )
+}
+
+/**
+ * Renders crisp specular rim highlights and inner glass thickness bevel around a rounded-rectangle
+ * liquid glass tray contour.
+ */
+fun DrawScope.drawLiquidGlassRoundedRim(
+  cornerRadiusDp: Dp,
+  activeHighlight: Float = 0f,
+) {
+  val w = size.width
+  val h = size.height
+  if (w <= 2f || h <= 2f) return
+  val radiusPx = cornerRadiusDp.toPx().coerceAtMost(minOf(w, h) * 0.5f)
+  val corner = CornerRadius(radiusPx, radiusPx)
+  val g = activeHighlight.coerceIn(0f, 1f)
+
+  // 1) Inner glass meniscus thickness bevel lip (bright top sheen, soft shadow bottom)
+  val inset = 1.1.dp.toPx()
+  val innerRadius = (radiusPx - inset).coerceAtLeast(1f)
+  drawRoundRect(
+    brush = Brush.verticalGradient(
+      colors = listOf(
+        Color.White.copy(alpha = 0.20f + g * 0.08f),
+        Color.Transparent,
+        Color.Black.copy(alpha = 0.20f),
+        Color.White.copy(alpha = 0.14f + g * 0.05f),
+      )
+    ),
+    topLeft = Offset(inset, inset),
+    size = Size((w - inset * 2f).coerceAtLeast(0f), (h - inset * 2f).coerceAtLeast(0f)),
+    cornerRadius = CornerRadius(innerRadius, innerRadius),
+    style = Stroke(width = 1.0.dp.toPx()),
+  )
+
+  // 2) Diagonal glossy outer specular rim highlight matching curved glass lenses
+  drawRoundRect(
+    brush = Brush.linearGradient(
+      colors = listOf(
+        MioColors.ContextMenuRimHighlightCorner.copy(alpha = (MioColors.ContextMenuRimHighlightCorner.alpha + g * 0.10f).coerceAtMost(0.85f)),
+        MioColors.ContextMenuRimMid,
+        MioColors.ContextMenuRimBottom,
+        MioColors.ContextMenuRimTop.copy(alpha = (MioColors.ContextMenuRimTop.alpha + g * 0.10f).coerceAtMost(0.80f)),
+      ),
+      start = Offset.Zero,
+      end = Offset(w, h),
+    ),
+    cornerRadius = corner,
+    style = Stroke(width = 1.05.dp.toPx()),
   )
 }
 
@@ -560,8 +656,11 @@ fun LiquidGlassSearchPill(
         .onSizeChanged { pillSize = it }
         .pointerInput(Unit) {
           awaitPointerEventScope {
+            var downPos = Offset.Zero
             var lastX = 0f
             var lastTimeMs = 0L
+            var lockedHorizontal = false
+            val horizontalLockThresholdPx = minOf(viewConfiguration.touchSlop * 0.35f, 8f)
             while (true) {
               val event = awaitPointerEvent(PointerEventPass.Initial)
               val change = event.changes.firstOrNull() ?: continue
@@ -572,7 +671,9 @@ fun LiquidGlassSearchPill(
                 change.pressed && !isPointerDown -> {
                   isPointerDown = true
                   isSliding = false
+                  lockedHorizontal = false
                   showTapDropletPulse = true
+                  downPos = change.position
                   lastX = change.position.x
                   lastTimeMs = change.uptimeMillis
                   rawVelocityX = 0f
@@ -592,6 +693,13 @@ fun LiquidGlassSearchPill(
                   }
                 }
                 change.pressed && isPointerDown -> {
+                  val totalDx = change.position.x - downPos.x
+                  if (!lockedHorizontal && abs(totalDx) > horizontalLockThresholdPx) {
+                    lockedHorizontal = true
+                  }
+                  if (lockedHorizontal) {
+                    change.consume()
+                  }
                   val dx = change.position.x - lastX
                   val dtSec = ((change.uptimeMillis - lastTimeMs).coerceAtLeast(4L)) / 1000f
                   if (abs(dx) > 2.5f) {
@@ -606,8 +714,12 @@ fun LiquidGlassSearchPill(
                   scope.launch { focalXAnim.snapTo(normX) }
                 }
                 !change.pressed && isPointerDown -> {
+                  if (lockedHorizontal) {
+                    change.consume()
+                  }
                   isPointerDown = false
                   isSliding = false
+                  lockedHorizontal = false
                   rawVelocityX = 0f
                 }
               }
@@ -738,7 +850,7 @@ fun LiquidGlassSearchPill(
                 focalY = 0.5f,
                 magnification = 1f + (lensDropletMagnification - 1f) * dropletVisibility,
                 bezelDp = MioLiquidPhysics.tabsBezelDp.dp,
-                refractionDp = 5.dp * dropletVisibility,
+                refractionDp = 8.5.dp * dropletVisibility,
                 dispersionDp = 0.dp,
                 stretch = stretchFactor,
                 tirGlow = 0f,

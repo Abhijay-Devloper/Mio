@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { StoryRing } from './StoryRing';
-import { ArrowLeft, Send, Heart, Phone, Video, MoreVertical, Sparkles } from 'lucide-react';
+import { ArrowLeft, Send, Phone, Video } from 'lucide-react';
 
 interface ChatScreenProps {
   friendName: string;
@@ -25,14 +25,51 @@ export function ChatScreen({
     { id: '3', sender: 'them', text: 'Thinking of you ❤️', time: '12:18 PM' },
   ]);
   const [inputText, setInputText] = useState('');
+  const [isPartnerTyping, setIsPartnerTyping] = useState<boolean>(true);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const typingTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Auto-scroll to bottom when messages change or typing state updates
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isPartnerTyping]);
+
+  // Clean up timers on unmount
+  useEffect(() => {
+    return () => {
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    };
+  }, []);
 
   const handleSendMessage = () => {
     if (!inputText.trim()) return;
+    const userText = inputText.trim();
     setMessages((prev) => [
       ...prev,
-      { id: Date.now().toString(), sender: 'me', text: inputText, time: 'Now' },
+      { id: Date.now().toString(), sender: 'me', text: userText, time: 'Now' },
     ]);
     setInputText('');
+
+    // Simulate User B starting to type after user sends a message
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    typingTimerRef.current = setTimeout(() => {
+      setIsPartnerTyping(true);
+      // User B finishes typing and replies
+      typingTimerRef.current = setTimeout(() => {
+        setIsPartnerTyping(false);
+        const replies = [
+          'Aww you make my day so bright ❤️✨',
+          'I was just about to text you that! 🥰',
+          'Cannot wait to see you soon! 🌸',
+          'Always thinking of you 💕',
+        ];
+        const randomReply = replies[Math.floor(Math.random() * replies.length)];
+        setMessages((prev) => [
+          ...prev,
+          { id: (Date.now() + 1).toString(), sender: 'them', text: randomReply, time: 'Just now' },
+        ]);
+      }, 3200);
+    }, 800);
   };
 
   return (
@@ -64,12 +101,34 @@ export function ChatScreen({
                   </span>
                 )}
               </div>
-              <span className="text-[10px] text-[#19D3F0]">Online • Tap profile for story</span>
+              {isPartnerTyping ? (
+                <div className="flex items-center space-x-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#19D3F0] animate-pulse" />
+                  <span className="text-[10px] font-medium text-[#19D3F0] tracking-wide animate-pulse">
+                    typing...
+                  </span>
+                </div>
+              ) : (
+                <span className="text-[10px] text-[#19D3F0]">Online • Tap profile for story</span>
+              )}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center space-x-2">
+        <div className="flex items-center space-x-1.5">
+          {/* Simulation Toggle for User B Typing */}
+          <button
+            onClick={() => setIsPartnerTyping((prev) => !prev)}
+            className={`px-2 py-1 rounded-full text-[10px] font-medium transition-all ${
+              isPartnerTyping
+                ? 'bg-[#19D3F0]/20 text-[#19D3F0] border border-[#19D3F0]/40'
+                : 'bg-white/5 text-white/50 hover:text-white border border-white/10'
+            }`}
+            title="Toggle User B Typing"
+          >
+            {isPartnerTyping ? '💬 Typing...' : 'Simulate Typing'}
+          </button>
+
           <button onClick={onStartCall} className="p-2 rounded-full hover:bg-white/5 text-[#FF8FA9]">
             <Phone className="w-4 h-4" />
           </button>
@@ -104,6 +163,21 @@ export function ChatScreen({
             </div>
           </div>
         ))}
+
+        {/* WhatsApp-style Texting Animation on the left side of the chats when User B is typing */}
+        {isPartnerTyping && (
+          <div className="flex items-end space-x-2 self-start pt-1 animate-in fade-in slide-in-from-bottom-2 duration-300">
+            <div className="flex items-center">
+              <img
+                src="/assets/aistudio/whatsapp_typing_transparent.gif"
+                alt={`${friendName} is typing...`}
+                className="h-10 w-auto object-contain filter drop-shadow-md select-none pointer-events-none"
+              />
+            </div>
+          </div>
+        )}
+
+        <div ref={messagesEndRef} />
       </div>
 
       {/* Chat Composer */}
@@ -118,7 +192,7 @@ export function ChatScreen({
         />
         <button
           onClick={handleSendMessage}
-          className="w-10 h-10 rounded-full bg-gradient-to-r from-[#E0245E] to-[#9B1237] text-white flex items-center justify-center shadow-md hover:scale-105 transition-transform"
+          className="w-10 h-10 rounded-full bg-gradient-to-r from-[#E0245E] to-[#9B1237] text-white flex items-center justify-center shadow-md hover:scale-105 transition-transform cursor-pointer"
         >
           <Send className="w-4 h-4" />
         </button>

@@ -60,6 +60,14 @@ fun unwrapFirestoreError(error: Throwable): Throwable? {
   return firestoreError ?: error
 }
 
+fun isOfflineOrNetworkError(error: Throwable): Boolean {
+  val causes = generateSequence(error) { it.cause }.toList()
+  if (causes.any { it is FirebaseNetworkException }) return true
+  val fs = causes.filterIsInstance<FirebaseFirestoreException>().firstOrNull() ?: return false
+  return fs.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+    fs.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+}
+
 /**
  * Converts internal/Firebase exceptions into warm, plain-language user messages.
  * In debug builds only, appends the Firebase error code (e.g. [PERMISSION_DENIED]).

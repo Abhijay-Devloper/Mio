@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import com.example.core.config.MioCopy
 import com.example.data.model.CallType
 import com.example.data.model.IncomingCallInvite
+import com.example.ui.components.rememberCachedAvatarRequest
 import com.example.ui.theme.MioColors
 import com.example.ui.theme.MioRadii
 import com.example.ui.theme.MioSpacing
@@ -127,7 +128,7 @@ fun IncomingCallOverlay(
           ) {
             if (invite.callerAvatarUrl.isNotBlank()) {
               coil.compose.AsyncImage(
-                model = invite.callerAvatarUrl,
+                model = rememberCachedAvatarRequest(url = invite.callerAvatarUrl, sizeDp = 72.dp),
                 contentDescription = invite.callerName,
                 contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

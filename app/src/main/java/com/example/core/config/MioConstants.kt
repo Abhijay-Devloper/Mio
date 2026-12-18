@@ -73,6 +73,8 @@ object MioConstants {
   const val TYPING_THROTTLE_MS = 3_000L
   const val TYPING_IDLE_TIMEOUT_MS = 5_000L
   const val TYPING_STALE_TIMEOUT_MS = 6_000L
+  const val PRESENCE_HEARTBEAT_INTERVAL_MS = 45_000L
+  const val PRESENCE_ONLINE_STALE_MS = 150_000L
   const val CONNECT_COOLDOWN_MS = 2_000L
   const val REPORT_COOLDOWN_MS = 30_000L
   const val SEND_DEBOUNCE_MS = 350L
@@ -81,9 +83,18 @@ object MioConstants {
   const val MESSAGES_QUERY_LIMIT = 100L
 
   const val SWIPE_REPLY_THRESHOLD_DP = 64f
+  const val MESSAGE_LONG_PRESS_MS = 700L
   const val MESSAGE_TIME_GROUP_GAP_MS = 15L * 60L * 1000L
+  const val MESSAGE_EDIT_WINDOW_MS = 15L * 60L * 1000L
+  const val MUTE_8_HOURS_MS = 8L * 60L * 60L * 1000L
+  const val MUTE_1_WEEK_MS = 7L * 24L * 60L * 60L * 1000L
+  const val MUTE_FOREVER_MS = Long.MAX_VALUE
+  const val REMINDER_1_HOUR_MS = 60L * 60L * 1000L
+  const val REMINDER_3_HOURS_MS = 3L * 60L * 60L * 1000L
+  const val REMINDER_TOMORROW_MS = 24L * 60L * 60L * 1000L
   const val MAX_UNREAD_BADGE_COUNT = 99
   val QUICK_REACTIONS = listOf("❤️", "🥰", "😂", "🥺", "🔥", "🤍", "😿")
+  val DEFAULT_REACTION_PILL_EMOJIS = listOf("❤️", "😂", "😮", "😢", "🙏", "👍")
 
   const val INTRO_VIDEO_ASPECT_RATIO = 16f / 9f
   const val INTRO_FADE_OUT_MS = 220
@@ -161,4 +172,15 @@ object MioConstants {
   const val VOICE_TAP_LOCK_MAX_MS = 260L
   const val VOICE_SWIPE_SEND_CM = 2
   const val VOICE_AMPLITUDE_POLL_MS = 33L
+
+  // Notifications & Device Login Alerts
+  const val NOTIFICATIONS_QUERY_LIMIT = 100L
+  const val SESSIONS_QUERY_LIMIT = 20L
+  const val LOGIN_ALERT_REOPEN_WINDOW_MS = 60L * 60L * 1000L
+  const val MAX_NOTIFICATION_COMMENT_LENGTH = 200
+  const val MAX_DEVICE_MODEL_LENGTH = 80
+  const val MAX_OS_VERSION_LENGTH = 40
+  const val MAX_LOCATION_LABEL_LENGTH = 100
+  const val LOCATION_LOOKUP_TIMEOUT_MS = 4_000L
+  const val MAX_NOTIFICATION_BADGE_COUNT = 99
 }

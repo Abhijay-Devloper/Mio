@@ -14,10 +14,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
@@ -35,7 +31,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.ui.theme.MioColors
-import java.io.File
 
 /**
  * Renders the top/upper-middle card background/banner image of the Profile Card
@@ -72,6 +67,12 @@ fun ProfileCardBannerBackground(
         Modifier.fillMaxSize()
       }
 
+      val cachedBannerRequest = if (bannerBitmap == null && remoteBannerUrl.isNotBlank()) {
+        rememberCachedMediaRequest(url = remoteBannerUrl, maxEdgePx = 1200)
+      } else {
+        null
+      }
+
       if (bannerBitmap != null) {
         Image(
           bitmap = bannerBitmap.asImageBitmap(),
@@ -81,7 +82,7 @@ fun ProfileCardBannerBackground(
         )
       } else {
         AsyncImage(
-          model = remoteBannerUrl,
+          model = cachedBannerRequest,
           contentDescription = null,
           contentScale = ContentScale.Crop,
           modifier = blurModifier,
@@ -118,7 +119,7 @@ fun ProfileCardBannerBackground(
         )
       } else {
         AsyncImage(
-          model = remoteBannerUrl,
+          model = cachedBannerRequest,
           contentDescription = contentDescription,
           contentScale = ContentScale.Crop,
           modifier = sharpRevealModifier,
@@ -198,21 +199,16 @@ fun ProfileCardCircularAvatar(
         modifier = Modifier.fillMaxSize(),
       )
     } else if (remoteAvatarUrl.isNotBlank()) {
-      var imageLoaded by remember(remoteAvatarUrl) { mutableStateOf(false) }
-      if (!imageLoaded) {
-        Icon(
-          imageVector = Icons.Outlined.Person,
-          contentDescription = null,
-          tint = MioColors.MutedText,
-          modifier = Modifier.size(size * 0.44f),
-        )
-      }
+      Icon(
+        imageVector = Icons.Outlined.Person,
+        contentDescription = null,
+        tint = MioColors.MutedText,
+        modifier = Modifier.size(size * 0.44f),
+      )
       AsyncImage(
-        model = remoteAvatarUrl,
+        model = rememberCachedAvatarRequest(url = remoteAvatarUrl, sizeDp = size),
         contentDescription = contentDescription,
         contentScale = ContentScale.Crop,
-        onSuccess = { imageLoaded = true },
-        onError = { imageLoaded = false },
         modifier = Modifier.fillMaxSize(),
       )
     } else {

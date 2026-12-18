@@ -180,3 +180,56 @@ data class StoryViewDoc(
   val viewerAvatarUrl: String = "",
   @ServerTimestamp val viewedAt: Timestamp? = null,
 )
+
+@Keep
+@IgnoreExtraProperties
+data class PresenceDoc(
+  @DocumentId val id: String = "",
+  val uid: String = "",
+  val state: String = "offline",
+  val lastActiveAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class AppNotificationDoc(
+  @DocumentId val id: String = "",
+  val recipientUid: String = "",
+  val type: String = "story_like",
+  val actorUid: String = "",
+  val actorUsername: String = "",
+  val actorDisplayName: String = "",
+  val actorAvatarUrl: String = "",
+  val storyId: String = "",
+  val storyImageUrl: String = "",
+  val commentText: String = "",
+  val chatId: String = "",
+  val targetDeviceId: String = "",
+  val deviceModel: String = "",
+  val osVersion: String = "",
+  val locationLabel: String = "",
+  val loginDecision: String = "",
+  val loginDecidedAt: Timestamp? = null,
+  val read: Boolean = false,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class DeviceSessionDoc(
+  @DocumentId val id: String = "",
+  val uid: String = "",
+  val deviceId: String = "",
+  val deviceModel: String = "",
+  val osVersion: String = "",
+  val locationLabel: String = "",
+  val status: String = "active",
+  val revokedByDeviceId: String = "",
+  val revokedAt: Timestamp? = null,
+  @ServerTimestamp val loginAt: Timestamp? = null,
+  @ServerTimestamp val lastActiveAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+

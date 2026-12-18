@@ -154,6 +154,13 @@ service cloud.firestore {
              isValidTimestamp(data.viewedAt);
     }
 
+    function isValidPresence(data) {
+      return data.uid is string && isValidId(data.uid) &&
+             data.state in ['online', 'offline'] &&
+             (!('lastActiveAt' in data) || isValidTimestamp(data.lastActiveAt)) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
     function canReadStory(ownerUid) {
       return ownerUid == request.auth.uid || (
         isNotBlockedPair(request.auth.uid, ownerUid) && (
@@ -174,6 +181,78 @@ service cloud.firestore {
       return data.blockedUid is string && data.blockedUid.size() >= 1 && data.blockedUid.size() <= 128 &&
              isValidUsername(data.blockedUsername) &&
              isValidTimestamp(data.createdAt);
+    }
+
+    function isValidAppNotification(data, recipientUid) {
+      return data.recipientUid == recipientUid &&
+             data.type in ['story_like', 'story_comment', 'new_device_login'] &&
+             data.actorUid is string && isValidId(data.actorUid) &&
+             (!('actorUsername' in data) || (data.actorUsername is string && data.actorUsername.size() <= 32)) &&
+             (!('actorDisplayName' in data) || (data.actorDisplayName is string && data.actorDisplayName.size() <= 40)) &&
+             (!('actorAvatarUrl' in data) || isValidOptionalHttpsUrl(data.actorAvatarUrl)) &&
+             (!('storyId' in data) || (data.storyId is string && data.storyId.size() <= 128)) &&
+             (!('storyImageUrl' in data) || isValidOptionalHttpsUrl(data.storyImageUrl)) &&
+             (!('commentText' in data) || (data.commentText is string && data.commentText.size() <= 200)) &&
+             (!('chatId' in data) || (data.chatId is string && data.chatId.size() <= 128)) &&
+             (!('targetDeviceId' in data) || (data.targetDeviceId is string && data.targetDeviceId.size() <= 128)) &&
+             (!('deviceModel' in data) || (data.deviceModel is string && data.deviceModel.size() <= 80)) &&
+             (!('osVersion' in data) || (data.osVersion is string && data.osVersion.size() <= 40)) &&
+             (!('locationLabel' in data) || (data.locationLabel is string && data.locationLabel.size() <= 100)) &&
+             (!('loginDecision' in data) || data.loginDecision in ['pending', 'okay', 'logged_out', '']) &&
+             (!('loginDecidedAt' in data) || isValidTimestamp(data.loginDecidedAt)) &&
+             data.read is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDeviceSession(data, uid, deviceId) {
+      return data.uid == uid &&
+             data.deviceId == deviceId &&
+             data.deviceModel is string && data.deviceModel.size() >= 1 && data.deviceModel.size() <= 80 &&
+             data.osVersion is string && data.osVersion.size() >= 1 && data.osVersion.size() <= 40 &&
+             data.locationLabel is string && data.locationLabel.size() >= 1 && data.locationLabel.size() <= 100 &&
+             data.status in ['active', 'revoked'] &&
+             (!('revokedByDeviceId' in data) || (data.revokedByDeviceId is string && data.revokedByDeviceId.size() <= 128)) &&
+             (!('revokedAt' in data) || isValidTimestamp(data.revokedAt)) &&
+             isValidTimestamp(data.loginAt) &&
+             isValidTimestamp(data.lastActiveAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAppNotification(data, recipientUid) {
+      return data.recipientUid == recipientUid &&
+             data.type in ['story_like', 'story_comment', 'new_device_login'] &&
+             data.actorUid is string && isValidId(data.actorUid) &&
+             (!('actorUsername' in data) || (data.actorUsername is string && data.actorUsername.size() <= 32)) &&
+             (!('actorDisplayName' in data) || (data.actorDisplayName is string && data.actorDisplayName.size() <= 40)) &&
+             (!('actorAvatarUrl' in data) || isValidOptionalHttpsUrl(data.actorAvatarUrl)) &&
+             (!('storyId' in data) || (data.storyId is string && data.storyId.size() <= 128)) &&
+             (!('storyImageUrl' in data) || isValidOptionalHttpsUrl(data.storyImageUrl)) &&
+             (!('commentText' in data) || (data.commentText is string && data.commentText.size() <= 200)) &&
+             (!('chatId' in data) || (data.chatId is string && data.chatId.size() <= 128)) &&
+             (!('targetDeviceId' in data) || (data.targetDeviceId is string && data.targetDeviceId.size() <= 128)) &&
+             (!('deviceModel' in data) || (data.deviceModel is string && data.deviceModel.size() <= 80)) &&
+             (!('osVersion' in data) || (data.osVersion is string && data.osVersion.size() <= 40)) &&
+             (!('locationLabel' in data) || (data.locationLabel is string && data.locationLabel.size() <= 100)) &&
+             (!('loginDecision' in data) || data.loginDecision in ['pending', 'okay', 'logged_out', '']) &&
+             (!('loginDecidedAt' in data) || isValidTimestamp(data.loginDecidedAt)) &&
+             data.read is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDeviceSession(data, uid, deviceId) {
+      return data.uid == uid &&
+             data.deviceId == deviceId &&
+             data.deviceModel is string && data.deviceModel.size() >= 1 && data.deviceModel.size() <= 80 &&
+             data.osVersion is string && data.osVersion.size() >= 1 && data.osVersion.size() <= 40 &&
+             data.locationLabel is string && data.locationLabel.size() >= 1 && data.locationLabel.size() <= 100 &&
+             data.status in ['active', 'revoked'] &&
+             (!('revokedByDeviceId' in data) || (data.revokedByDeviceId is string && data.revokedByDeviceId.size() <= 128)) &&
+             (!('revokedAt' in data) || isValidTimestamp(data.revokedAt)) &&
+             isValidTimestamp(data.loginAt) &&
+             isValidTimestamp(data.lastActiveAt) &&
+             isValidTimestamp(data.updatedAt);
     }
 
     function isValidChat(data) {
@@ -385,6 +464,153 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(callId) &&
                          (request.auth.uid == userId || (resource != null && existing().callerId == request.auth.uid));
       }
+
+      // --- 3c. In-App Notifications (Story Likes, Story Comments, New Device Login Alerts) ---
+      match /notifications/{notificationId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(notificationId) &&
+                         incoming().keys().hasAll(['recipientUid', 'type', 'actorUid', 'read', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly([
+                           'recipientUid', 'type', 'actorUid', 'actorUsername', 'actorDisplayName', 'actorAvatarUrl',
+                           'storyId', 'storyImageUrl', 'commentText', 'chatId',
+                           'targetDeviceId', 'deviceModel', 'osVersion', 'locationLabel',
+                           'loginDecision', 'loginDecidedAt', 'read', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidAppNotification(incoming(), userId) &&
+                         incoming().read == false && (
+                           // Branch 1: Story like notification by a non-owner viewer
+                           (
+                             incoming().type == 'story_like' &&
+                             incoming().actorUid == request.auth.uid &&
+                             request.auth.uid != userId &&
+                             ('storyId' in incoming()) && isValidId(incoming().storyId) &&
+                             exists(/databases/$(database)/documents/stories/$(incoming().storyId)) &&
+                             get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.ownerUid == userId &&
+                             isNotBlockedPair(request.auth.uid, userId) &&
+                             canReadStory(userId)
+                           ) ||
+                           // Branch 2: Story comment notification by an accepted, unblocked chat participant
+                           (
+                             incoming().type == 'story_comment' &&
+                             incoming().actorUid == request.auth.uid &&
+                             request.auth.uid != userId &&
+                             ('storyId' in incoming()) && isValidId(incoming().storyId) &&
+                             ('chatId' in incoming()) && isValidId(incoming().chatId) &&
+                             ('commentText' in incoming()) && incoming().commentText.size() >= 1 &&
+                             exists(/databases/$(database)/documents/stories/$(incoming().storyId)) &&
+                             get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.ownerUid == userId &&
+                             exists(/databases/$(database)/documents/chats/$(incoming().chatId)) &&
+                             get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.status == 'accepted' &&
+                             get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.blockedBy.size() == 0 &&
+                             request.auth.uid in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids &&
+                             userId in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids &&
+                             isNotBlockedPair(request.auth.uid, userId)
+                           ) ||
+                           // Branch 3: New device login security alert created by the owner's newly signed-in device
+                           (
+                             incoming().type == 'new_device_login' &&
+                             request.auth.uid == userId &&
+                             incoming().actorUid == userId &&
+                             ('targetDeviceId' in incoming()) && isValidId(incoming().targetDeviceId) &&
+                             ('deviceModel' in incoming()) && incoming().deviceModel.size() >= 1 &&
+                             ('locationLabel' in incoming()) && incoming().locationLabel.size() >= 1 &&
+                             incoming().loginDecision == 'pending' &&
+                             !('loginDecidedAt' in incoming())
+                           )
+                         );
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(notificationId) &&
+                         request.auth.uid == userId &&
+                         isValidAppNotification(incoming(), userId) &&
+                         incoming().recipientUid == existing().recipientUid &&
+                         incoming().type == existing().type &&
+                         incoming().actorUid == existing().actorUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['read', 'loginDecision', 'loginDecidedAt', 'updatedAt']) && (
+                           // Social notification read toggle
+                           (
+                             existing().type in ['story_like', 'story_comment'] &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt'])
+                           ) ||
+                           // Login alert decision lifecycle:
+                           // - 'pending' -> 'okay' or 'logged_out' allowed anytime (no deadline)
+                           // - 'okay' -> 'logged_out' or 'okay' allowed ONLY within 1 hour of loginDecidedAt
+                           // - 'logged_out' is terminal
+                           (
+                             existing().type == 'new_device_login' && (
+                               (
+                                 incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt'])
+                               ) ||
+                               (
+                                 existing().loginDecision == 'pending' &&
+                                 incoming().loginDecision in ['okay', 'logged_out'] &&
+                                 ('loginDecidedAt' in incoming()) &&
+                                 isValidTimestamp(incoming().loginDecidedAt)
+                               ) ||
+                               (
+                                 existing().loginDecision == 'okay' &&
+                                 ('loginDecidedAt' in existing()) &&
+                                 request.time <= existing().loginDecidedAt + duration.value(1, 'h') &&
+                                 incoming().loginDecision in ['okay', 'logged_out'] &&
+                                 ('loginDecidedAt' in incoming()) &&
+                                 isValidTimestamp(incoming().loginDecidedAt)
+                               )
+                             )
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && (
+          request.auth.uid == userId ||
+          (resource != null && existing().type == 'story_like' && existing().actorUid == request.auth.uid)
+        );
+      }
+
+      // --- 3d. Device Sessions (Remote Logout Support for New Device Logins) ---
+      match /sessions/{deviceId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(deviceId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(deviceId) &&
+                         request.auth.uid == userId &&
+                         incoming().keys().hasAll(['uid', 'deviceId', 'deviceModel', 'osVersion', 'locationLabel', 'status', 'loginAt', 'lastActiveAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['uid', 'deviceId', 'deviceModel', 'osVersion', 'locationLabel', 'status', 'revokedByDeviceId', 'revokedAt', 'loginAt', 'lastActiveAt', 'updatedAt']) &&
+                         isValidDeviceSession(incoming(), userId, deviceId) &&
+                         incoming().status == 'active';
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(deviceId) &&
+                         request.auth.uid == userId &&
+                         isValidDeviceSession(incoming(), userId, deviceId) &&
+                         incoming().uid == existing().uid &&
+                         incoming().deviceId == existing().deviceId &&
+                         incoming().loginAt == existing().loginAt && (
+                           // Heartbeat / location refresh while still active
+                           (
+                             existing().status == 'active' &&
+                             incoming().status == 'active' &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['deviceModel', 'osVersion', 'locationLabel', 'lastActiveAt', 'updatedAt'])
+                           ) ||
+                           // Remote logout: one-way transition from active -> revoked
+                           (
+                             existing().status == 'active' &&
+                             incoming().status == 'revoked' &&
+                             ('revokedAt' in incoming()) && isValidTimestamp(incoming().revokedAt) &&
+                             ('revokedByDeviceId' in incoming()) && isValidId(incoming().revokedByDeviceId) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'revokedByDeviceId', 'revokedAt', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(deviceId) && request.auth.uid == userId;
+      }
     }
 
     function isValidOwnReceiptIdMap(prev, next, field, uid, other) {
@@ -563,6 +789,7 @@ service cloud.firestore {
         allow update: if isSignedIn() &&
                          isValidId(chatId) &&
                          isValidId(messageId) &&
+                         resource != null &&
                          (request.auth.uid in existing().participantUids) &&
                          isValidMessage(incoming()) &&
                          incoming().chatId == existing().chatId &&
@@ -611,6 +838,7 @@ service cloud.firestore {
 
         // Only the recipient or original sender can delete relay documents
         allow delete: if isSignedIn() && isValidId(chatId) && isValidId(messageId) &&
+                         resource != null &&
                          (request.auth.uid == existing().recipientUid || request.auth.uid == existing().senderUid);
       }
 
@@ -839,6 +1067,37 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(storyId) &&
                          get(/databases/$(database)/documents/stories/$(storyId)).data.ownerUid == request.auth.uid;
       }
+    }
+
+    // --- 10. Real-Time Presence & Last Active ---
+    match /presence/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (
+        request.auth.uid == userId ||
+        (
+          isNotBlockedPair(request.auth.uid, userId) &&
+          isAcceptedFriend(request.auth.uid, userId)
+        )
+      );
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().keys().hasAll(['uid', 'state', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'state', 'lastActiveAt', 'updatedAt']) &&
+                       isValidPresence(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == existing().uid &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().keys().hasAll(['uid', 'state', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'state', 'lastActiveAt', 'updatedAt']) &&
+                       isValidPresence(incoming());
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
   }
 }

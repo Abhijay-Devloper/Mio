@@ -13,6 +13,8 @@ import org.json.JSONObject
 
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import com.example.core.config.MioConstants
+import org.json.JSONArray
 
 private val Context.settingsDataStore by preferencesDataStore(name = "mio_user_settings")
 
@@ -55,6 +57,8 @@ data class MioUserSettings(
   val pendingFcmToken: String = "",
   // Stories
   val saveToGalleryDefault: Boolean = true,
+  // Quick reaction pill favorites (6 customizable emojis)
+  val favoriteReactionEmojis: List<String> = MioConstants.DEFAULT_REACTION_PILL_EMOJIS,
 )
 
 interface UserSettingsStore {
@@ -63,6 +67,17 @@ interface UserSettingsStore {
   suspend fun getChatClearedAt(uid: String, chatId: String): Long = 0L
   suspend fun setChatClearedAt(uid: String, chatId: String, timestampMs: Long) {}
   suspend fun advanceChatClearedAt(uid: String, chatId: String, minTimestampMs: Long) {}
+  suspend fun setFavoriteReactionEmojis(emojis: List<String>) {}
+  fun observePinnedChatIds(uid: String): Flow<Set<String>> = flowOf(emptySet())
+  suspend fun togglePinnedChat(uid: String, chatId: String): Boolean = false
+  fun observeManualUnreadChatIds(uid: String): Flow<Set<String>> = flowOf(emptySet())
+  suspend fun setManualUnreadChat(uid: String, chatId: String, unread: Boolean) {}
+  fun observeMutedMessagesMap(uid: String): Flow<Map<String, Long>> = flowOf(emptyMap())
+  suspend fun setChatMessagesMutedUntil(uid: String, chatId: String, untilMs: Long) {}
+  fun observeMutedCallsMap(uid: String): Flow<Map<String, Long>> = flowOf(emptyMap())
+  suspend fun setChatCallsMutedUntil(uid: String, chatId: String, untilMs: Long) {}
+  fun observeChatRemindersMap(uid: String): Flow<Map<String, Long>> = flowOf(emptyMap())
+  suspend fun setChatReminderAt(uid: String, chatId: String, atMs: Long) {}
 }
 
 class MioPreferences(private val context: Context) : UserSettingsStore {
@@ -102,8 +117,15 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
   private val callNotificationsEnabledKey = booleanPreferencesKey("notif_calls_enabled")
   private val pendingFcmTokenKey = stringPreferencesKey("notif_pending_fcm_token")
   private val saveToGalleryDefaultKey = booleanPreferencesKey("stories_save_to_gallery_default")
+  private val favoriteReactionsKey = stringPreferencesKey("chat_favorite_reaction_emojis")
+  private val deviceIdKey = stringPreferencesKey("device_install_id")
 
   private fun clearedChatsKey(uid: String) = stringPreferencesKey("chat_cleared_map_$uid")
+  private fun pinnedChatsKey(uid: String) = stringSetPreferencesKey("chat_pinned_ids_$uid")
+  private fun manualUnreadChatsKey(uid: String) = stringSetPreferencesKey("chat_manual_unread_ids_$uid")
+  private fun mutedMessagesKey(uid: String) = stringPreferencesKey("chat_muted_messages_map_$uid")
+  private fun mutedCallsKey(uid: String) = stringPreferencesKey("chat_muted_calls_map_$uid")
+  private fun chatRemindersKey(uid: String) = stringPreferencesKey("chat_reminders_map_$uid")
 
   override val settings: Flow<MioUserSettings> = context.settingsDataStore.data.map { prefs ->
     MioUserSettings(
@@ -137,7 +159,28 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
       callNotificationsEnabled = prefs[callNotificationsEnabledKey] ?: true,
       pendingFcmToken = prefs[pendingFcmTokenKey] ?: "",
       saveToGalleryDefault = prefs[saveToGalleryDefaultKey] ?: true,
+      favoriteReactionEmojis = decodeFavoriteEmojis(prefs[favoriteReactionsKey]),
     )
+  }
+
+  private fun decodeFavoriteEmojis(raw: String?): List<String> {
+    if (raw.isNullOrBlank()) return MioConstants.DEFAULT_REACTION_PILL_EMOJIS
+    return try {
+      val arr = JSONArray(raw)
+      val list = buildList {
+        for (i in 0 until arr.length()) {
+          val item = arr.optString(i).trim()
+          if (item.isNotEmpty()) add(item)
+        }
+      }
+      if (list.size == MioConstants.DEFAULT_REACTION_PILL_EMOJIS.size) {
+        list
+      } else {
+        MioConstants.DEFAULT_REACTION_PILL_EMOJIS
+      }
+    } catch (_: Exception) {
+      MioConstants.DEFAULT_REACTION_PILL_EMOJIS
+    }
   }
 
   override fun observeClearedChatTimestamps(uid: String): Flow<Map<String, Long>> {
@@ -202,6 +245,117 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
       obj.put(chatId, next)
       prefs[key] = obj.toString()
     }
+  }
+
+  private fun observeLongMap(key: androidx.datastore.preferences.core.Preferences.Key<String>): Flow<Map<String, Long>> =
+    context.settingsDataStore.data.map { prefs ->
+      val raw = prefs[key] ?: return@map emptyMap()
+      try {
+        val obj = JSONObject(raw)
+        val result = mutableMapOf<String, Long>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          val v = obj.optLong(k, 0L)
+          if (v > 0L) result[k] = v
+        }
+        result
+      } catch (_: Exception) {
+        emptyMap()
+      }
+    }
+
+  private suspend fun updateLongMap(
+    key: androidx.datastore.preferences.core.Preferences.Key<String>,
+    entryKey: String,
+    value: Long,
+  ) {
+    context.settingsDataStore.edit { prefs ->
+      val obj = try {
+        prefs[key]?.let { JSONObject(it) } ?: JSONObject()
+      } catch (_: Exception) {
+        JSONObject()
+      }
+      if (value <= 0L) {
+        obj.remove(entryKey)
+      } else {
+        obj.put(entryKey, value)
+      }
+      if (obj.length() == 0) {
+        prefs.remove(key)
+      } else {
+        prefs[key] = obj.toString()
+      }
+    }
+  }
+
+  override fun observePinnedChatIds(uid: String): Flow<Set<String>> {
+    if (uid.isBlank()) return flowOf(emptySet())
+    val key = pinnedChatsKey(uid)
+    return context.settingsDataStore.data.map { prefs -> prefs[key] ?: emptySet() }
+  }
+
+  override suspend fun togglePinnedChat(uid: String, chatId: String): Boolean {
+    if (uid.isBlank() || chatId.isBlank()) return false
+    val key = pinnedChatsKey(uid)
+    var nowPinned = false
+    context.settingsDataStore.edit { prefs ->
+      val current = prefs[key] ?: emptySet()
+      if (chatId in current) {
+        prefs[key] = current - chatId
+        nowPinned = false
+      } else {
+        prefs[key] = current + chatId
+        nowPinned = true
+      }
+    }
+    return nowPinned
+  }
+
+  override fun observeManualUnreadChatIds(uid: String): Flow<Set<String>> {
+    if (uid.isBlank()) return flowOf(emptySet())
+    val key = manualUnreadChatsKey(uid)
+    return context.settingsDataStore.data.map { prefs -> prefs[key] ?: emptySet() }
+  }
+
+  override suspend fun setManualUnreadChat(uid: String, chatId: String, unread: Boolean) {
+    if (uid.isBlank() || chatId.isBlank()) return
+    val key = manualUnreadChatsKey(uid)
+    context.settingsDataStore.edit { prefs ->
+      val current = prefs[key] ?: emptySet()
+      val updated = if (unread) current + chatId else current - chatId
+      if (updated.isEmpty()) prefs.remove(key) else prefs[key] = updated
+    }
+  }
+
+  override fun observeMutedMessagesMap(uid: String): Flow<Map<String, Long>> {
+    if (uid.isBlank()) return flowOf(emptyMap())
+    return observeLongMap(mutedMessagesKey(uid))
+  }
+
+  override suspend fun setChatMessagesMutedUntil(uid: String, chatId: String, untilMs: Long) {
+    if (uid.isBlank() || chatId.isBlank()) return
+    updateLongMap(mutedMessagesKey(uid), chatId, untilMs)
+  }
+
+  override fun observeMutedCallsMap(uid: String): Flow<Map<String, Long>> {
+    if (uid.isBlank()) return flowOf(emptyMap())
+    return observeLongMap(mutedCallsKey(uid))
+  }
+
+  override suspend fun setChatCallsMutedUntil(uid: String, chatId: String, untilMs: Long) {
+    if (uid.isBlank() || chatId.isBlank()) return
+    updateLongMap(mutedCallsKey(uid), chatId, untilMs)
+  }
+
+  override fun observeChatRemindersMap(uid: String): Flow<Map<String, Long>> {
+    if (uid.isBlank()) return flowOf(emptyMap())
+    return observeLongMap(chatRemindersKey(uid))
+  }
+
+  override suspend fun setChatReminderAt(uid: String, chatId: String, atMs: Long) {
+    if (uid.isBlank() || chatId.isBlank()) return
+    updateLongMap(chatRemindersKey(uid), chatId, atMs)
   }
 
   suspend fun setHapticsEnabled(enabled: Boolean) {
@@ -343,5 +497,26 @@ class MioPreferences(private val context: Context) : UserSettingsStore {
 
   suspend fun setSaveToGalleryDefault(enabled: Boolean) {
     context.settingsDataStore.edit { it[saveToGalleryDefaultKey] = enabled }
+  }
+
+  override suspend fun setFavoriteReactionEmojis(emojis: List<String>) {
+    val sanitized = emojis.map { it.trim() }.filter { it.isNotEmpty() }.take(6)
+    if (sanitized.size != 6) return
+    val arr = JSONArray().apply { sanitized.forEach { put(it) } }
+    context.settingsDataStore.edit { it[favoriteReactionsKey] = arr.toString() }
+  }
+
+  suspend fun getOrCreateDeviceId(): String {
+    val existing = context.settingsDataStore.data.first()[deviceIdKey]
+    if (!existing.isNullOrBlank() && MioConstants.SAFE_ID_REGEX.matches(existing)) {
+      return existing
+    }
+    val generated = "dev_" + java.util.UUID.randomUUID().toString().replace("-", "").take(24)
+    context.settingsDataStore.edit { prefs ->
+      if (prefs[deviceIdKey].isNullOrBlank()) {
+        prefs[deviceIdKey] = generated
+      }
+    }
+    return context.settingsDataStore.data.first()[deviceIdKey] ?: generated
   }
 }
